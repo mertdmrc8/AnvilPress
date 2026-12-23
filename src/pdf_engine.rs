@@ -276,6 +276,7 @@ pub struct PdfWorkspace {
     pub revision: u64,
     undo_stack: Vec<Arc<Vec<u8>>>,
     redo_stack: Vec<Arc<Vec<u8>>>,
+    clean_undo_len: Option<usize>,
     notes_cache: HashMap<usize, Vec<PageNote>>,
     notes_cache_rev: u64,
 }
@@ -290,6 +291,7 @@ impl Default for PdfWorkspace {
             revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            clean_undo_len: Some(0),
             notes_cache: HashMap::new(),
             notes_cache_rev: u64::MAX,
         }
@@ -345,6 +347,7 @@ impl PdfWorkspace {
         self.dirty = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.clean_undo_len = Some(0);
         self.notes_cache.clear();
         self.notes_cache_rev = u64::MAX;
         self.revision = self.revision.wrapping_add(1);
@@ -353,16 +356,23 @@ impl PdfWorkspace {
     fn trim_history_budget(&mut self) {
         while self.undo_stack.len() > HISTORY_LIMIT {
             self.undo_stack.remove(0);
+            self.clean_undo_len = self.clean_undo_len.and_then(|c| c.checked_sub(1));
         }
         let mut total: usize = self.undo_stack.iter().map(|b| b.len()).sum();
         while total > HISTORY_MAX_BYTES && self.undo_stack.len() > 1 {
             let dropped = self.undo_stack.remove(0);
             total = total.saturating_sub(dropped.len());
+            self.clean_undo_len = self.clean_undo_len.and_then(|c| c.checked_sub(1));
         }
     }
 
     pub fn commit_edited_bytes(&mut self, new_bytes: Vec<u8>) -> Result<(), String> {
         let (arc, sizes) = parse_pdf_metadata_only(new_bytes)?;
+        if let Some(clean_len) = self.clean_undo_len {
+            if clean_len > self.undo_stack.len() {
+                self.clean_undo_len = None;
+            }
+        }
         if let Some(prev) = self.bytes.take() {
             self.undo_stack.push(prev);
             self.trim_history_budget();
@@ -388,7 +398,7 @@ impl PdfWorkspace {
             .collect();
         self.bytes = Some(snap);
         self.page_sizes = sizes;
-        self.dirty = true;
+        self.dirty = self.clean_undo_len != Some(self.undo_stack.len());
         self.notes_cache.clear();
         self.notes_cache_rev = u64::MAX;
         self.revision = self.revision.wrapping_add(1);
@@ -424,6 +434,7 @@ impl PdfWorkspace {
         write_bytes_atomic(path, data.as_slice())?;
         self.source_path = Some(path.to_path_buf());
         self.dirty = false;
+        self.clean_undo_len = Some(self.undo_stack.len());
         Ok(())
     }
 
@@ -829,12 +840,16 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
+    #[allow(dead_code)]
     pub fn extract_pages_bytes(&self, indices: &[usize]) -> Result<Vec<u8>, String> {
-        let mut doc = self.load_lopdf()?;
-        extract_from_loaded_doc(&mut doc, indices)
+        let Some(ref data) = self.bytes else {
+            return Err("Önce bir PDF açın.".to_string());
+        };
+        extract_pages_from_slice(data.as_slice(), indices)
     }
 
     /// Belgeyi tek sefer ayrıştırıp birden fazla sayfa grubuna böler (`O(1)` parse).
+    #[allow(dead_code)]
     pub fn split_pages_zip(&self, groups: &[Vec<usize>]) -> Result<Vec<u8>, String> {
         if groups.is_empty() {
             return Err("Bölünecek sayfa grubu belirtin.".to_string());
@@ -1923,8 +1938,67 @@ fn extract_from_loaded_doc(doc: &mut Document, indices: &[usize]) -> Result<Vec<
     }
     let pages_root = get_pages_root_id(doc)?;
     rebuild_flat_page_tree(doc, pages_root, &selected)?;
+    // Çıkarılan belgede eski tüm sayfalara referans tutan katalog ağaçlarını temizle ki `prune_objects`
+    // kullanılmayan 200+ MB görselleri gerçekten atabilsin!
+    if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+        if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+            for key in [
+                b"Outlines".as_slice(),
+                b"StructTreeRoot",
+                b"Dests",
+                b"Names",
+                b"PageLabels",
+                b"AcroForm",
+            ] {
+                cat.remove(key);
+            }
+        }
+    }
     doc.prune_objects();
     save_doc_to_bytes(doc)
+}
+
+/// Seçilen sayfa indekslerini bağımsız PDF baytları olarak çıkarır (arka plan işçisi için).
+pub fn extract_pages_from_slice(raw: &[u8], indices: &[usize]) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    extract_from_loaded_doc(&mut doc, indices)
+}
+
+/// PDF belgesini seçilen 1-tabanlı sayfadan itibaren (`1..split_from-1` ve `split_from..N`)
+/// ZIP OLMADAN iki ayrı PDF dosyasına bellek-güvenli (sırayla + budayarak) böler!
+pub fn split_pdf_at_page_to_files(
+    raw: &[u8],
+    split_from_page_1based: usize,
+    out_part1: &Path,
+    out_part2: &Path,
+) -> Result<(usize, usize), String> {
+    let (p1_count, total) = {
+        let mut doc1 = load_lopdf_from_slice(raw)?;
+        let total = ordered_page_ids(&doc1)?.len();
+        if total < 2 {
+            return Err("Bölmek için belgede en az 2 sayfa olmalıdır.".to_string());
+        }
+        if split_from_page_1based < 2 || split_from_page_1based > total {
+            return Err(format!(
+                "Bölme sayfası 2 ile {} arasında olmalıdır.",
+                total
+            ));
+        }
+        let part1_indices: Vec<usize> = (0..(split_from_page_1based - 1)).collect();
+        let bytes1 = extract_from_loaded_doc(&mut doc1, &part1_indices)?;
+        write_bytes_atomic(out_part1, &bytes1)?;
+        (part1_indices.len(), total)
+    };
+
+    let p2_count = {
+        let mut doc2 = load_lopdf_from_slice(raw)?;
+        let part2_indices: Vec<usize> = ((split_from_page_1based - 1)..total).collect();
+        let bytes2 = extract_from_loaded_doc(&mut doc2, &part2_indices)?;
+        write_bytes_atomic(out_part2, &bytes2)?;
+        part2_indices.len()
+    };
+
+    Ok((p1_count, p2_count))
 }
 
 fn save_doc_to_bytes(doc: &mut Document) -> Result<Vec<u8>, String> {

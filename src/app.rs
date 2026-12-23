@@ -21,12 +21,12 @@ use crate::modals;
 use crate::pdf_engine::{
     add_page_numbers_to_slice, add_watermark_to_slice, apply_image_transforms_bytes,
     compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png, extract_image_preview_rgba,
-    extract_outlines_from_slice, extract_single_page_text_from_slice,
+    extract_outlines_from_slice, extract_pages_from_slice, extract_single_page_text_from_slice,
     inspect_page_images_from_slice, parse_pdf_metadata_only, read_metadata_from_slice,
     remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
-    search_text_in_bytes, transform_page_image_from_slice, update_metadata_in_slice,
-    CompressionPreset, HeaderFooterPos, OutlineItem, PageImageInfo, PdfMetadata, PdfWorkspace,
-    RenderEngine, SearchHit, ShapeKind,
+    search_text_in_bytes, split_pdf_at_page_to_files, transform_page_image_from_slice,
+    update_metadata_in_slice, write_bytes_atomic, CompressionPreset, HeaderFooterPos, OutlineItem,
+    PageImageInfo, PdfMetadata, PdfWorkspace, RenderEngine, SearchHit, ShapeKind,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -120,7 +120,7 @@ pub enum CommandModal {
         range: String,
     },
     Split {
-        chunk_size: usize,
+        split_from_page: usize,
     },
     Compress {
         preset: CompressionPreset,
@@ -342,6 +342,17 @@ enum WorkerReq {
         start_num: usize,
         skip_first: bool,
     },
+    SplitTwoPdfs {
+        bytes: Arc<Vec<u8>>,
+        split_from_page: usize,
+        out_part1: PathBuf,
+        out_part2: PathBuf,
+    },
+    ExtractPages {
+        bytes: Arc<Vec<u8>>,
+        pages: Vec<usize>,
+        target: PathBuf,
+    },
 }
 
 enum WorkerResp {
@@ -417,6 +428,11 @@ enum WorkerResp {
         rev: u64,
         page_idx: usize,
         result: Result<String, String>,
+    },
+    SplitTwoDone {
+        out1: PathBuf,
+        out2: PathBuf,
+        result: Result<(usize, usize), String>,
     },
 }
 
@@ -824,6 +840,36 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                             result: res,
                         }
                     }
+                    WorkerReq::SplitTwoPdfs {
+                        bytes,
+                        split_from_page,
+                        out_part1,
+                        out_part2,
+                    } => {
+                        let res = split_pdf_at_page_to_files(
+                            bytes.as_slice(),
+                            split_from_page,
+                            &out_part1,
+                            &out_part2,
+                        );
+                        WorkerResp::SplitTwoDone {
+                            out1: out_part1,
+                            out2: out_part2,
+                            result: res,
+                        }
+                    }
+                    WorkerReq::ExtractPages {
+                        bytes,
+                        pages,
+                        target,
+                    } => {
+                        let res = extract_pages_from_slice(bytes.as_slice(), &pages)
+                            .and_then(|out| write_bytes_atomic(&target, &out));
+                        WorkerResp::ConvertDone {
+                            target,
+                            result: res,
+                        }
+                    }
                 };
                 if resp_tx.send(resp).is_err() {
                     return;
@@ -1174,6 +1220,35 @@ impl AnvilPressApp {
             rev: self.ws.revision,
             bytes: Arc::clone(bytes),
             page_idx,
+        });
+    }
+
+    pub fn request_split_two_pdfs_async(
+        &mut self,
+        split_from_page: usize,
+        out_part1: PathBuf,
+        out_part2: PathBuf,
+    ) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some(format!(
+            "PDF {} . sayfadan itibaren 2 ayrı PDF'ye bölünüyor...",
+            split_from_page
+        ));
+        let _ = self.worker_tx.send(WorkerReq::SplitTwoPdfs {
+            bytes: Arc::clone(bytes),
+            split_from_page,
+            out_part1,
+            out_part2,
+        });
+    }
+
+    pub fn request_extract_pages_async(&mut self, pages: Vec<usize>, target: PathBuf) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some(format!("{} sayfa PDF olarak çıkarılıyor...", pages.len()));
+        let _ = self.worker_tx.send(WorkerReq::ExtractPages {
+            bytes: Arc::clone(bytes),
+            pages,
+            target,
         });
     }
 
@@ -1977,6 +2052,29 @@ impl AnvilPressApp {
                                     text: txt,
                                 });
                             }
+                        }
+                        Err(e) => self.status_msg = Some((e, true)),
+                    }
+                }
+                WorkerResp::SplitTwoDone { out1, out2, result } => {
+                    self.busy_label = None;
+                    match result {
+                        Ok((c1, c2)) => {
+                            let n1 = out1
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("bolum1.pdf");
+                            let n2 = out2
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("bolum2.pdf");
+                            self.status_msg = Some((
+                                format!(
+                                    "PDF 2 ayrı dosyaya bölündü: {} ({} sayfa) ve {} ({} sayfa).",
+                                    n1, c1, n2, c2
+                                ),
+                                false,
+                            ));
                         }
                         Err(e) => self.status_msg = Some((e, true)),
                     }
@@ -3347,7 +3445,7 @@ impl AnvilPressApp {
                         "sayfa",
                         true,
                         false,
-                        "Belgeyi belirlediğiniz sayfa gruplarına ayırıp .zip arşivi oluşturur.",
+                        "Belgeyi seçtiğiniz sayfadan itibaren 2 ayrı PDF dosyasına böler (ZIP olmadan).",
                     ),
                     (
                         "edit_text",
@@ -3706,7 +3804,15 @@ impl AnvilPressApp {
                 });
             }
             "split" => {
-                self.command_modal = Some(CommandModal::Split { chunk_size: 1 });
+                let total = self.ws.page_count();
+                let default_split = if self.current_page >= 1 {
+                    (self.current_page + 1).min(total.max(2))
+                } else {
+                    2.min(total.max(1))
+                };
+                self.command_modal = Some(CommandModal::Split {
+                    split_from_page: default_split,
+                });
             }
             "edit_text" => self.tool_mode = ToolMode::EditText,
             "edit_image" => {

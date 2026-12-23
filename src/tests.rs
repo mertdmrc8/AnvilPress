@@ -701,3 +701,76 @@ fn test_v130_full_editor_and_reader_suite_duplicate_pen_shapes_stamp_watermark_m
     app.left_tab = LeftTab::Pages;
     run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), vec![]);
 }
+
+/// ZIP'siz 2 PDF bölme (seçilen sayfadan itibaren) + değişiklik yokken / Geri Al sonrası kapanış onayı çıkmama testi!
+#[test]
+fn test_split_into_two_pdfs_no_zip_and_clean_close_without_prompt() {
+    use crate::pdf_engine::split_pdf_at_page_to_files;
+
+    let pdf = create_sample_pdf(&["S1", "S2", "S3", "S4", "S5"]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let out1 = dir.path().join("test_bolum1.pdf");
+    let out2 = dir.path().join("test_bolum2.pdf");
+
+    // 3. sayfadan itibaren böl → 1. PDF = S1..S2 (2 sayfa), 2. PDF = S3..S5 (3 sayfa)
+    let (c1, c2) = split_pdf_at_page_to_files(&pdf, 3, &out1, &out2).unwrap();
+    assert_eq!((c1, c2), (2, 3));
+    let mut ws1 = PdfWorkspace::default();
+    ws1.open_file(&out1).unwrap();
+    assert_eq!(ws1.page_count(), 2);
+    let mut ws2 = PdfWorkspace::default();
+    ws2.open_file(&out2).unwrap();
+    assert_eq!(ws2.page_count(), 3);
+
+    // Değişiklik yapmadan kapatınca onay penceresi ASLA açılmamalı;
+    // düzenleyip Ctrl+Z ile başa dönünce de `dirty == false` olmalı!
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(pdf, None).unwrap();
+    assert!(!app.ws.dirty);
+
+    let mut raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1280.0, 760.0),
+        )),
+        ..Default::default()
+    };
+    raw.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
+    let out = ctx.run(raw, |c| app.render_frame(c));
+    assert!(!app.confirm_close_open, "Değişiklik yokken kaydetme onayı açılmamalıydı!");
+    let cancelled = out
+        .viewport_output
+        .get(&egui::ViewportId::ROOT)
+        .map(|vo| vo.commands.contains(&egui::ViewportCommand::CancelClose))
+        .unwrap_or(false);
+    assert!(!cancelled, "Değişiklik yokken kapanış engellenmemeliydi!");
+
+    // 1 değişiklik yap → kirli; Geri Al → tekrar temiz!
+    app.ws.insert_blank_page(0).unwrap();
+    assert!(app.ws.dirty);
+    app.ws.undo().unwrap();
+    assert!(!app.ws.dirty, "Tüm değişiklikler geri alınınca dirty=false olmalı!");
+
+    // Gerçek 241.8 MB (277 sayfa) masaüstü kataloğunu 11. sayfadan itibaren 2 PDF'ye böl + budama boyutunu ölç!
+    let desktop_pdf = PathBuf::from(
+        r"C:\Users\Bilgi_Islem_2\Desktop\Luvensara 26' 27' Sonbahar - Kış Katalog-duzenlendi.pdf",
+    );
+    if desktop_pdf.is_file() {
+        let raw_big = std::fs::read(&desktop_pdf).unwrap();
+        let big1 = dir.path().join("katalog_bolum1.pdf");
+        let big2 = dir.path().join("katalog_bolum2.pdf");
+        let t0 = Instant::now();
+        let (bc1, bc2) = split_pdf_at_page_to_files(&raw_big, 11, &big1, &big2).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let mb1 = std::fs::metadata(&big1).unwrap().len() as f64 / (1024.0 * 1024.0);
+        let mb2 = std::fs::metadata(&big2).unwrap().len() as f64 / (1024.0 * 1024.0);
+        println!(
+            "[REAL 241.8MB 2-PDF SPLIT @ p.11] part1={}p ({:.1}MB) | part2={}p ({:.1}MB) | elapsed={:.0}ms",
+            bc1, mb1, bc2, mb2, elapsed_ms
+        );
+        assert_eq!(bc1, 10);
+        assert_eq!(bc2, 267);
+        assert!(mb1 < 60.0, "10 sayfalık 1. bölüm budanmış olmalıydı! mb1={:.1}MB", mb1);
+    }
+}

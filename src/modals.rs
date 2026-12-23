@@ -823,7 +823,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
     let title = match &modal {
         CommandModal::Rotate { .. } => "Sayfa Döndür",
         CommandModal::Extract { .. } => "Sayfaları Çıkar (.pdf)",
-        CommandModal::Split { .. } => "PDF Böl (.zip)",
+        CommandModal::Split { .. } => "PDF Böl (2 Ayrı PDF)",
         CommandModal::Compress { .. } => "PDF Sıkıştır",
         CommandModal::Ocr { .. } => "Türkçe / İngilizce OCR",
         CommandModal::TextBox { fill_white, .. } => {
@@ -890,78 +890,143 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
-                        if fluent_primary_btn(ui, pal.accent, "PDF Olarak Kaydet...", 152.0).clicked()
-                        {
-                            match parse_page_range(range, total)
-                                .and_then(|p| app.ws.extract_pages_bytes(&p))
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "PDF Olarak Kaydet...", 152.0)
+                                .clicked()
                             {
-                                Ok(bytes) => {
-                                    if let Some(dst) = rfd::FileDialog::new()
-                                        .set_file_name("Cikarilan_Sayfalar.pdf")
-                                        .add_filter("PDF", &["pdf"])
-                                        .save_file()
-                                    {
-                                        match std::fs::write(&dst, bytes) {
-                                            Ok(()) => {
-                                                app.modal_error = None;
-                                                app.status_msg = Some((
-                                                    format!("Kaydedildi: {}", dst.display()),
-                                                    false,
-                                                ));
-                                                close_now = true;
-                                            }
-                                            Err(e) => app.modal_error = Some(e.to_string()),
+                                match parse_page_range(range, total) {
+                                    Ok(pages) => {
+                                        let mut dlg = rfd::FileDialog::new()
+                                            .set_title("Çıkarılan Sayfaları Kaydet")
+                                            .set_file_name("Cikarilan_Sayfalar.pdf")
+                                            .add_filter("PDF", &["pdf"]);
+                                        if let Some(dir) =
+                                            app.ws.source_path.as_ref().and_then(|p| p.parent())
+                                        {
+                                            dlg = dlg.set_directory(dir);
+                                        }
+                                        if let Some(dst) = dlg.save_file() {
+                                            app.request_extract_pages_async(pages, dst);
+                                            app.modal_error = None;
+                                            close_now = true;
                                         }
                                     }
+                                    Err(e) => app.modal_error = Some(e),
                                 }
-                                Err(e) => app.modal_error = Some(e),
                             }
-                        }
+                        });
                     });
                 }
-                CommandModal::Split { chunk_size } => {
-                    ui.label("Her bölümde kaç sayfa bulunsun?");
-                    ui.add(egui::DragValue::new(chunk_size).range(1..=total.max(1)));
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                CommandModal::Split { split_from_page } => {
+                    if total < 2 {
+                        ui.label(
+                            egui::RichText::new(
+                                "Bu PDF tek sayfalı olduğu için ikiye bölünemez (en az 2 sayfa gerekli).",
+                            )
+                            .font(regular_font(11.5))
+                            .color(pal.danger),
+                        );
+                        ui.add_space(10.0);
+                        if fluent_secondary_btn(ui, pal, "Kapat", 80.0).clicked() {
                             close_now = true;
                         }
-                        if fluent_primary_btn(ui, pal.accent, "Böl ve ZIP Kaydet...", 156.0).clicked()
-                        {
-                            let step = (*chunk_size).max(1);
-                            let groups: Vec<Vec<usize>> = (0..total)
-                                .collect::<Vec<_>>()
-                                .chunks(step)
-                                .map(|c| c.to_vec())
-                                .collect();
-                            match app.ws.split_pages_zip(&groups) {
-                                Ok(zip_bytes) => {
-                                    if let Some(dst) = rfd::FileDialog::new()
-                                        .set_file_name("Bolunmus_PDF.zip")
-                                        .add_filter("ZIP", &["zip"])
-                                        .save_file()
+                    } else {
+                        *split_from_page = (*split_from_page).clamp(2, total);
+                        ui.label(
+                            egui::RichText::new("Hangi sayfadan itibaren 2. PDF başlasın?")
+                                .font(bold_font(11.5))
+                                .color(pal.text_primary),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(format!("Bölme sayfası (2 – {}):", total));
+                            ui.add(egui::DragValue::new(split_from_page).range(2..=total));
+                            if app.current_page >= 1
+                                && ui
+                                    .small_button(format!(
+                                        "Geçerli Sayfa ({})",
+                                        app.current_page + 1
+                                    ))
+                                    .on_hover_text("Şu an baktığınız sayfayı bölme noktası yap")
+                                    .clicked()
+                            {
+                                *split_from_page = (app.current_page + 1).clamp(2, total);
+                            }
+                        });
+                        ui.add_space(8.0);
+
+                        let stem = app
+                            .ws
+                            .source_path
+                            .as_ref()
+                            .and_then(|p| p.file_stem())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Belge")
+                            .to_string();
+                        let p1_end = *split_from_page - 1;
+                        let p2_cnt = total - p1_end;
+
+                        Frame::new()
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "1. PDF: {}_bolum1.pdf  →  Sayfa 1 – {} ({} sayfa)",
+                                        stem, p1_end, p1_end
+                                    ))
+                                    .font(bold_font(11.0))
+                                    .color(pal.text_primary),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "2. PDF: {}_bolum2.pdf  →  Sayfa {} – {} ({} sayfa)",
+                                        stem, *split_from_page, total, p2_cnt
+                                    ))
+                                    .font(bold_font(11.0))
+                                    .color(pal.accent_bright),
+                                );
+                            });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                                close_now = true;
+                            }
+                            ui.add_enabled_ui(!busy, |ui| {
+                                if fluent_primary_btn(
+                                    ui,
+                                    pal.accent,
+                                    "Klasör Seç ve 2 PDF'ye Böl...",
+                                    198.0,
+                                )
+                                .clicked()
+                                {
+                                    let mut dlg = rfd::FileDialog::new()
+                                        .set_title("2 PDF'nin Kaydedileceği Klasörü Seçin");
+                                    if let Some(dir) =
+                                        app.ws.source_path.as_ref().and_then(|p| p.parent())
                                     {
-                                        match std::fs::write(&dst, zip_bytes) {
-                                            Ok(()) => {
-                                                app.modal_error = None;
-                                                app.status_msg = Some((
-                                                    format!(
-                                                        "{} bölüm ZIP olarak kaydedildi.",
-                                                        groups.len()
-                                                    ),
-                                                    false,
-                                                ));
-                                                close_now = true;
-                                            }
-                                            Err(e) => app.modal_error = Some(e.to_string()),
-                                        }
+                                        dlg = dlg.set_directory(dir);
+                                    }
+                                    if let Some(folder) = dlg.pick_folder() {
+                                        let out1 = folder.join(format!("{}_bolum1.pdf", stem));
+                                        let out2 = folder.join(format!("{}_bolum2.pdf", stem));
+                                        app.request_split_two_pdfs_async(
+                                            *split_from_page,
+                                            out1,
+                                            out2,
+                                        );
+                                        app.modal_error = None;
+                                        close_now = true;
                                     }
                                 }
-                                Err(e) => app.modal_error = Some(e),
-                            }
-                        }
-                    });
+                            });
+                        });
+                    }
                 }
                 CommandModal::Compress { preset } => {
                     ui.label("Sıkıştırma kalitesi seçin (arka planda çalışır):");
