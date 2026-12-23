@@ -1,12 +1,14 @@
-//! AnvilPress saf Native Rust PDF motoru (`hayro 0.10` yüksek DPI rasterizer + `lopdf 0.48` düzenleyici).
+//! AnvilPress saf Native Rust PDF motoru (`hayro 0.10` + `lopdf 0.48`).
 //!
-//! Desteklenen işlemler:
-//! - Sayfa işlemleri: boş sayfa ekleme, araya PDF ekleme, birleştirme, silme, sıralama, döndürme, kırpma, çıkarma, bölme
-//! - Düzenleme: metin kutusu, mevcut alanı örtüp metin değiştirme, görsel/imza yerleştirme, yapışkan not, vurgulama, kalıcı karartma
-//! - Belge araçları: Türkçe duyarlı tam metin arama, sıkıştırma, Windows yerleşik OCR katmanı, 15 adımlı Geri Al/Yinele.
+//! - Sıfır UI blokajı: açılışta yalnızca tembel `hayro` ayrıştırması yapılır; `lopdf` yalnızca düzenleme/arama anında çağrılır.
+//! - Tüm harici ayrıştırma/render çağrıları `catch_unwind` ile panik korumalıdır.
+//! - Bellek bütçeli `Arc<Vec<u8>>` geri al/yinele geçmişi (240+ MB kataloglarda OOM yapmaz).
+//! - Gerçek kalıcı karartma (sayfa düzleştirme), miras alınan sayfa özniteliklerinin korunması,
+//!   döndürülmüş sayfa desteği, CMYK-güvenli sıkıştırma ve atomik `MoveFileExW` kayıt.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,6 +23,7 @@ use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
 const HISTORY_LIMIT: usize = 15;
+const HISTORY_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressionPreset {
@@ -59,28 +62,153 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
+/// Arka plan işçi iş parçacığı için yeniden kullanılabilir `HayroPdf` + `RenderCache` tutucusu.
+pub struct RenderEngine {
+    revision: u64,
+    pdf: Option<HayroPdf>,
+}
+
+impl Default for RenderEngine {
+    fn default() -> Self {
+        Self {
+            revision: u64::MAX,
+            pdf: None,
+        }
+    }
+}
+
+impl RenderEngine {
+    pub fn ensure_loaded(&mut self, revision: u64, bytes: Arc<Vec<u8>>) -> Result<(), String> {
+        if self.revision == revision && self.pdf.is_some() {
+            return Ok(());
+        }
+        let parsed = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(bytes)))
+            .map_err(|_| "PDF motoru bu belgeyi ayrıştırırken beklenmeyen bir hata yakaladı.".to_string())?
+            .map_err(|e| format!("PDF açılamadı (şifreli veya bozuk olabilir): {:?}", e))?;
+        self.pdf = Some(parsed);
+        self.revision = revision;
+        Ok(())
+    }
+
+    pub fn render_rgba(
+        &mut self,
+        revision: u64,
+        bytes: Arc<Vec<u8>>,
+        page_idx: usize,
+        max_dimension_px: u32,
+    ) -> Result<(usize, usize, Vec<u8>), String> {
+        self.ensure_loaded(revision, bytes)?;
+        let hpdf = self
+            .pdf
+            .as_ref()
+            .ok_or_else(|| "PDF belgesi bellekte hazır değil.".to_string())?;
+        render_hayro_page_safe(hpdf, page_idx, max_dimension_px)
+    }
+}
+
+pub fn render_hayro_page_safe(
+    hpdf: &HayroPdf,
+    page_idx: usize,
+    max_dimension_px: u32,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let max_px = max_dimension_px.clamp(32, 3200);
+    catch_unwind(AssertUnwindSafe(|| {
+        let pages = hpdf.pages();
+        let Some(page) = pages.get(page_idx) else {
+            return Err(format!("Geçersiz sayfa indeksi: {}", page_idx + 1));
+        };
+        let (pw, ph) = page.render_dimensions();
+        if !pw.is_finite() || !ph.is_finite() || pw <= 0.5 || ph <= 0.5 {
+            return Err(format!("Sayfa {} boyutları geçersiz ({}×{}).", page_idx + 1, pw, ph));
+        }
+        let longest = pw.max(ph);
+        let scale = (max_px as f32 / longest).clamp(0.005, 4.0);
+        // Aşırı en-boy oranında 0-px veya devasa bellek taşmasını engelle
+        let est_w = (pw * scale).round();
+        let est_h = (ph * scale).round();
+        if est_w < 1.0 || est_h < 1.0 || est_w > 4096.0 || est_h > 4096.0 {
+            return Err(format!(
+                "Sayfa {} uç en-boy oranı nedeniyle çizilemedi ({:.0}×{:.0}).",
+                page_idx + 1,
+                est_w,
+                est_h
+            ));
+        }
+
+        let cache = RenderCache::new();
+        let pixmap = hayro::render(
+            page,
+            &cache,
+            &InterpreterSettings::default(),
+            &RenderSettings::default(),
+            &PixmapSettings {
+                x_scale: scale,
+                y_scale: scale,
+                bg_color: WHITE,
+            },
+        );
+        let w = pixmap.width() as usize;
+        let h = pixmap.height() as usize;
+        let data = pixmap.data_as_u8_slice().to_vec();
+        if w == 0 || h == 0 || data.len() != w * h * 4 {
+            return Err("Sayfa piksel çıktısı doğrulanamadı.".to_string());
+        }
+        Ok((w, h, data))
+    }))
+    .map_err(|_| format!("Sayfa {} çizilirken PDF motorunda hata yakalandı.", page_idx + 1))?
+}
+
+/// Yalnızca `hayro` ile hızlı ve panik-güvenli belge açma (UI bloklamaz, 240+ MB PDF'yi ms'ler içinde okur).
+pub fn parse_pdf_metadata_only(data: Vec<u8>) -> Result<(Arc<Vec<u8>>, Vec<(f32, f32)>), String> {
+    if data.len() < 16 {
+        return Err("Dosya geçerli bir PDF değil (çok küçük).".to_string());
+    }
+    let arc = Arc::new(data);
+    let hpdf = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(Arc::clone(&arc))))
+        .map_err(|_| "PDF dosyası ayrıştırılırken motor hatası yakalandı.".to_string())?
+        .map_err(|e| format!("PDF açılamadı (şifreli veya bozuk olabilir): {:?}", e))?;
+    let sizes: Vec<(f32, f32)> = hpdf
+        .pages()
+        .iter()
+        .map(|p| {
+            let (w, h) = p.render_dimensions();
+            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                (w, h)
+            } else {
+                (595.0, 842.0)
+            }
+        })
+        .collect();
+    if sizes.is_empty() {
+        return Err("PDF belgesinde hiç sayfa bulunamadı.".to_string());
+    }
+    Ok((arc, sizes))
+}
+
 pub struct PdfWorkspace {
     pub bytes: Option<Arc<Vec<u8>>>,
-    hayro_pdf: Option<HayroPdf>,
     pub page_sizes: Vec<(f32, f32)>,
     pub source_path: Option<PathBuf>,
     pub dirty: bool,
     pub revision: u64,
-    undo_stack: Vec<Vec<u8>>,
-    redo_stack: Vec<Vec<u8>>,
+    undo_stack: Vec<Arc<Vec<u8>>>,
+    redo_stack: Vec<Arc<Vec<u8>>>,
+    notes_cache: HashMap<usize, Vec<PageNote>>,
+    notes_cache_rev: u64,
 }
 
 impl Default for PdfWorkspace {
     fn default() -> Self {
         Self {
             bytes: None,
-            hayro_pdf: None,
             page_sizes: Vec::new(),
             source_path: None,
             dirty: false,
             revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            notes_cache: HashMap::new(),
+            notes_cache_rev: u64::MAX,
         }
     }
 }
@@ -106,78 +234,80 @@ impl PdfWorkspace {
         self.bytes.as_ref().map(|b| b.len()).unwrap_or(0)
     }
 
+    #[allow(dead_code)]
     pub fn open_file(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("Dosya bulunamadı: {}", path.display()));
+        }
         let data = std::fs::read(path)
             .map_err(|e| format!("PDF dosyası okunamadı ({}): {}", path.display(), e))?;
         self.open_bytes(data, Some(path.to_path_buf()))
     }
 
     pub fn open_bytes(&mut self, data: Vec<u8>, source_path: Option<PathBuf>) -> Result<(), String> {
-        // Önce lopdf ve hayro ile doğrula
-        let _doc = Document::load_mem(&data)
-            .map_err(|e| format!("PDF ayrıştırılamadı (şifreli veya bozuk olabilir): {}", e))?;
-        let arc = Arc::new(data);
-        let hpdf = HayroPdf::new(Arc::clone(&arc))
-            .map_err(|e| format!("PDF motoru belgeyi açamadı: {:?}", e))?;
-        let sizes: Vec<(f32, f32)> = hpdf
-            .pages()
-            .iter()
-            .map(|p| p.render_dimensions())
-            .collect();
-        if sizes.is_empty() {
-            return Err("PDF belgesinde hiç sayfa bulunamadı.".to_string());
-        }
+        let (arc, sizes) = parse_pdf_metadata_only(data)?;
+        self.set_loaded_document(arc, sizes, source_path);
+        Ok(())
+    }
+
+    pub fn set_loaded_document(
+        &mut self,
+        arc: Arc<Vec<u8>>,
+        sizes: Vec<(f32, f32)>,
+        source_path: Option<PathBuf>,
+    ) {
         self.bytes = Some(arc);
-        self.hayro_pdf = Some(hpdf);
         self.page_sizes = sizes;
         self.source_path = source_path;
         self.dirty = false;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.notes_cache.clear();
+        self.notes_cache_rev = u64::MAX;
         self.revision = self.revision.wrapping_add(1);
-        Ok(())
     }
 
-    fn commit_edited_bytes(&mut self, new_bytes: Vec<u8>) -> Result<(), String> {
-        let arc = Arc::new(new_bytes);
-        let hpdf = HayroPdf::new(Arc::clone(&arc))
-            .map_err(|e| format!("Düzenlenen PDF doğrulanamadı: {:?}", e))?;
-        let sizes: Vec<(f32, f32)> = hpdf
-            .pages()
-            .iter()
-            .map(|p| p.render_dimensions())
-            .collect();
-        if sizes.is_empty() {
-            return Err("Belgede en az bir sayfa kalmalıdır.".to_string());
+    fn trim_history_budget(&mut self) {
+        while self.undo_stack.len() > HISTORY_LIMIT {
+            self.undo_stack.remove(0);
         }
+        let mut total: usize = self.undo_stack.iter().map(|b| b.len()).sum();
+        while total > HISTORY_MAX_BYTES && self.undo_stack.len() > 1 {
+            let dropped = self.undo_stack.remove(0);
+            total = total.saturating_sub(dropped.len());
+        }
+    }
+
+    pub fn commit_edited_bytes(&mut self, new_bytes: Vec<u8>) -> Result<(), String> {
+        let (arc, sizes) = parse_pdf_metadata_only(new_bytes)?;
         if let Some(prev) = self.bytes.take() {
-            self.undo_stack.push((*prev).clone());
-            if self.undo_stack.len() > HISTORY_LIMIT {
-                self.undo_stack.remove(0);
-            }
+            self.undo_stack.push(prev);
+            self.trim_history_budget();
         }
         self.redo_stack.clear();
         self.bytes = Some(arc);
-        self.hayro_pdf = Some(hpdf);
         self.page_sizes = sizes;
         self.dirty = true;
+        self.notes_cache.clear();
+        self.notes_cache_rev = u64::MAX;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
 
-    fn restore_snapshot(&mut self, snap: Vec<u8>) -> Result<(), String> {
-        let arc = Arc::new(snap);
-        let hpdf = HayroPdf::new(Arc::clone(&arc))
-            .map_err(|e| format!("Geçmiş durumu geri yüklenemedi: {:?}", e))?;
+    fn restore_snapshot(&mut self, snap: Arc<Vec<u8>>) -> Result<(), String> {
+        let hpdf = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(Arc::clone(&snap))))
+            .map_err(|_| "Geçmiş durumu yüklenirken hata oluştu.".to_string())?
+            .map_err(|e| format!("Geçmiş durumu geçersiz: {:?}", e))?;
         let sizes: Vec<(f32, f32)> = hpdf
             .pages()
             .iter()
             .map(|p| p.render_dimensions())
             .collect();
-        self.bytes = Some(arc);
-        self.hayro_pdf = Some(hpdf);
+        self.bytes = Some(snap);
         self.page_sizes = sizes;
         self.dirty = true;
+        self.notes_cache.clear();
+        self.notes_cache_rev = u64::MAX;
         self.revision = self.revision.wrapping_add(1);
         Ok(())
     }
@@ -186,8 +316,8 @@ impl PdfWorkspace {
         let Some(prev) = self.undo_stack.pop() else {
             return Err("Geri alınacak işlem yok.".to_string());
         };
-        if let Some(cur) = self.bytes.as_ref() {
-            self.redo_stack.push((**cur).clone());
+        if let Some(cur) = self.bytes.clone() {
+            self.redo_stack.push(cur);
         }
         self.restore_snapshot(prev)
     }
@@ -196,29 +326,19 @@ impl PdfWorkspace {
         let Some(next) = self.redo_stack.pop() else {
             return Err("Yinelenecek işlem yok.".to_string());
         };
-        if let Some(cur) = self.bytes.as_ref() {
-            self.undo_stack.push((**cur).clone());
+        if let Some(cur) = self.bytes.clone() {
+            self.undo_stack.push(cur);
         }
         self.restore_snapshot(next)
     }
 
+    /// Gerçek atomik kayıt: Windows üzerinde `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` ile
+    /// asıl dosyayı ASLA önceden silmeden değiştirir!
     pub fn save_to(&mut self, path: &Path) -> Result<(), String> {
         let Some(ref data) = self.bytes else {
             return Err("Kaydedilecek açık PDF yok.".to_string());
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension(format!("pdf.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, data.as_slice())
-            .map_err(|e| format!("PDF yazılamadı: {}", e))?;
-        if std::fs::rename(&tmp, path).is_err() {
-            let _ = std::fs::remove_file(path);
-            std::fs::rename(&tmp, path).map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("PDF kaydedilemedi: {}", e)
-            })?;
-        }
+        write_bytes_atomic(path, data.as_slice())?;
         self.source_path = Some(path.to_path_buf());
         self.dirty = false;
         Ok(())
@@ -228,46 +348,22 @@ impl PdfWorkspace {
         let Some(ref data) = self.bytes else {
             return Err("Önce bir PDF açın.".to_string());
         };
-        Document::load_mem(data.as_slice())
-            .map_err(|e| format!("PDF nesneleri yüklenemedi: {}", e))
+        load_lopdf_from_slice(data.as_slice())
     }
 
-    /// Belirli bir sayfayı `hayro` ile yüksek çözünürlüklü RGBA8 piksel dizisine çizer.
+    /// Senkron tek sayfa çizimi (testler ve dışa aktarma için; UI bunu arka plan işçisinde çalıştırır).
     pub fn render_page_rgba(
         &self,
         page_idx: usize,
         max_dimension_px: u32,
     ) -> Result<(usize, usize, Vec<u8>), String> {
-        let Some(ref hpdf) = self.hayro_pdf else {
+        let Some(ref data) = self.bytes else {
             return Err("Açık PDF yok.".to_string());
         };
-        let pages = hpdf.pages();
-        let Some(page) = pages.get(page_idx) else {
-            return Err(format!("Geçersiz sayfa indeksi: {}", page_idx + 1));
-        };
-        let (pw, ph) = page.render_dimensions();
-        let longest = pw.max(ph).max(1.0);
-        let scale = (max_dimension_px as f32 / longest).clamp(0.15, 4.0);
-        let cache = RenderCache::new();
-        let pixmap = hayro::render(
-            page,
-            &cache,
-            &InterpreterSettings::default(),
-            &RenderSettings::default(),
-            &PixmapSettings {
-                x_scale: scale,
-                y_scale: scale,
-                bg_color: WHITE,
-            },
-        );
-        Ok((
-            pixmap.width() as usize,
-            pixmap.height() as usize,
-            pixmap.data_as_u8_slice().to_vec(),
-        ))
+        let mut eng = RenderEngine::default();
+        eng.render_rgba(self.revision, Arc::clone(data), page_idx, max_dimension_px)
     }
 
-    /// Seçili sayfadan sonra aynı boyutta boş bir sayfa ekler.
     pub fn insert_blank_page(&mut self, after_idx: usize) -> Result<usize, String> {
         let mut doc = self.load_lopdf()?;
         let page_ids = ordered_page_ids(&doc)?;
@@ -298,7 +394,6 @@ impl PdfWorkspace {
         Ok(insert_pos)
     }
 
-    /// Bir veya birden fazla PDF dosyasını mevcut belgeye ekler (ya da belge kapalıysa birleştirip açar).
     pub fn merge_pdf_files(
         &mut self,
         paths: &[PathBuf],
@@ -309,6 +404,9 @@ impl PdfWorkspace {
         }
         let mut docs_bytes: Vec<Vec<u8>> = Vec::with_capacity(paths.len());
         for p in paths {
+            if !p.is_file() {
+                return Err(format!("Dosya bulunamadı: {}", p.display()));
+            }
             let b = std::fs::read(p)
                 .map_err(|e| format!("{} okunamadı: {}", p.display(), e))?;
             docs_bytes.push(b);
@@ -325,12 +423,10 @@ impl PdfWorkspace {
             return Err("Eklenecek PDF bulunamadı.".to_string());
         }
         if !self.is_open() {
-            let mut base = Document::load_mem(&others[0])
-                .map_err(|e| format!("İlk PDF açılamadı: {}", e))?;
+            let mut base = load_lopdf_from_slice(&others[0])?;
             let mut total_added = ordered_page_ids(&base)?.len();
             for extra in others.iter().skip(1) {
-                let extra_doc = Document::load_mem(extra)
-                    .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?;
+                let extra_doc = load_lopdf_from_slice(extra)?;
                 total_added += merge_document_pages(&mut base, extra_doc, None)?;
             }
             let out = save_doc_to_bytes(&mut base)?;
@@ -343,8 +439,7 @@ impl PdfWorkspace {
         let mut cursor = insert_after;
         let mut added = 0usize;
         for extra in others {
-            let extra_doc = Document::load_mem(extra)
-                .map_err(|e| format!("Eklenen PDF geçersiz veya şifreli: {}", e))?;
+            let extra_doc = load_lopdf_from_slice(extra)?;
             let n = merge_document_pages(&mut doc, extra_doc, cursor)?;
             added += n;
             if let Some(ref mut pos) = cursor {
@@ -416,7 +511,6 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
-    /// Normalize `[x0, y0, x1, y1]` (0..1, üstten aşağı) dikdörtgenine göre sayfayı kırpar.
     pub fn crop_page(&mut self, page_idx: usize, norm_rect: [f32; 4]) -> Result<(), String> {
         let mut doc = self.load_lopdf()?;
         let page_ids = ordered_page_ids(&doc)?;
@@ -440,35 +534,25 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
-    /// Seçilen sayfalardan bağımsız yeni bir PDF bayt dizisi üretir.
     pub fn extract_pages_bytes(&self, indices: &[usize]) -> Result<Vec<u8>, String> {
         let mut doc = self.load_lopdf()?;
-        let page_ids = ordered_page_ids(&doc)?;
-        let selected: Vec<ObjectId> = indices
-            .iter()
-            .filter_map(|&i| page_ids.get(i).copied())
-            .collect();
-        if selected.is_empty() {
-            return Err("Çıkarılacak en az bir geçerli sayfa seçin.".to_string());
-        }
-        let pages_root = get_pages_root_id(&doc)?;
-        rebuild_flat_page_tree(&mut doc, pages_root, &selected)?;
-        doc.prune_objects();
-        save_doc_to_bytes(&mut doc)
+        extract_from_loaded_doc(&mut doc, indices)
     }
 
-    /// Belgeyi birden fazla sayfa grubuna bölüp `.zip` arşivi olarak döndürür.
+    /// Belgeyi tek sefer ayrıştırıp birden fazla sayfa grubuna böler (`O(1)` parse).
     pub fn split_pages_zip(&self, groups: &[Vec<usize>]) -> Result<Vec<u8>, String> {
         if groups.is_empty() {
             return Err("Bölünecek sayfa grubu belirtin.".to_string());
         }
+        let base_doc = self.load_lopdf()?;
         let mut buf = Cursor::new(Vec::new());
         {
             let mut zip = ZipWriter::new(&mut buf);
             let opts = SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
             for (idx, group) in groups.iter().enumerate() {
-                let pdf_bytes = self.extract_pages_bytes(group)?;
+                let mut cloned = base_doc.clone();
+                let pdf_bytes = extract_from_loaded_doc(&mut cloned, group)?;
                 zip.start_file(format!("Bolum-{}.pdf", idx + 1), opts)
                     .map_err(|e| format!("ZIP yazılamadı: {}", e))?;
                 zip.write_all(&pdf_bytes)
@@ -479,7 +563,8 @@ impl PdfWorkspace {
         Ok(buf.into_inner())
     }
 
-    /// Metin kutusu ekler veya mevcut bir alanı beyaz kutuyla örtüp yerine yeni metin yazar.
+    /// Metin kutusu ekler veya mevcut bir alanı beyaz kutuyla örtüp yerine yeni metin yazar
+    /// (döndürülmüş sayfalarda da dik ve okunaklı yazar!).
     pub fn add_text_overlay(
         &mut self,
         page_idx: usize,
@@ -499,6 +584,7 @@ impl PdfWorkspace {
             .get(page_idx)
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let font_res = ensure_helvetica_font(&mut doc, pid)?;
 
         let mut ops: Vec<Operation> = Vec::new();
@@ -516,8 +602,7 @@ impl PdfWorkspace {
         if !trimmed.is_empty() {
             let sz = font_size.clamp(6.0, 96.0);
             let lines: Vec<&str> = trimmed.lines().collect();
-            let start_x = pdf_box[0] + 2.0;
-            let start_y = (pdf_box[3] - sz).max(pdf_box[1] + 2.0);
+            let (tx, ty, a, b, c, d) = upright_text_matrix(pdf_box, sz, rot);
             ops.push(Operation::new(
                 "rg",
                 vec![rgb[0].into(), rgb[1].into(), rgb[2].into()],
@@ -528,7 +613,10 @@ impl PdfWorkspace {
                 vec![Object::Name(font_res.into_bytes()), sz.into()],
             ));
             ops.push(Operation::new("TL", vec![(sz * 1.25).into()]));
-            ops.push(Operation::new("Td", vec![start_x.into(), start_y.into()]));
+            ops.push(Operation::new(
+                "Tm",
+                vec![a.into(), b.into(), c.into(), d.into(), tx.into(), ty.into()],
+            ));
             for (i, line) in lines.iter().enumerate() {
                 let encoded = encode_winansi_turkish_safe(line);
                 if i == 0 {
@@ -546,7 +634,6 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
-    /// PNG/JPEG görseli veya çizilmiş şeffaf imzayı sayfanın belirtilen alanına yerleştirir.
     pub fn add_image_overlay(
         &mut self,
         page_idx: usize,
@@ -559,10 +646,10 @@ impl PdfWorkspace {
             .get(page_idx)
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let w = (pdf_box[2] - pdf_box[0]).max(8.0);
         let h = (pdf_box[3] - pdf_box[1]).max(8.0);
 
-        // Şeffaflık / renk uzayı uyumsuzluklarını önlemek için temiz RGB/SMask veya JPEG/PNG XObject oluştur
         let dyn_img = image::load_from_memory(image_bytes)
             .map_err(|e| format!("Görsel okunamadı: {}", e))?;
         let rgba = dyn_img.to_rgba8();
@@ -570,7 +657,6 @@ impl PdfWorkspace {
         let has_alpha = rgba.pixels().any(|p| p[3] < 250);
 
         let img_stream = if has_alpha {
-            // Şeffaf PNG (ör. imza): RGB + ayrı Flate SMask kanalı ile arka planı bozmadan bindir!
             let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
             let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
             for px in rgba.pixels() {
@@ -608,7 +694,6 @@ impl PdfWorkspace {
             let _ = main_img.compress();
             main_img
         } else {
-            // Opak görsel: yüksek kaliteli JPEG XObject (düşük dosya boyutu!)
             let rgb = dyn_img.to_rgb8();
             let mut jpg = Vec::new();
             let mut enc = JpegEncoder::new_with_quality(&mut jpg, 88);
@@ -630,21 +715,18 @@ impl PdfWorkspace {
 
         let img_id = doc.add_object(img_stream);
         let xobj_name = format!("AnvilImg{}", img_id.0);
-        register_page_resource(&mut doc, pid, b"XObject", xobj_name.as_bytes(), Object::Reference(img_id))?;
+        register_page_resource(
+            &mut doc,
+            pid,
+            b"XObject",
+            xobj_name.as_bytes(),
+            Object::Reference(img_id),
+        )?;
 
+        let cm = upright_image_matrix(pdf_box, w, h, rot);
         let ops = vec![
             Operation::new("q", vec![]),
-            Operation::new(
-                "cm",
-                vec![
-                    w.into(),
-                    0.0.into(),
-                    0.0.into(),
-                    h.into(),
-                    pdf_box[0].into(),
-                    pdf_box[1].into(),
-                ],
-            ),
+            Operation::new("cm", cm.into_iter().map(Object::from).collect()),
             Operation::new("Do", vec![Object::Name(xobj_name.into_bytes())]),
             Operation::new("Q", vec![]),
         ];
@@ -653,7 +735,6 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
-    /// Yarı saydam vurgulama (highlight) ekler (hem görsel katman hem standart PDF `/Highlight` notu).
     pub fn add_highlight(
         &mut self,
         page_idx: usize,
@@ -676,7 +757,13 @@ impl PdfWorkspace {
             "BM" => "Multiply",
         });
         let gs_name = format!("AnvilHL{}", gs_id.0);
-        register_page_resource(&mut doc, pid, b"ExtGState", gs_name.as_bytes(), Object::Reference(gs_id))?;
+        register_page_resource(
+            &mut doc,
+            pid,
+            b"ExtGState",
+            gs_name.as_bytes(),
+            Object::Reference(gs_id),
+        )?;
 
         let ops = vec![
             Operation::new("q", vec![]),
@@ -695,37 +782,109 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
-    /// Kalıcı karartma (Redaction): seçili alandaki notları siler ve kalıcı siyah kapatma uygular.
+    /// Gerçek Kalıcı Karartma (True Redaction — KVKK/GDPR güvenli!):
+    /// Sayfayı yüksek çözünürlükte düzleştirir, karartılan alanı piksel düzeyinde kalıcı siyaha boyar,
+    /// altındaki TÜM seçilebilir metin/akış/XObject/notları tamamen kaldırır (asla kopyalanamaz!).
     pub fn redact_area(&mut self, page_idx: usize, norm_rect: [f32; 4]) -> Result<(), String> {
+        let (rw, rh, mut rgba) = self.render_page_rgba(page_idx, 1800)?;
+        let x0 = norm_rect[0].min(norm_rect[2]).clamp(0.0, 1.0);
+        let x1 = norm_rect[0].max(norm_rect[2]).clamp(0.0, 1.0);
+        let y0 = norm_rect[1].min(norm_rect[3]).clamp(0.0, 1.0);
+        let y1 = norm_rect[1].max(norm_rect[3]).clamp(0.0, 1.0);
+        if (x1 - x0) < 0.005 || (y1 - y0) < 0.005 {
+            return Err("Karartılacak alan çok küçük — daha geniş bir alan seçin.".to_string());
+        }
+
+        let px0 = ((x0 * rw as f32).floor() as usize).min(rw);
+        let px1 = ((x1 * rw as f32).ceil() as usize).min(rw);
+        let py0 = ((y0 * rh as f32).floor() as usize).min(rh);
+        let py1 = ((y1 * rh as f32).ceil() as usize).min(rh);
+        for py in py0..py1 {
+            for px in px0..px1 {
+                let off = (py * rw + px) * 4;
+                rgba[off] = 0;
+                rgba[off + 1] = 0;
+                rgba[off + 2] = 0;
+                rgba[off + 3] = 255;
+            }
+        }
+
+        let mut rgb = Vec::with_capacity(rw * rh * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.push(px[0]);
+            rgb.push(px[1]);
+            rgb.push(px[2]);
+        }
+        let mut jpg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpg, 92);
+        enc.encode(&rgb, rw as u32, rh as u32, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Karartma çıktısı kodlanamadı: {}", e))?;
+
         let mut doc = self.load_lopdf()?;
         let page_ids = ordered_page_ids(&doc)?;
         let pid = *page_ids
             .get(page_idx)
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
-        let w = (pdf_box[2] - pdf_box[0]).max(4.0);
-        let h = (pdf_box[3] - pdf_box[1]).max(4.0);
-
-        // Alanla kesişen PDF notlarını temizle
         remove_intersecting_annots(&mut doc, pid, pdf_box);
 
+        let (vis_w, vis_h) = self
+            .page_sizes
+            .get(page_idx)
+            .copied()
+            .unwrap_or((595.0, 842.0));
+
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => rw as i64,
+                "Height" => rh as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            jpg,
+        ));
         let ops = vec![
             Operation::new("q", vec![]),
-            Operation::new("rg", vec![0.0.into(), 0.0.into(), 0.0.into()]),
             Operation::new(
-                "re",
-                vec![pdf_box[0].into(), pdf_box[1].into(), w.into(), h.into()],
+                "cm",
+                vec![
+                    vis_w.into(),
+                    0.0.into(),
+                    0.0.into(),
+                    vis_h.into(),
+                    0.0.into(),
+                    0.0.into(),
+                ],
             ),
-            Operation::new("f", vec![]),
+            Operation::new("Do", vec![Object::Name(b"RedactedPage".to_vec())]),
             Operation::new("Q", vec![]),
         ];
-        append_page_operations(&mut doc, pid, ops)?;
+        let content_bytes = Content { operations: ops }
+            .encode()
+            .map_err(|e| format!("İçerik kodlanamadı: {}", e))?;
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+
+        if let Ok(page_dict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+            page_dict.set("MediaBox", vec![0.0.into(), 0.0.into(), vis_w.into(), vis_h.into()]);
+            page_dict.remove(b"CropBox");
+            page_dict.set("Rotate", Object::Integer(0));
+            page_dict.set("Contents", Object::Reference(content_id));
+            page_dict.set(
+                "Resources",
+                dictionary! {
+                    "XObject" => dictionary! { "RedactedPage" => img_id },
+                },
+            );
+        }
+
         doc.prune_objects();
         let out = save_doc_to_bytes(&mut doc)?;
         self.commit_edited_bytes(out)
     }
 
-    /// Sayfaya standart PDF yapışkan not (`/Subtype /Text`) ekler ve küçük sarı not simgesi çizer.
     pub fn add_sticky_note(
         &mut self,
         page_idx: usize,
@@ -751,6 +910,12 @@ impl PdfWorkspace {
                 (norm_pt[1] + 0.03).min(1.0),
             ],
         )?;
+        // Standart PDF UTF-16BE BOM — Adobe/Edge/Chrome'da tüm Türkçe karakterler 100% düzgün görünür!
+        let mut utf16_bytes = Vec::with_capacity(2 + trimmed.len() * 2);
+        utf16_bytes.extend_from_slice(&[0xFE, 0xFF]);
+        for u in trimmed.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_be_bytes());
+        }
         let annot_id = doc.add_object(dictionary! {
             "Type" => "Annot",
             "Subtype" => "Text",
@@ -760,14 +925,13 @@ impl PdfWorkspace {
                 (box_rect[0] + 18.0).into(),
                 (box_rect[1] + 18.0).into(),
             ],
-            "Contents" => Object::string_literal(trimmed.as_bytes().to_vec()),
+            "Contents" => Object::string_literal(utf16_bytes),
             "T" => Object::string_literal("AnvilPress Notu"),
             "C" => vec![1.0.into(), 0.85.into(), 0.2.into()],
             "Name" => "Comment",
         });
         append_page_annot(&mut doc, pid, annot_id)?;
 
-        // Sayfada görünür küçük sarı not rozeti çiz
         let ops = vec![
             Operation::new("q", vec![]),
             Operation::new("rg", vec![0.98.into(), 0.80.into(), 0.15.into()]),
@@ -783,7 +947,34 @@ impl PdfWorkspace {
         append_page_operations(&mut doc, pid, ops)?;
 
         let out = save_doc_to_bytes(&mut doc)?;
-        self.commit_edited_bytes(out)
+        self.commit_edited_bytes(out)?;
+        if self.byte_len() > 32 * 1024 * 1024 {
+            self.notes_cache_rev = self.revision;
+            self.notes_cache.entry(page_idx).or_default().push(PageNote {
+                norm_pos: [norm_pt[0].clamp(0.0, 0.96), norm_pt[1].clamp(0.0, 0.96)],
+                content: trimmed.to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Önbellekli sayfa notları okuyucu — UI karesinde ASLA 32 MB+ PDF'yi senkron ayrıştırmaz!
+    pub fn list_page_notes_cached(&mut self, page_idx: usize) -> Vec<PageNote> {
+        if self.notes_cache_rev != self.revision {
+            self.notes_cache.clear();
+            self.notes_cache_rev = self.revision;
+        }
+        if let Some(cached) = self.notes_cache.get(&page_idx) {
+            return cached.clone();
+        }
+        // Büyük belgelerde (32 MB+) UI iş parçacığında tam `lopdf` ayrıştırması YAPMA!
+        if self.byte_len() > 32 * 1024 * 1024 {
+            self.notes_cache.insert(page_idx, Vec::new());
+            return Vec::new();
+        }
+        let notes = self.list_page_notes(page_idx);
+        self.notes_cache.insert(page_idx, notes.clone());
+        notes
     }
 
     pub fn list_page_notes(&self, page_idx: usize) -> Vec<PageNote> {
@@ -799,6 +990,7 @@ impl PdfWorkspace {
         let page_box = get_page_box(&doc, pid);
         let pw = (page_box[2] - page_box[0]).max(1.0);
         let ph = (page_box[3] - page_box[1]).max(1.0);
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let mut out = Vec::new();
         let Ok(dict) = doc.get_object(pid).and_then(Object::as_dict) else {
             return out;
@@ -835,7 +1027,7 @@ impl PdfWorkspace {
                 .get(b"Contents")
                 .ok()
                 .and_then(|o| o.as_str().ok())
-                .map(|b| String::from_utf8_lossy(b).to_string())
+                .map(decode_pdf_text_string)
                 .unwrap_or_default();
             if content.is_empty() {
                 continue;
@@ -845,167 +1037,220 @@ impl PdfWorkspace {
                 .ok()
                 .and_then(parse_rect_array)
                 .unwrap_or([page_box[0], page_box[1], page_box[0] + 16.0, page_box[1] + 16.0]);
-            let nx = ((rect[0] - page_box[0]) / pw).clamp(0.0, 0.98);
-            let ny = (1.0 - (rect[3] - page_box[1]) / ph).clamp(0.0, 0.98);
+            let rx = ((rect[0] - page_box[0]) / pw).clamp(0.0, 0.98);
+            let ry = ((rect[3] - page_box[1]) / ph).clamp(0.0, 0.98);
+            let (nx, ny) = match rot {
+                90 => (ry, rx),
+                180 => (1.0 - rx, ry),
+                270 => (1.0 - ry, 1.0 - rx),
+                _ => (rx, 1.0 - ry),
+            };
             out.push(PageNote {
-                norm_pos: [nx, ny],
+                norm_pos: [nx.clamp(0.0, 0.96), ny.clamp(0.0, 0.96)],
                 content,
             });
         }
         out
     }
 
-    /// PDF içindeki gömülü görselleri hedef çözünürlük/kaliteye düşürerek ve akışları sıkıştırarak boyutu küçültür.
+    #[allow(dead_code)]
     pub fn compress_pdf(&mut self, preset: CompressionPreset) -> Result<(usize, usize), String> {
-        let before = self.byte_len();
-        let mut doc = self.load_lopdf()?;
-        let (max_dim, quality) = preset.params();
-
-        let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
-        for id in obj_ids {
-            let is_img = doc
-                .objects
-                .get(&id)
-                .and_then(|o| o.as_stream().ok())
-                .and_then(|s| s.dict.get(b"Subtype").ok())
-                .and_then(|v| v.as_name().ok())
-                .map(|n| n == b"Image")
-                .unwrap_or(false);
-            if !is_img {
-                continue;
-            }
-            let has_smask = doc
-                .objects
-                .get(&id)
-                .and_then(|o| o.as_stream().ok())
-                .map(|s| s.dict.has(b"SMask") || s.dict.has(b"Mask"))
-                .unwrap_or(false);
-            if has_smask {
-                continue;
-            }
-
-            let raw_bytes = doc
-                .objects
-                .get(&id)
-                .and_then(|o| o.as_stream().ok())
-                .map(|s| s.content.clone());
-            let Some(bytes) = raw_bytes else { continue };
-            let Ok(img) = image::load_from_memory(&bytes) else {
-                continue;
-            };
-            let (iw, ih) = (img.width(), img.height());
-            let resized = if iw.max(ih) > max_dim {
-                img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
-            } else {
-                img
-            };
-            let rgb = resized.to_rgb8();
-            let mut jpg = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
-            if enc.encode_image(&rgb).is_ok() && jpg.len() < bytes.len() {
-                if let Some(Object::Stream(ref mut st)) = doc.objects.get_mut(&id) {
-                    st.dict.set("Width", rgb.width() as i64);
-                    st.dict.set("Height", rgb.height() as i64);
-                    st.dict.set("ColorSpace", "DeviceRGB");
-                    st.dict.set("BitsPerComponent", 8);
-                    st.dict.set("Filter", "DCTDecode");
-                    st.dict.remove(b"DecodeParms");
-                    st.set_content(jpg);
-                }
-            }
-        }
-
-        doc.prune_objects();
-        doc.compress();
-        let out = save_doc_to_bytes(&mut doc)?;
-        let after = out.len();
-        if after >= before {
-            return Err("Bu kalite ayarıyla dosya boyutu daha fazla küçülmedi; daha düşük kalite deneyin.".to_string());
-        }
+        let Some(ref data) = self.bytes else {
+            return Err("Önce bir PDF açın.".to_string());
+        };
+        let (out, before, after) = compress_pdf_bytes(data.as_slice(), preset)?;
         self.commit_edited_bytes(out)?;
         Ok((before, after))
     }
 
-    pub fn extract_page_text(&self, page_idx: usize) -> String {
-        let Ok(doc) = self.load_lopdf() else {
-            return String::new();
+    /// Tek seferde tüm sayfaların metinlerini çıkarır (`O(1)` PDF ayrıştırma!).
+    #[allow(dead_code)]
+    pub fn extract_all_pages_text(&self) -> Result<Vec<String>, String> {
+        let Some(ref data) = self.bytes else {
+            return Err("Önce bir PDF açın.".to_string());
         };
-        let page_num = (page_idx + 1) as u32;
-        doc.extract_text(&[page_num]).unwrap_or_default()
+        extract_all_pages_text_from_slice(data.as_slice(), self.page_count())
     }
 
+    #[allow(dead_code)]
     pub fn search_text(&self, query: &str) -> Vec<SearchHit> {
-        let q = fold_turkish(query.trim());
-        if q.is_empty() {
-            return Vec::new();
-        }
-        let Ok(doc) = self.load_lopdf() else {
+        let Some(ref data) = self.bytes else {
             return Vec::new();
         };
-        let mut hits = Vec::new();
-        for idx in 0..self.page_count() {
-            let txt = doc.extract_text(&[(idx + 1) as u32]).unwrap_or_default();
-            if txt.trim().is_empty() {
+        search_text_in_bytes(data.as_slice(), self.page_count(), query)
+    }
+
+    #[allow(dead_code)]
+    pub fn run_windows_ocr(&mut self, indices: &[usize]) -> Result<usize, String> {
+        let Some(ref data) = self.bytes else {
+            return Err("Önce bir PDF açın.".to_string());
+        };
+        let (maybe_new, count) = run_windows_ocr_on_bytes(Arc::clone(data), indices)?;
+        if let Some(new_bytes) = maybe_new {
+            self.commit_edited_bytes(new_bytes)?;
+        }
+        Ok(count)
+    }
+}
+
+pub fn compress_pdf_bytes(
+    raw: &[u8],
+    preset: CompressionPreset,
+) -> Result<(Vec<u8>, usize, usize), String> {
+    let before = raw.len();
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let (max_dim, quality) = preset.params();
+
+    let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
+    for id in obj_ids {
+        let meta = doc.objects.get(&id).and_then(|o| o.as_stream().ok()).map(|s| {
+            let is_img = s
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|v| v.as_name().ok())
+                .map(|n| n == b"Image")
+                .unwrap_or(false);
+            let has_mask = s.dict.has(b"SMask") || s.dict.has(b"Mask");
+            // CMYK veya Indexed renk uzaylarını ters/bozuk renklere çevirmemek için atla!
+            let is_rgb_or_gray = s
+                .dict
+                .get(b"ColorSpace")
+                .ok()
+                .and_then(|v| v.as_name().ok())
+                .map(|n| n == b"DeviceRGB" || n == b"DeviceGray")
+                .unwrap_or(false);
+            (is_img && !has_mask && is_rgb_or_gray, s.content.clone())
+        });
+        let Some((eligible, bytes)) = meta else { continue };
+        if !eligible {
+            continue;
+        }
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            continue;
+        };
+        let (iw, ih) = (img.width(), img.height());
+        let resized = if iw.max(ih) > max_dim {
+            img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
+        let rgb = resized.to_rgb8();
+        let mut jpg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
+        if enc.encode_image(&rgb).is_ok() && jpg.len() < bytes.len() {
+            if let Some(Object::Stream(ref mut st)) = doc.objects.get_mut(&id) {
+                st.dict.set("Width", rgb.width() as i64);
+                st.dict.set("Height", rgb.height() as i64);
+                st.dict.set("ColorSpace", "DeviceRGB");
+                st.dict.set("BitsPerComponent", 8);
+                st.dict.set("Filter", "DCTDecode");
+                st.dict.remove(b"DecodeParms");
+                st.dict.remove(b"Decode");
+                st.set_content(jpg);
+            }
+        }
+    }
+
+    doc.prune_objects();
+    doc.compress();
+    let out = save_doc_to_bytes(&mut doc)?;
+    let after = out.len();
+    if after >= before {
+        return Err(
+            "Bu kalite ayarıyla dosya boyutu daha fazla küçülmedi; daha düşük kalite deneyin."
+                .to_string(),
+        );
+    }
+    Ok((out, before, after))
+}
+
+pub fn extract_all_pages_text_from_slice(
+    raw: &[u8],
+    page_count: usize,
+) -> Result<Vec<String>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let mut out = Vec::with_capacity(page_count);
+    for idx in 0..page_count {
+        out.push(doc.extract_text(&[(idx + 1) as u32]).unwrap_or_default());
+    }
+    Ok(out)
+}
+
+pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<SearchHit> {
+    let q = fold_turkish(query.trim());
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let Ok(texts) = extract_all_pages_text_from_slice(raw, page_count) else {
+        return Vec::new();
+    };
+    let mut hits = Vec::new();
+    for (idx, txt) in texts.iter().enumerate() {
+        if txt.trim().is_empty() {
+            continue;
+        }
+        for line in txt.lines() {
+            let l = line.trim();
+            if l.is_empty() {
                 continue;
             }
-            for line in txt.lines() {
-                let l = line.trim();
-                if l.is_empty() {
-                    continue;
-                }
-                if fold_turkish(l).contains(&q) {
-                    let snippet: String = l.chars().take(90).collect();
-                    hits.push(SearchHit {
-                        page_index: idx,
-                        snippet,
-                    });
-                }
+            if fold_turkish(l).contains(&q) {
+                let snippet: String = l.chars().take(90).collect();
+                hits.push(SearchHit {
+                    page_index: idx,
+                    snippet,
+                });
             }
         }
-        hits
     }
+    hits
+}
 
-    /// Windows 10/11 yerleşik `Windows.Media.Ocr` API'si ile taranmış sayfalara görünmez aranabilir metin katmanı ekler.
-    pub fn run_windows_ocr(&mut self, indices: &[usize]) -> Result<usize, String> {
-        #[cfg(not(windows))]
-        {
-            let _ = indices;
-            return Err("Yerleşik OCR yalnızca Windows 10/11 üzerinde desteklenir.".to_string());
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub fn run_windows_ocr_on_bytes(
+    data: Arc<Vec<u8>>,
+    indices: &[usize],
+) -> Result<(Option<Vec<u8>>, usize), String> {
+    #[cfg(not(windows))]
+    {
+        let _ = (data, indices);
+        return Err("Yerleşik OCR yalnızca Windows 10/11 üzerinde desteklenir.".to_string());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-            let mut doc = self.load_lopdf()?;
-            let page_ids = ordered_page_ids(&doc)?;
-            let mut processed = 0usize;
+        let mut doc = load_lopdf_from_slice(data.as_slice())?;
+        let page_ids = ordered_page_ids(&doc)?;
+        let mut renderer = RenderEngine::default();
+        let mut processed = 0usize;
 
-            for &idx in indices {
-                let Some(&pid) = page_ids.get(idx) else {
-                    continue;
-                };
-                if !doc
-                    .extract_text(&[(idx + 1) as u32])
-                    .unwrap_or_default()
-                    .trim()
-                    .is_empty()
-                {
-                    continue;
-                }
-                let (w, h, rgba) = self.render_page_rgba(idx, 1800)?;
-                let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
-                    .ok_or_else(|| "OCR görseli oluşturulamadı.".to_string())?;
-                let tmp_png = std::env::temp_dir().join(format!(
-                    "anvilpress_ocr_{}_{}.png",
-                    std::process::id(),
-                    idx
-                ));
-                img.save(&tmp_png)
-                    .map_err(|e| format!("OCR geçici PNG yazılamadı: {}", e))?;
+        for &idx in indices {
+            let Some(&pid) = page_ids.get(idx) else {
+                continue;
+            };
+            if !doc
+                .extract_text(&[(idx + 1) as u32])
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
+            {
+                continue;
+            }
+            let (w, h, rgba) = renderer.render_rgba(1, Arc::clone(&data), idx, 1800)?;
+            let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba)
+                .ok_or_else(|| "OCR görseli oluşturulamadı.".to_string())?;
+            let tmp_png = std::env::temp_dir().join(format!(
+                "anvilpress_ocr_{}_{}.png",
+                std::process::id(),
+                idx
+            ));
+            img.save(&tmp_png)
+                .map_err(|e| format!("OCR geçici PNG yazılamadı: {}", e))?;
 
-                let ps_script = format!(
-                    r#"$ErrorActionPreference='Stop'
+            let ps_script = format!(
+                r#"$ErrorActionPreference='Stop'
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 $null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
 $null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
@@ -1025,69 +1270,61 @@ if ($null -eq $eng) {{ throw 'Windows OCR dil paketi bulunamadi' }}
 $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 Write-Output $res.Text"#,
-                    tmp_png.display().to_string().replace('\'', "''")
-                );
+                tmp_png.display().to_string().replace('\'', "''")
+            );
 
-                let output = std::process::Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                let _ = std::fs::remove_file(&tmp_png);
+            let output = std::process::Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let _ = std::fs::remove_file(&tmp_png);
 
-                let out = output.map_err(|e| format!("Windows OCR başlatılamadı: {}", e))?;
-                if !out.status.success() {
-                    let err_s = String::from_utf8_lossy(&out.stderr);
-                    return Err(format!(
-                        "Windows OCR çalıştırılamadı (Ayarlar → Dil paketleri gerekli olabilir): {}",
-                        err_s.trim()
-                    ));
-                }
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if text.is_empty() {
-                    continue;
-                }
-
-                // Görünmez aranabilir metin katmanı (3 Tr) olarak sayfaya göm
-                let font_res = ensure_helvetica_font(&mut doc, pid)?;
-                let pbox = get_page_box(&doc, pid);
-                let mut ops = vec![
-                    Operation::new("q", vec![]),
-                    Operation::new("BT", vec![]),
-                    Operation::new("Tr", vec![3.into()]), // invisible searchable text
-                    Operation::new(
-                        "Tf",
-                        vec![Object::Name(font_res.into_bytes()), 10.0.into()],
-                    ),
-                    Operation::new("TL", vec![12.0.into()]),
-                    Operation::new(
-                        "Td",
-                        vec![(pbox[0] + 12.0).into(), (pbox[3] - 18.0).into()],
-                    ),
-                ];
-                for (i, line) in text.lines().enumerate() {
-                    let enc = encode_winansi_turkish_safe(line);
-                    if i == 0 {
-                        ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
-                    } else {
-                        ops.push(Operation::new("'", vec![Object::string_literal(enc)]));
-                    }
-                }
-                ops.push(Operation::new("ET", vec![]));
-                ops.push(Operation::new("Q", vec![]));
-                append_page_operations(&mut doc, pid, ops)?;
-                processed += 1;
+            let out = output.map_err(|e| format!("Windows OCR başlatılamadı: {}", e))?;
+            if !out.status.success() {
+                let err_s = String::from_utf8_lossy(&out.stderr);
+                return Err(format!(
+                    "Windows OCR çalıştırılamadı (Ayarlar → Dil paketleri gerekli olabilir): {}",
+                    err_s.trim()
+                ));
+            }
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if text.is_empty() {
+                continue;
             }
 
-            if processed > 0 {
-                let bytes = save_doc_to_bytes(&mut doc)?;
-                self.commit_edited_bytes(bytes)?;
+            let font_res = ensure_helvetica_font(&mut doc, pid)?;
+            let pbox = get_page_box(&doc, pid);
+            let mut ops = vec![
+                Operation::new("q", vec![]),
+                Operation::new("BT", vec![]),
+                Operation::new("Tr", vec![3.into()]),
+                Operation::new("Tf", vec![Object::Name(font_res.into_bytes()), 10.0.into()]),
+                Operation::new("TL", vec![12.0.into()]),
+                Operation::new("Td", vec![(pbox[0] + 12.0).into(), (pbox[3] - 18.0).into()]),
+            ];
+            for (i, line) in text.lines().enumerate() {
+                let enc = encode_winansi_turkish_safe(line);
+                if i == 0 {
+                    ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+                } else {
+                    ops.push(Operation::new("'", vec![Object::string_literal(enc)]));
+                }
             }
-            Ok(processed)
+            ops.push(Operation::new("ET", vec![]));
+            ops.push(Operation::new("Q", vec![]));
+            append_page_operations(&mut doc, pid, ops)?;
+            processed += 1;
+        }
+
+        if processed > 0 {
+            let bytes = save_doc_to_bytes(&mut doc)?;
+            Ok((Some(bytes), processed))
+        } else {
+            Ok((None, 0))
         }
     }
 }
 
-/// Testler ve yeni boş belge oluşturma için temiz, geçerli bir A4 PDF üretir.
 pub fn create_sample_pdf(pages_text: &[&str]) -> Result<Vec<u8>, String> {
     let mut doc = Document::with_version("1.5");
     let pages_id = doc.new_object_id();
@@ -1149,7 +1386,6 @@ pub fn create_sample_pdf(pages_text: &[&str]) -> Result<Vec<u8>, String> {
     save_doc_to_bytes(&mut doc)
 }
 
-/// `"1-3, 5, 7-8"` gibi sayfa aralığı ifadelerini 0-tabanlı sıralı indekslere ayrıştırır.
 pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> {
     if total == 0 {
         return Err("Belgede sayfa yok.".to_string());
@@ -1201,7 +1437,6 @@ pub fn fold_turkish(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
-            // PDF'lerde WinAnsi fontlar İ -> I olarak kodlayabildiğinden I/İ/ı tümünü i olarak katla
             'İ' | 'I' | 'ı' => out.push('i'),
             'Ş' | 'ş' => out.push('s'),
             'Ğ' | 'ğ' => out.push('g'),
@@ -1221,6 +1456,20 @@ pub fn fold_turkish(s: &str) -> String {
     out
 }
 
+fn decode_pdf_text_string(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        String::from_utf8_lossy(&bytes[3..]).to_string()
+    } else {
+        String::from_utf8_lossy(bytes).to_string()
+    }
+}
+
 fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(s.len());
     for ch in s.chars() {
@@ -1238,6 +1487,10 @@ fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
             'ü' => out.push(0xFC),
             'Ü' => out.push(0xDC),
             '€' => out.push(0x80),
+            '—' | '–' => out.push(0x96),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '•' => out.push(0x95),
             c if (c as u32) <= 0xFF => out.push(c as u8),
             _ => out.push(b'?'),
         }
@@ -1245,11 +1498,87 @@ fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
     out
 }
 
+fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
+    let mut doc = catch_unwind(AssertUnwindSafe(|| Document::load_mem(raw)))
+        .map_err(|_| "PDF nesneleri ayrıştırılırken beklenmeyen bir hata yakalandı.".to_string())?
+        .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?;
+    if doc.is_encrypted() {
+        if doc.decrypt("").is_err() {
+            return Err("Bu PDF şifre korumalı olduğu için düzenlenemez.".to_string());
+        }
+    }
+    Ok(doc)
+}
+
+fn extract_from_loaded_doc(doc: &mut Document, indices: &[usize]) -> Result<Vec<u8>, String> {
+    let page_ids = ordered_page_ids(doc)?;
+    let selected: Vec<ObjectId> = indices
+        .iter()
+        .filter_map(|&i| page_ids.get(i).copied())
+        .collect();
+    if selected.is_empty() {
+        return Err("Çıkarılacak en az bir geçerli sayfa seçin.".to_string());
+    }
+    let pages_root = get_pages_root_id(doc)?;
+    rebuild_flat_page_tree(doc, pages_root, &selected)?;
+    doc.prune_objects();
+    save_doc_to_bytes(doc)
+}
+
 fn save_doc_to_bytes(doc: &mut Document) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| format!("PDF kaydedilemedi: {}", e))?;
     Ok(out)
+}
+
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("pdf.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Geçici PDF yazılamadı: {}", e))?;
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+        }
+        let to_w = |p: &Path| {
+            OsStr::new(p)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let src_w = to_w(&tmp);
+        let dst_w = to_w(path);
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "PDF kaydedilemedi (dosya başka bir programda açık olabilir): {}",
+                path.display()
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            format!("PDF kaydedilemedi: {}", e)
+        })
+    }
 }
 
 fn ordered_page_ids(doc: &Document) -> Result<Vec<ObjectId>, String> {
@@ -1276,11 +1605,48 @@ fn get_pages_root_id(doc: &Document) -> Result<ObjectId, String> {
         .map_err(|_| "PDF /Pages kökü bulunamadı.".to_string())
 }
 
+/// Düzleştirmeden önce ara `/Pages` düğümlerindeki miras alınan tüm öznitelikleri (`MediaBox`,
+/// `CropBox`, `Resources`, `Rotate`) sayfa sözlüğüne kopyalar — böylece hiçbir sayfa boş kalmaz!
+fn materialize_inherited_page_attrs(doc: &mut Document, page_ids: &[ObjectId]) {
+    let mut resolved: Vec<(ObjectId, Vec<(&'static [u8], Object)>)> = Vec::with_capacity(page_ids.len());
+    for &pid in page_ids {
+        let mut attrs = Vec::new();
+        for key in [
+            b"MediaBox".as_slice(),
+            b"CropBox".as_slice(),
+            b"Resources".as_slice(),
+            b"Rotate".as_slice(),
+        ] {
+            let has_own = doc
+                .get_object(pid)
+                .and_then(Object::as_dict)
+                .map(|d| d.has(key))
+                .unwrap_or(false);
+            if !has_own {
+                if let Some(val) = resolve_inherited_attr(doc, pid, key) {
+                    attrs.push((key, val));
+                }
+            }
+        }
+        if !attrs.is_empty() {
+            resolved.push((pid, attrs));
+        }
+    }
+    for (pid, attrs) in resolved {
+        if let Ok(d) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+            for (k, v) in attrs {
+                d.set(k.to_vec(), v);
+            }
+        }
+    }
+}
+
 fn rebuild_flat_page_tree(
     doc: &mut Document,
     pages_root: ObjectId,
     ordered_pages: &[ObjectId],
 ) -> Result<(), String> {
+    materialize_inherited_page_attrs(doc, ordered_pages);
     for &pid in ordered_pages {
         if let Ok(dict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
             dict.set("Parent", Object::Reference(pages_root));
@@ -1308,19 +1674,18 @@ fn merge_document_pages(
     let base_pages = ordered_page_ids(base)?;
     let base_root = get_pages_root_id(base)?;
 
-    other.renumber_objects_with(base.max_id + 1);
+    let true_max_id = base
+        .objects
+        .keys()
+        .map(|id| id.0)
+        .max()
+        .unwrap_or(0)
+        .max(base.max_id);
+    other.renumber_objects_with(true_max_id + 1);
     let other_pages = ordered_page_ids(&other)?;
+    materialize_inherited_page_attrs(&mut other, &other_pages);
     let added = other_pages.len();
 
-    // `other`'daki her sayfaya miras alınan MediaBox/Resources/Rotate özelliklerini kopyala
-    let mut inherited_boxes: HashMap<ObjectId, Object> = HashMap::new();
-    for &pid in &other_pages {
-        if let Some(mb) = resolve_inherited_attr(&other, pid, b"MediaBox") {
-            inherited_boxes.insert(pid, mb);
-        }
-    }
-
-    // Catalog ve eski Pages düğümleri hariç tüm nesneleri aktar
     let other_root = other
         .trailer
         .get(b"Root")
@@ -1343,14 +1708,6 @@ fn merge_document_pages(
         base.objects.insert(id, obj);
         if id.0 > base.max_id {
             base.max_id = id.0;
-        }
-    }
-
-    for (pid, mb) in inherited_boxes {
-        if let Ok(d) = base.get_object_mut(pid).and_then(Object::as_dict_mut) {
-            if !d.has(b"MediaBox") {
-                d.set("MediaBox", mb);
-            }
         }
     }
 
@@ -1394,7 +1751,8 @@ fn parse_rect_array(obj: &Object) -> Option<[f32; 4]> {
         Object::Integer(i) => Some(*i as f32),
         _ => None,
     };
-    Some([to_f(&arr[0])?, to_f(&arr[1])?, to_f(&arr[2])?, to_f(&arr[3])?])
+    let (a, b, c, d) = (to_f(&arr[0])?, to_f(&arr[1])?, to_f(&arr[2])?, to_f(&arr[3])?);
+    Some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
 
 fn get_page_box(doc: &Document, pid: ObjectId) -> [f32; 4] {
@@ -1447,6 +1805,24 @@ fn norm_rect_to_pdf_box(doc: &Document, pid: ObjectId, norm: [f32; 4]) -> Result
     Ok([px0.min(px1), py0.min(py1), px0.max(px1), py0.max(py1)])
 }
 
+fn upright_text_matrix(pdf_box: [f32; 4], sz: f32, rot: i32) -> (f32, f32, f32, f32, f32, f32) {
+    match rot {
+        90 => (pdf_box[0] + sz, pdf_box[1] + 2.0, 0.0, 1.0, -1.0, 0.0),
+        180 => (pdf_box[2] - 2.0, pdf_box[1] + sz, -1.0, 0.0, 0.0, -1.0),
+        270 => (pdf_box[2] - sz, pdf_box[3] - 2.0, 0.0, -1.0, 1.0, 0.0),
+        _ => (pdf_box[0] + 2.0, (pdf_box[3] - sz).max(pdf_box[1] + 2.0), 1.0, 0.0, 0.0, 1.0),
+    }
+}
+
+fn upright_image_matrix(pdf_box: [f32; 4], w: f32, h: f32, rot: i32) -> [f32; 6] {
+    match rot {
+        90 => [0.0, h, -w, 0.0, pdf_box[2], pdf_box[1]],
+        180 => [-w, 0.0, 0.0, -h, pdf_box[2], pdf_box[3]],
+        270 => [0.0, -h, w, 0.0, pdf_box[0], pdf_box[3]],
+        _ => [w, 0.0, 0.0, h, pdf_box[0], pdf_box[1]],
+    }
+}
+
 fn ensure_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font",
@@ -1466,15 +1842,11 @@ fn register_page_resource(
     name: &[u8],
     val: Object,
 ) -> Result<(), String> {
-    // Mevcut Resources (referanssa kopyala ki paylaşılan kaynak sözlüğü bozulmasın)
-    let mut res_dict = doc
-        .get_object(pid)
-        .and_then(Object::as_dict)
-        .ok()
-        .and_then(|d| d.get(b"Resources").ok())
+    // Miras alınan `/Resources` dahil mevcut tüm kaynakları koru!
+    let mut res_dict = resolve_inherited_attr(doc, pid, b"Resources")
         .and_then(|r| match r {
-            Object::Dictionary(d) => Some(d.clone()),
-            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).cloned().ok(),
+            Object::Dictionary(d) => Some(d),
+            Object::Reference(id) => doc.get_object(id).and_then(Object::as_dict).cloned().ok(),
             _ => None,
         })
         .unwrap_or_default();
@@ -1511,7 +1883,7 @@ fn append_page_operations(
     let _ = stream.compress();
     let new_stream_id = doc.add_object(stream);
 
-    // Var olan Contents akışını koruyup sonuna yeni katman ekle (q ... Q sarıcı ile)
+    // Dolaylı `/Contents` dizisi (Reference -> Array) durumunu da güvenle düzleştir
     let existing = doc
         .get_object(pid)
         .and_then(Object::as_dict)
@@ -1519,33 +1891,43 @@ fn append_page_operations(
         .and_then(|d| d.get(b"Contents").ok())
         .cloned();
 
-    let new_contents = match existing {
-        Some(Object::Reference(old_id)) => {
-            let wrap_q = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            let wrap_end = doc.add_object(Stream::new(dictionary! {}, b"\nQ\n".to_vec()));
-            Object::Array(vec![
-                wrap_q.into(),
-                old_id.into(),
-                wrap_end.into(),
-                new_stream_id.into(),
-            ])
-        }
-        Some(Object::Array(mut arr)) => {
-            let wrap_q = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
-            let wrap_end = doc.add_object(Stream::new(dictionary! {}, b"\nQ\n".to_vec()));
-            arr.insert(0, wrap_q.into());
-            arr.push(wrap_end.into());
-            arr.push(new_stream_id.into());
-            Object::Array(arr)
-        }
-        _ => Object::Reference(new_stream_id),
+    let mut flat_refs: Vec<Object> = match existing {
+        Some(Object::Reference(r)) => match doc.get_object(r) {
+            Ok(Object::Array(a)) => a.clone(),
+            _ => vec![Object::Reference(r)],
+        },
+        Some(Object::Array(a)) => a,
+        _ => Vec::new(),
     };
+
+    // Acrobat'ın 28 seviye `q/Q` limitine takılmadan güvenli ekleme:
+    // yalnızca mevcut içerik zaten `q...Q` ile sarılı değilse 1 kez sar
+    let already_wrapped = flat_refs.len() >= 2
+        && flat_refs
+            .first()
+            .and_then(|o| o.as_reference().ok())
+            .and_then(|id| doc.get_object(id).ok())
+            .and_then(|o| o.as_stream().ok())
+            .map(|s| s.content == b"q\n")
+            .unwrap_or(false);
+
+    if flat_refs.is_empty() {
+        flat_refs.push(Object::Reference(new_stream_id));
+    } else if already_wrapped {
+        flat_refs.push(Object::Reference(new_stream_id));
+    } else {
+        let wrap_q = doc.add_object(Stream::new(dictionary! {}, b"q\n".to_vec()));
+        let wrap_end = doc.add_object(Stream::new(dictionary! {}, b"\nQ\n".to_vec()));
+        flat_refs.insert(0, Object::Reference(wrap_q));
+        flat_refs.push(Object::Reference(wrap_end));
+        flat_refs.push(Object::Reference(new_stream_id));
+    }
 
     let page_dict = doc
         .get_object_mut(pid)
         .and_then(Object::as_dict_mut)
         .map_err(|_| "Sayfa içeriği güncellenemedi.".to_string())?;
-    page_dict.set("Contents", new_contents);
+    page_dict.set("Contents", Object::Array(flat_refs));
     Ok(())
 }
 
@@ -1582,6 +1964,10 @@ fn remove_intersecting_annots(doc: &mut Document, pid: ObjectId, box_rect: [f32;
             _ => None,
         });
     let Some(arr) = existing else { return };
+    let bx0 = box_rect[0].min(box_rect[2]);
+    let by0 = box_rect[1].min(box_rect[3]);
+    let bx1 = box_rect[0].max(box_rect[2]);
+    let by1 = box_rect[1].max(box_rect[3]);
     let mut kept = Vec::new();
     for item in arr {
         let arect = match item {
@@ -1595,12 +1981,7 @@ fn remove_intersecting_annots(doc: &mut Document, pid: ObjectId, box_rect: [f32;
             _ => None,
         };
         let intersects = arect
-            .map(|r| {
-                r[0] < box_rect[2]
-                    && r[2] > box_rect[0]
-                    && r[1] < box_rect[3]
-                    && r[3] > box_rect[1]
-            })
+            .map(|r| r[0] < bx1 && r[2] > bx0 && r[1] < by1 && r[3] > by0)
             .unwrap_or(false);
         if !intersects {
             kept.push(item);

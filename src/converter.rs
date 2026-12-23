@@ -1,8 +1,9 @@
-//! AnvilPress yerel biçim dönüştürücü:
+//! AnvilPress yerel biçim dönüştürücü (`O(1)` tek ayrıştırma + şeffaf PNG beyaz arka planlı birleştirme):
 //! `PDF → DOCX`, `PDF → TXT`, `PDF → PNG (.zip)`, `PDF → JPEG (.zip)` ve `PNG/JPEG → PDF`.
 
 use std::io::{Cursor, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
@@ -12,7 +13,7 @@ use lopdf::{dictionary, Document, Object, Stream};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
-use crate::pdf_engine::PdfWorkspace;
+use crate::pdf_engine::{extract_all_pages_text_from_slice, PdfWorkspace, RenderEngine};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversionKind {
@@ -56,67 +57,83 @@ impl ConversionKind {
     }
 }
 
+#[allow(dead_code)]
 pub fn export_pdf_to_txt(ws: &PdfWorkspace, target: &Path) -> Result<(), String> {
-    if !ws.is_open() {
+    let Some(ref data) = ws.bytes else {
         return Err("Önce bir PDF açın.".to_string());
-    }
+    };
+    export_pdf_bytes_to_txt(data.as_slice(), ws.page_count(), target)
+}
+
+pub fn export_pdf_bytes_to_txt(raw: &[u8], page_count: usize, target: &Path) -> Result<(), String> {
+    let texts = extract_all_pages_text_from_slice(raw, page_count)?;
     let mut out = String::from("\u{FEFF}");
-    for idx in 0..ws.page_count() {
+    for (idx, txt) in texts.iter().enumerate() {
         if idx > 0 {
             out.push_str("\n\x0C\n");
         }
-        out.push_str(&ws.extract_page_text(idx));
+        out.push_str(txt);
     }
     std::fs::write(target, out.as_bytes())
         .map_err(|e| format!("Metin dosyası yazılamadı: {}", e))
 }
 
+#[allow(dead_code)]
 pub fn export_pdf_to_images_zip(
     ws: &PdfWorkspace,
     target: &Path,
     as_jpeg: bool,
 ) -> Result<(), String> {
-    if !ws.is_open() {
+    let Some(ref data) = ws.bytes else {
         return Err("Önce bir PDF açın.".to_string());
-    }
-    let mut buf = Cursor::new(Vec::new());
-    {
-        let mut zip = ZipWriter::new(&mut buf);
-        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-        let ext = if as_jpeg { "jpg" } else { "png" };
-
-        for idx in 0..ws.page_count() {
-            let (w, h, rgba) = ws.render_page_rgba(idx, 1650)?;
-            let encoded = if as_jpeg {
-                let mut rgb = Vec::with_capacity(w * h * 3);
-                for px in rgba.chunks_exact(4) {
-                    rgb.push(px[0]);
-                    rgb.push(px[1]);
-                    rgb.push(px[2]);
-                }
-                let mut jpg = Vec::new();
-                let mut enc = JpegEncoder::new_with_quality(&mut jpg, 90);
-                enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
-                    .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
-                jpg
-            } else {
-                let mut png = Vec::new();
-                let enc = PngEncoder::new(&mut png);
-                enc.write_image(&rgba, w as u32, h as u32, ColorType::Rgba8.into())
-                    .map_err(|e| format!("PNG kodlama hatası: {}", e))?;
-                png
-            };
-            zip.start_file(format!("Sayfa-{:04}.{}", idx + 1, ext), opts)
-                .map_err(|e| format!("ZIP girişi oluşturulamadı: {}", e))?;
-            zip.write_all(&encoded)
-                .map_err(|e| format!("ZIP yazma hatası: {}", e))?;
-        }
-        zip.finish().map_err(|e| format!("ZIP kapatılamadı: {}", e))?;
-    }
-    std::fs::write(target, buf.into_inner())
-        .map_err(|e| format!("ZIP dosyası kaydedilemedi: {}", e))
+    };
+    export_pdf_bytes_to_images_zip(Arc::clone(data), ws.page_count(), target, as_jpeg)
 }
 
+pub fn export_pdf_bytes_to_images_zip(
+    data: Arc<Vec<u8>>,
+    page_count: usize,
+    target: &Path,
+    as_jpeg: bool,
+) -> Result<(), String> {
+    let mut engine = RenderEngine::default();
+    let file = std::fs::File::create(target)
+        .map_err(|e| format!("ZIP dosyası oluşturulamadı: {}", e))?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let ext = if as_jpeg { "jpg" } else { "png" };
+
+    for idx in 0..page_count {
+        let (w, h, rgba) = engine.render_rgba(1, Arc::clone(&data), idx, 1650)?;
+        let encoded = if as_jpeg {
+            let mut rgb = Vec::with_capacity(w * h * 3);
+            for px in rgba.chunks_exact(4) {
+                rgb.push(px[0]);
+                rgb.push(px[1]);
+                rgb.push(px[2]);
+            }
+            let mut jpg = Vec::new();
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, 90);
+            enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+                .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
+            jpg
+        } else {
+            let mut png = Vec::new();
+            let enc = PngEncoder::new(&mut png);
+            enc.write_image(&rgba, w as u32, h as u32, ColorType::Rgba8.into())
+                .map_err(|e| format!("PNG kodlama hatası: {}", e))?;
+            png
+        };
+        zip.start_file(format!("Sayfa-{:04}.{}", idx + 1, ext), opts)
+            .map_err(|e| format!("ZIP girişi oluşturulamadı: {}", e))?;
+        zip.write_all(&encoded)
+            .map_err(|e| format!("ZIP yazma hatası: {}", e))?;
+    }
+    zip.finish().map_err(|e| format!("ZIP kapatılamadı: {}", e))?;
+    Ok(())
+}
+
+/// Şeffaf PNG'leri beyaz arka plan üzerine harmanlayarak (siyah arka plan olmadan!) güvenli PDF üretir.
 pub fn export_images_to_pdf(sources: &[PathBuf], target: &Path) -> Result<(), String> {
     if sources.is_empty() {
         return Err("Dönüştürülecek en az bir PNG/JPEG görseli seçin.".to_string());
@@ -128,15 +145,31 @@ pub fn export_images_to_pdf(sources: &[PathBuf], target: &Path) -> Result<(), St
     for src in sources {
         let dyn_img = image::open(src)
             .map_err(|e| format!("Görsel açılamadı ({}): {}", src.display(), e))?;
-        let rgb = dyn_img.to_rgb8();
-        let (iw, ih) = rgb.dimensions();
+        let rgba = dyn_img.to_rgba8();
+        let (iw, ih) = rgba.dimensions();
+        let mut rgb_buf = Vec::with_capacity((iw * ih * 3) as usize);
+        for px in rgba.pixels() {
+            let a = px[3] as u16;
+            let inv = 255 - a;
+            rgb_buf.push(((px[0] as u16 * a + 255 * inv) / 255) as u8);
+            rgb_buf.push(((px[1] as u16 * a + 255 * inv) / 255) as u8);
+            rgb_buf.push(((px[2] as u16 * a + 255 * inv) / 255) as u8);
+        }
         let mut jpg = Vec::new();
         let mut enc = JpegEncoder::new_with_quality(&mut jpg, 90);
-        enc.encode_image(&rgb)
+        enc.encode(&rgb_buf, iw, ih, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("JPEG kodlanamadı: {}", e))?;
 
-        let pw = (iw as f32 * 72.0 / 144.0).clamp(120.0, 1200.0);
-        let ph = pw * (ih as f32 / iw.max(1) as f32);
+        // PDF 1.5 üst sınırı (14400 pt) içinde güvenli sayfa boyutu hesapla
+        let mut pw = (iw as f32 * 72.0 / 144.0).clamp(120.0, 1200.0);
+        let mut ph = pw * (ih as f32 / iw.max(1) as f32);
+        if ph > 2400.0 {
+            let k = 2400.0 / ph;
+            pw *= k;
+            ph = 2400.0;
+        }
+        ph = ph.max(72.0);
+        pw = pw.max(72.0);
 
         let img_id = doc.add_object(Stream::new(
             dictionary! {
@@ -211,17 +244,25 @@ fn xml_escape(input: &str) -> String {
     s
 }
 
-/// Açık PDF sayfalarının metinlerini düzenlenebilir standart `.docx` belgesi olarak dışa aktarır.
+#[allow(dead_code)]
 pub fn export_pdf_to_docx(ws: &PdfWorkspace, target: &Path) -> Result<(), String> {
-    if !ws.is_open() {
+    let Some(ref data) = ws.bytes else {
         return Err("Önce bir PDF açın.".to_string());
-    }
+    };
+    export_pdf_bytes_to_docx(data.as_slice(), ws.page_count(), target)
+}
+
+pub fn export_pdf_bytes_to_docx(
+    raw: &[u8],
+    page_count: usize,
+    target: &Path,
+) -> Result<(), String> {
+    let texts = extract_all_pages_text_from_slice(raw, page_count)?;
     let mut body = String::new();
-    for idx in 0..ws.page_count() {
+    for (idx, text) in texts.iter().enumerate() {
         if idx > 0 {
             body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
         }
-        let text = ws.extract_page_text(idx);
         let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         if lines.is_empty() {
             body.push_str(&format!(

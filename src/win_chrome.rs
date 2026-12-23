@@ -1,26 +1,36 @@
-//! Windows görev çubuğu AUMID, gömülü simge, Windows 11 DWM yuvarlatılmış köşeler
+//! Windows görev çubuğu AUMID, gömülü simge, Windows 11 DWM yuvarlatılmış köşeler,
+//! güvenli Win32 `WM_DROPFILES` sürükle-bırak işleyicisi (`winit` OLE `QueryInterface` çökmesine karşı!)
 //! ve çerçevesiz 36px Fluent pencere kontrol düğmeleri (`−`, `□`/`❐`, `×`) + 8 yönlü boyutlandırma.
 
 use egui::{Color32, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 #[cfg(windows)]
 mod imp {
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::ffi::{c_void, OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     type Hwnd = isize;
     type Hinstance = isize;
     type Hicon = isize;
+    type Hdrop = isize;
     type Lparam = isize;
     type Wparam = usize;
     type Lresult = isize;
+    type WndProc = unsafe extern "system" fn(Hwnd, u32, Wparam, Lparam) -> Lresult;
 
     const IMAGE_ICON: u32 = 1;
     const LR_DEFAULTSIZE: u32 = 0x0040;
     const LR_LOADFROMFILE: u32 = 0x0010;
+    const LR_SHARED: u32 = 0x8000;
     const WM_SETICON: u32 = 0x0080;
+    const WM_DROPFILES: u32 = 0x0233;
+    const WM_COPYDATA: u32 = 0x004A;
+    const WM_COPYGLOBALDATA: u32 = 0x0049;
+    const MSGFLT_ALLOW: u32 = 1;
+    const GWLP_WNDPROC: i32 = -4;
     const ICON_SMALL: Wparam = 0;
     const ICON_BIG: Wparam = 1;
     const GW_OWNER: u32 = 4;
@@ -42,6 +52,9 @@ mod imp {
     #[link(name = "shell32")]
     extern "system" {
         fn SetCurrentProcessExplicitAppUserModelID(app_id: *const u16) -> i32;
+        fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
+        fn DragQueryFileW(hdrop: Hdrop, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
+        fn DragFinish(hdrop: Hdrop);
     }
 
     #[link(name = "kernel32")]
@@ -86,10 +99,32 @@ mod imp {
             fu_load: u32,
         ) -> Hicon;
         fn SendMessageW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
+        fn ChangeWindowMessageFilterEx(
+            hwnd: Hwnd,
+            message: u32,
+            action: u32,
+            change_filter: *mut c_void,
+        ) -> i32;
+        fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
+        fn CallWindowProcW(
+            prev_func: WndProc,
+            hwnd: Hwnd,
+            msg: u32,
+            wparam: Wparam,
+            lparam: Lparam,
+        ) -> Lresult;
     }
 
     static ICON_APPLIED: AtomicBool = AtomicBool::new(false);
     static LAST_FRAME_STATE: Mutex<Option<(u32, u32, u32, bool)>> = Mutex::new(None);
+    static DROP_HOOKED_HWND: AtomicIsize = AtomicIsize::new(0);
+    static PREV_WNDPROC: AtomicIsize = AtomicIsize::new(0);
+    static DROP_QUEUE: OnceLock<Mutex<Vec<PathBuf>>> = OnceLock::new();
+    static DROP_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+
+    fn drop_queue() -> &'static Mutex<Vec<PathBuf>> {
+        DROP_QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+    }
 
     fn to_wide(s: &str) -> Vec<u16> {
         OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
@@ -145,6 +180,87 @@ mod imp {
         }
     }
 
+    unsafe extern "system" fn drop_subclass_proc(
+        hwnd: Hwnd,
+        msg: u32,
+        wparam: Wparam,
+        lparam: Lparam,
+    ) -> Lresult {
+        if msg == WM_DROPFILES {
+            let hdrop = wparam as Hdrop;
+            let count = DragQueryFileW(hdrop, u32::MAX, std::ptr::null_mut(), 0);
+            let mut paths = Vec::with_capacity(count as usize);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, std::ptr::null_mut(), 0);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let got = DragQueryFileW(hdrop, i, buf.as_mut_ptr(), len + 1);
+                    if got > 0 {
+                        let os = OsString::from_wide(&buf[..got as usize]);
+                        paths.push(PathBuf::from(os));
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            if !paths.is_empty() {
+                if let Ok(mut q) = drop_queue().lock() {
+                    q.extend(paths);
+                }
+                if let Some(m) = DROP_CTX.get() {
+                    if let Ok(g) = m.lock() {
+                        if let Some(ref c) = *g {
+                            c.request_repaint();
+                        }
+                    }
+                }
+            }
+            return 0;
+        }
+        let prev = PREV_WNDPROC.load(Ordering::Relaxed);
+        if prev != 0 {
+            let func: WndProc = std::mem::transmute(prev);
+            CallWindowProcW(func, hwnd, msg, wparam, lparam)
+        } else {
+            0
+        }
+    }
+
+    /// Güvenli Win32 `WM_DROPFILES` kancasını kurar (`winit`'in çöken OLE `QueryInterface` yolunu tamamen devre dışı bırakır).
+    pub fn ensure_safe_file_drop_registered(ctx: &egui::Context) {
+        let cell = DROP_CTX.get_or_init(|| Mutex::new(None));
+        if let Ok(mut g) = cell.lock() {
+            if g.is_none() {
+                *g = Some(ctx.clone());
+            }
+        }
+        if DROP_HOOKED_HWND.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let hwnd = find_app_hwnd();
+        if hwnd == 0 {
+            return;
+        }
+        unsafe {
+            ChangeWindowMessageFilterEx(hwnd, WM_DROPFILES, MSGFLT_ALLOW, std::ptr::null_mut());
+            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+            ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+            DragAcceptFiles(hwnd, 1);
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, drop_subclass_proc as *const () as isize);
+            if prev != 0 {
+                PREV_WNDPROC.store(prev, Ordering::Relaxed);
+                DROP_HOOKED_HWND.store(hwnd, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn take_dropped_files() -> Vec<PathBuf> {
+        if let Ok(mut q) = drop_queue().lock() {
+            std::mem::take(&mut *q)
+        } else {
+            Vec::new()
+        }
+    }
+
     pub fn ensure_icon_applied() {
         if ICON_APPLIED.load(Ordering::Relaxed) {
             return;
@@ -155,8 +271,22 @@ mod imp {
         }
         unsafe {
             let hinst = GetModuleHandleW(std::ptr::null());
-            let mut h_big = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 48, 48, LR_DEFAULTSIZE);
-            let mut h_sm = LoadImageW(hinst, 1usize as *const u16, IMAGE_ICON, 16, 16, LR_DEFAULTSIZE);
+            let mut h_big = LoadImageW(
+                hinst,
+                1usize as *const u16,
+                IMAGE_ICON,
+                48,
+                48,
+                LR_DEFAULTSIZE | LR_SHARED,
+            );
+            let mut h_sm = LoadImageW(
+                hinst,
+                1usize as *const u16,
+                IMAGE_ICON,
+                16,
+                16,
+                LR_DEFAULTSIZE | LR_SHARED,
+            );
             if h_big == 0 {
                 if let Ok(exe) = std::env::current_exe() {
                     if let Some(dir) = exe.parent() {
@@ -164,7 +294,9 @@ mod imp {
                         if ico.is_file() {
                             let w = to_wide(&ico.to_string_lossy());
                             h_big = LoadImageW(0, w.as_ptr(), IMAGE_ICON, 48, 48, LR_LOADFROMFILE);
-                            h_sm = LoadImageW(0, w.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+                            if h_sm == 0 {
+                                h_sm = LoadImageW(0, w.as_ptr(), IMAGE_ICON, 16, 16, LR_LOADFROMFILE);
+                            }
                         }
                     }
                 }
@@ -250,12 +382,20 @@ mod imp {
 
 #[cfg(not(windows))]
 mod imp {
+    use std::path::PathBuf;
     pub fn init_aumid() {}
     pub fn ensure_icon_applied() {}
     pub fn sync_window_frame(_: [u8; 3], _: [u8; 3], _: [u8; 3], _: bool) {}
+    pub fn ensure_safe_file_drop_registered(_: &egui::Context) {}
+    pub fn take_dropped_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
-pub use imp::{ensure_icon_applied, init_aumid, sync_window_frame};
+pub use imp::{
+    ensure_icon_applied, ensure_safe_file_drop_registered, init_aumid, sync_window_frame,
+    take_dropped_files,
+};
 
 pub fn draw_window_control_buttons(
     ui: &mut Ui,
@@ -284,10 +424,14 @@ pub fn draw_window_control_buttons(
     };
     let cc = r_close.center();
     let d = 4.5_f32;
-    ui.painter()
-        .line_segment([Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)], Stroke::new(1.3_f32, close_col));
-    ui.painter()
-        .line_segment([Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)], Stroke::new(1.3_f32, close_col));
+    ui.painter().line_segment(
+        [Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)],
+        Stroke::new(1.3_f32, close_col),
+    );
+    ui.painter().line_segment(
+        [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
+        Stroke::new(1.3_f32, close_col),
+    );
     if resp_close.on_hover_text("Kapat").clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
@@ -338,7 +482,7 @@ pub fn draw_window_control_buttons(
 
 pub fn handle_borderless_window_resize(ctx: &egui::Context) {
     let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-    if is_max {
+    if is_max || ctx.is_using_pointer() {
         return;
     }
     let screen = ctx.screen_rect();

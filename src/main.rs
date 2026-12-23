@@ -33,14 +33,18 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     win_chrome::init_aumid();
+    print::cleanup_stale_print_temps();
     let startup_file = std::env::args_os().nth(1).map(PathBuf::from);
 
+    // `with_drag_and_drop(false)`: winit 0.30'un Windows OLE `IDropTarget::QueryInterface`
+    // unimplemented!() FFI çökmesini önler; yerine `win_chrome::ensure_safe_file_drop_registered`
+    // güvenli Win32 `WM_DROPFILES` sürükle-bırak işleyicisini kaydeder!
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(format!("AnvilPress v{}", updater::CURRENT_VERSION))
         .with_decorations(false)
         .with_inner_size([1340.0, 820.0])
         .with_min_inner_size([820.0, 540.0])
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(false);
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }

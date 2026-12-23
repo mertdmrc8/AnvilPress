@@ -1,4 +1,4 @@
-//! Windows sistem fontları (Segoe UI / Arial) yükleyicisi — tam Türkçe UTF-8 desteği.
+//! Windows sistem fontları (Segoe UI / Arial) yükleyicisi — her zaman güvenli yedek zincirli.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,6 +7,12 @@ use egui::{FontData, FontDefinitions, FontFamily};
 
 pub fn init_system_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
+    let default_prop = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
     let windir = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
@@ -26,21 +32,20 @@ pub fn init_system_fonts(ctx: &egui::Context) {
             .insert(0, "anvil_ui_regular".to_string());
     }
 
+    // `FontFamily::Name("bold")` her koşulda geçerli yedek zinciriyle bağlı olmalı (H9 panik koruması!)
+    let mut bold_chain = default_prop;
+    if defs.font_data.contains_key("anvil_ui_regular") {
+        bold_chain.insert(0, "anvil_ui_regular".to_string());
+    }
     if let Some(bytes) = load_first_existing(&fonts_dir, &bold_candidates) {
         defs.font_data.insert(
             "anvil_ui_bold".to_string(),
             Arc::new(FontData::from_owned(bytes)),
         );
-        defs.families
-            .entry(FontFamily::Name("bold".into()))
-            .or_default()
-            .insert(0, "anvil_ui_bold".to_string());
-    } else if defs.font_data.contains_key("anvil_ui_regular") {
-        defs.families
-            .entry(FontFamily::Name("bold".into()))
-            .or_default()
-            .insert(0, "anvil_ui_regular".to_string());
+        bold_chain.insert(0, "anvil_ui_bold".to_string());
     }
+    defs.families
+        .insert(FontFamily::Name("bold".into()), bold_chain);
 
     ctx.set_fonts(defs);
 }

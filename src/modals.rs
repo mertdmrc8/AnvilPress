@@ -1,17 +1,15 @@
 //! AnvilPress modalları: İmza çizim tuvali, Dosya Dönüştürücü (Convert), Yazdır (`Ctrl+P`),
-//! Ayarlar (5 ortak tema) ve PDF komut pencereleri (Döndür, Çıkar, Böl, Sıkıştır, OCR, Metin, Not).
+//! Ayarlar (5 ortak tema), Sürükle-Bırak Seçimi, Kaydetme Onayı ve PDF komut pencereleri.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
 use crate::app::{AnvilPressApp, CommandModal, ToolMode};
-use crate::converter::{
-    export_images_to_pdf, export_pdf_to_docx, export_pdf_to_images_zip, export_pdf_to_txt,
-    ConversionKind,
-};
+use crate::converter::ConversionKind;
 use crate::pdf_engine::{parse_page_range, CompressionPreset};
 use crate::print::{dispatch_print_job, PrintRangeMode};
 use crate::theme::{
@@ -38,6 +36,111 @@ pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
     if app.viewing_note.is_some() {
         draw_note_viewer_modal(app, ctx, pal);
     }
+    if app.pending_drop_prompt.is_some() {
+        draw_drop_choice_modal(app, ctx, pal);
+    }
+    if app.confirm_close_open {
+        draw_confirm_close_modal(app, ctx, pal);
+    }
+}
+
+fn draw_drop_choice_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let Some(paths) = app.pending_drop_prompt.clone() else {
+        return;
+    };
+    let mut open = true;
+    let mut close_now = false;
+    let first_name = paths
+        .first()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("PDF");
+
+    egui::Window::new("PDF Dosyası Bırakıldı")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+            let msg = if paths.len() == 1 {
+                format!("'{}' dosyasını nasıl işlemek istersiniz?", first_name)
+            } else {
+                format!("{} adet PDF dosyasını nasıl işlemek istersiniz?", paths.len())
+            };
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(msg)
+                        .font(regular_font(12.0))
+                        .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if paths.len() == 1
+                    && fluent_primary_btn(ui, pal.accent, "Yeni PDF Olarak Aç", 138.0).clicked()
+                {
+                    app.request_open_pdf_async(paths[0].clone());
+                    close_now = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Mevcut Belgeyle Birleştir", 162.0).clicked() {
+                    app.request_merge_pdfs_async(paths.clone(), None);
+                    close_now = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Vazgeç", 74.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+    if !open || close_now {
+        app.pending_drop_prompt = None;
+    }
+}
+
+fn draw_confirm_close_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    egui::Window::new("Kaydedilmemiş Değişiklikler")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Bu PDF belgesinde kaydedilmemiş değişiklikler var. Kapatmadan önce kaydetmek ister misiniz?",
+                    )
+                    .font(regular_font(12.0))
+                    .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+            ui.add_space(12.0);
+            ui.horizontal_wrapped(|ui| {
+                if fluent_primary_btn(ui, pal.accent, "Kaydet ve Kapat", 124.0).clicked() {
+                    app.save_pdf_smart();
+                    if !app.ws.dirty {
+                        app.allow_close_confirmed = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        close_now = true;
+                    }
+                }
+                if fluent_secondary_btn(ui, pal, "Kaydetmeden Kapat", 136.0).clicked() {
+                    app.allow_close_confirmed = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    close_now = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Vazgeç", 76.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+    if !open || close_now {
+        app.confirm_close_open = false;
+    }
 }
 
 fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
@@ -53,7 +156,7 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
         .show(ctx, |ui| {
             ui.set_width(520.0);
             ui.label(
-                egui::RichText::new("Fare veya kalem ile imzanızı çizin; ardından sayfada yerleştirmek istediğiniz noktaya tıklayın.")
+                egui::RichText::new("Fare veya kalem ile imzanızı çizin; ardından sayfada yerleştirmek istediğiniz noktaya sürükleyin.")
                     .font(regular_font(11.2))
                     .color(pal.text_muted),
             );
@@ -118,7 +221,6 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                 Stroke::new(1.0_f32, pal.border),
                 egui::StrokeKind::Inside,
             );
-            // İmza kılavuz çizgisi
             let guide_y = pad_rect.max.y - 36.0;
             ui.painter().line_segment(
                 [
@@ -182,12 +284,10 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
 
     if apply_sig {
         if let Ok(png) = rasterize_signature_png(&app.sig_strokes, app.sig_color, app.sig_width) {
-            app.pending_image_bytes = Some(png);
-            app.pending_image_is_signature = true;
-            app.pending_image_rect = [0.62, 0.76, 0.88, 0.86];
-            app.tool_mode = ToolMode::PlaceImage;
+            app.set_pending_image_bytes(ctx, png, true, [0.62, 0.76, 0.88, 0.86]);
             app.status_msg = Some((
-                "İmza hazır — sayfada sürükleyip boyutlandırın, yerleştirmek için Enter'a basın.".into(),
+                "İmza hazır — sayfada sürükleyip boyutlandırın, yerleştirmek için Enter'a basın."
+                    .into(),
                 false,
             ));
         }
@@ -260,6 +360,8 @@ pub fn rasterize_signature_png(
 fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     let mut open = true;
     let mut close_now = false;
+    let busy = app.busy_label.is_some();
+
     egui::Window::new("Dosya Dönüştür (Convert)")
         .open(&mut open)
         .collapsible(false)
@@ -268,7 +370,7 @@ fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         .show(ctx, |ui| {
             ui.set_width(440.0);
             ui.label(
-                egui::RichText::new("Tüm dönüşümler cihazınızda tamamen yerel olarak yapılır.")
+                egui::RichText::new("Tüm dönüşümler arka planda ve cihazınızda tamamen yerel olarak yapılır.")
                     .font(regular_font(11.2))
                     .color(pal.text_muted),
             );
@@ -291,7 +393,7 @@ fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
             if app.convert_kind.uses_open_pdf() {
                 let hint = if app.ws.is_open() {
                     format!(
-                        "Açık PDF ({} sayfa) doğrudan dönüştürülecek.",
+                        "Açık PDF ({} sayfa) arka planda dönüştürülecek.",
                         app.ws.page_count()
                     )
                 } else {
@@ -312,11 +414,12 @@ fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     close_now = true;
                 }
                 ui.add_space(8.0);
-                if fluent_primary_btn(ui, pal.accent, "Dönüştür ve Kaydet...", 168.0).clicked() {
-                    let ext = app.convert_kind.output_ext();
-                    let default_name = format!("AnvilPress_Cikti.{}", ext);
-                    let res: Result<Option<PathBuf>, String> = match app.convert_kind {
-                        ConversionKind::ImagesToPdf => {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if fluent_primary_btn(ui, pal.accent, "Dönüştür ve Kaydet...", 168.0).clicked() {
+                        let ext = app.convert_kind.output_ext();
+                        let default_name = format!("AnvilPress_Cikti.{}", ext);
+                        let kind = app.convert_kind;
+                        if kind == ConversionKind::ImagesToPdf {
                             if let Some(imgs) = rfd::FileDialog::new()
                                 .set_title("PDF'e Dönüştürülecek Görselleri Seçin")
                                 .add_filter("Görseller", &["png", "jpg", "jpeg"])
@@ -328,71 +431,38 @@ fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     .add_filter("PDF", &["pdf"])
                                     .save_file()
                                 {
-                                    export_images_to_pdf(&imgs, &out).map(|()| Some(out))
-                                } else {
-                                    Ok(None)
+                                    app.request_convert_async(kind, None, 0, imgs, out);
+                                    close_now = true;
                                 }
-                            } else {
-                                Ok(None)
                             }
-                        }
-                        other => {
-                            let mut temp_ws;
-                            let ws_ref = if app.ws.is_open() {
-                                &app.ws
-                            } else {
-                                temp_ws = crate::pdf_engine::PdfWorkspace::default();
-                                if let Some(src) = rfd::FileDialog::new()
+                        } else {
+                            let source_bytes_opt: Option<(Arc<Vec<u8>>, usize, Vec<PathBuf>)> =
+                                if let Some(ref b) = app.ws.bytes {
+                                    Some((Arc::clone(b), app.ws.page_count(), Vec::new()))
+                                } else if let Some(src) = rfd::FileDialog::new()
                                     .set_title("Kaynak PDF Seçin")
                                     .add_filter("PDF", &["pdf"])
                                     .pick_file()
                                 {
-                                    if let Err(e) = temp_ws.open_file(&src) {
-                                        app.status_msg = Some((e, true));
-                                        return;
-                                    }
-                                    &temp_ws
+                                    Some((Arc::new(Vec::new()), 0, vec![src]))
                                 } else {
-                                    return;
-                                }
-                            };
-                            if let Some(out) = rfd::FileDialog::new()
-                                .set_title("Dönüştürülen Dosyayı Kaydet")
-                                .set_file_name(&default_name)
-                                .add_filter(ext.to_uppercase(), &[ext])
-                                .save_file()
-                            {
-                                let r = match other {
-                                    ConversionKind::PdfToDocx => export_pdf_to_docx(ws_ref, &out),
-                                    ConversionKind::PdfToTxt => export_pdf_to_txt(ws_ref, &out),
-                                    ConversionKind::PdfToPngZip => {
-                                        export_pdf_to_images_zip(ws_ref, &out, false)
-                                    }
-                                    ConversionKind::PdfToJpegZip => {
-                                        export_pdf_to_images_zip(ws_ref, &out, true)
-                                    }
-                                    ConversionKind::ImagesToPdf => unreachable!(),
+                                    None
                                 };
-                                r.map(|()| Some(out))
-                            } else {
-                                Ok(None)
+                            if let Some((b, pc, srcs)) = source_bytes_opt {
+                                if let Some(out) = rfd::FileDialog::new()
+                                    .set_title("Dönüştürülen Dosyayı Kaydet")
+                                    .set_file_name(&default_name)
+                                    .add_filter(ext.to_uppercase(), &[ext])
+                                    .save_file()
+                                {
+                                    let opt_b = if b.is_empty() { None } else { Some(b) };
+                                    app.request_convert_async(kind, opt_b, pc, srcs, out);
+                                    close_now = true;
+                                }
                             }
                         }
-                    };
-                    match res {
-                        Ok(Some(saved)) => {
-                            app.status_msg = Some((
-                                format!("Dönüştürme tamamlandı: {}", saved.display()),
-                                false,
-                            ));
-                            close_now = true;
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            app.status_msg = Some((e, true));
-                        }
                     }
-                }
+                });
             });
         });
     if !open || close_now {
@@ -401,6 +471,7 @@ fn draw_convert_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
 }
 
 fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    app.print_state.poll_printers();
     let mut open = true;
     let mut close_now = false;
     let total = app.ws.page_count();
@@ -414,7 +485,6 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
         .show(ctx, |ui| {
             ui.set_width(740.0);
             ui.horizontal_top(|ui| {
-                // Sol ayarlar sütunu
                 ui.vertical(|ui| {
                     ui.set_width(290.0);
                     ui.label(
@@ -526,12 +596,18 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
                     });
                     if let Some(ref st) = app.print_state.status_msg {
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(st).color(pal.danger).font(regular_font(10.8)));
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(st)
+                                    .color(pal.danger)
+                                    .font(regular_font(10.8)),
+                            )
+                            .wrap(),
+                        );
                     }
                 });
 
                 ui.add_space(12.0);
-                // Sağ ortalanmış canlı baskı önizlemesi
                 Frame::new()
                     .fill(pal.canvas_bg)
                     .stroke(Stroke::new(1.0_f32, pal.border))
@@ -578,7 +654,7 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
 
                         let (avail_r, _) =
                             ui.allocate_exact_size(Vec2::new(376.0, 382.0), Sense::hover());
-                        if let Some(tex) = app.ensure_page_texture(ctx, preview_idx, 900) {
+                        if let Some(tex) = app.get_or_request_page_texture(preview_idx, 900) {
                             let sz = tex.size_vec2();
                             let scale = (avail_r.width() / sz.x.max(1.0))
                                 .min(avail_r.height() / sz.y.max(1.0));
@@ -595,6 +671,14 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
                                 0.0,
                                 Stroke::new(1.0_f32, pal.border),
                                 egui::StrokeKind::Inside,
+                            );
+                        } else {
+                            ui.painter().text(
+                                avail_r.center(),
+                                Align2::CENTER_CENTER,
+                                "Önizleme hazırlanıyor...",
+                                regular_font(11.5),
+                                pal.text_muted,
                             );
                         }
                     });
@@ -732,6 +816,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
     let mut keep_open = true;
     let mut close_now = false;
     let total = app.ws.page_count();
+    let busy = app.busy_label.is_some();
 
     let title = match &modal {
         CommandModal::Rotate { .. } => "Sayfa Döndür",
@@ -755,7 +840,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(390.0);
             match &mut modal {
                 CommandModal::Rotate { range, angle } => {
                     ui.label("Sayfa aralığı (boş bırakılırsa geçerli sayfa):");
@@ -780,10 +865,11 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                             match pages.and_then(|p| app.ws.rotate_pages(&p, *angle)) {
                                 Ok(()) => {
                                     app.invalidate_textures();
+                                    app.modal_error = None;
                                     app.status_msg = Some(("Sayfalar döndürüldü.".into(), false));
                                     close_now = true;
                                 }
-                                Err(e) => app.status_msg = Some((e, true)),
+                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
@@ -809,17 +895,18 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     {
                                         match std::fs::write(&dst, bytes) {
                                             Ok(()) => {
+                                                app.modal_error = None;
                                                 app.status_msg = Some((
                                                     format!("Kaydedildi: {}", dst.display()),
                                                     false,
                                                 ));
                                                 close_now = true;
                                             }
-                                            Err(e) => app.status_msg = Some((e.to_string(), true)),
+                                            Err(e) => app.modal_error = Some(e.to_string()),
                                         }
                                     }
                                 }
-                                Err(e) => app.status_msg = Some((e, true)),
+                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
@@ -849,6 +936,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     {
                                         match std::fs::write(&dst, zip_bytes) {
                                             Ok(()) => {
+                                                app.modal_error = None;
                                                 app.status_msg = Some((
                                                     format!(
                                                         "{} bölüm ZIP olarak kaydedildi.",
@@ -858,17 +946,17 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                                 ));
                                                 close_now = true;
                                             }
-                                            Err(e) => app.status_msg = Some((e.to_string(), true)),
+                                            Err(e) => app.modal_error = Some(e.to_string()),
                                         }
                                     }
                                 }
-                                Err(e) => app.status_msg = Some((e, true)),
+                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
                 }
                 CommandModal::Compress { preset } => {
-                    ui.label("Sıkıştırma kalitesi seçin:");
+                    ui.label("Sıkıştırma kalitesi seçin (arka planda çalışır):");
                     ui.add_space(4.0);
                     for p in [
                         CompressionPreset::High,
@@ -882,33 +970,18 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
-                        if fluent_primary_btn(ui, pal.accent, "Sıkıştır", 100.0).clicked() {
-                            match app.ws.compress_pdf(*preset) {
-                                Ok((before, after)) => {
-                                    app.invalidate_textures();
-                                    let saved_pct =
-                                        (100.0 - (after as f64 * 100.0 / before.max(1) as f64))
-                                            .max(0.0);
-                                    app.status_msg = Some((
-                                        format!(
-                                            "Sıkıştırıldı: {:.0} KB → {:.0} KB (%{:.1} küçüldü).",
-                                            before as f64 / 1024.0,
-                                            after as f64 / 1024.0,
-                                            saved_pct
-                                        ),
-                                        false,
-                                    ));
-                                    close_now = true;
-                                }
-                                Err(e) => app.status_msg = Some((e, true)),
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "Sıkıştır", 100.0).clicked() {
+                                app.request_compress_async(*preset);
+                                close_now = true;
                             }
-                        }
+                        });
                     });
                 }
                 CommandModal::Ocr { all_pages } => {
                     ui.label(
                         egui::RichText::new(
-                            "Windows yerleşik OCR motoru taranmış (metinsiz) sayfalara görünmez aranabilir Türkçe/İngilizce metin katmanı ekler.",
+                            "Windows yerleşik OCR motoru taranmış (metinsiz) sayfalara arka planda aranabilir Türkçe/İngilizce metin katmanı ekler.",
                         )
                         .font(regular_font(11.0))
                         .color(pal.text_muted),
@@ -925,31 +998,17 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
-                        if fluent_primary_btn(ui, pal.accent, "OCR Başlat", 112.0).clicked() {
-                            let pages: Vec<usize> = if *all_pages {
-                                (0..total).collect()
-                            } else {
-                                vec![app.current_page]
-                            };
-                            match app.ws.run_windows_ocr(&pages) {
-                                Ok(0) => {
-                                    app.status_msg = Some((
-                                        "Seçili sayfalarda zaten seçilebilir metin var veya metin algılanamadı.".into(),
-                                        false,
-                                    ));
-                                    close_now = true;
-                                }
-                                Ok(n) => {
-                                    app.invalidate_textures();
-                                    app.status_msg = Some((
-                                        format!("{} sayfaya aranabilir OCR metin katmanı eklendi.", n),
-                                        false,
-                                    ));
-                                    close_now = true;
-                                }
-                                Err(e) => app.status_msg = Some((e, true)),
+                        ui.add_enabled_ui(!busy, |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "OCR Başlat", 112.0).clicked() {
+                                let pages: Vec<usize> = if *all_pages {
+                                    (0..total).collect()
+                                } else {
+                                    vec![app.current_page]
+                                };
+                                app.request_ocr_async(pages);
+                                close_now = true;
                             }
-                        }
+                        });
                     });
                 }
                 CommandModal::TextBox {
@@ -963,7 +1022,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     ui.add(
                         egui::TextEdit::multiline(text)
                             .desired_rows(3)
-                            .desired_width(360.0),
+                            .desired_width(366.0),
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -988,10 +1047,11 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                 Ok(()) => {
                                     app.invalidate_textures();
                                     app.tool_mode = ToolMode::Browse;
+                                    app.modal_error = None;
                                     app.status_msg = Some(("Metin sayfaya eklendi.".into(), false));
                                     close_now = true;
                                 }
-                                Err(e) => app.status_msg = Some((e, true)),
+                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
@@ -1005,7 +1065,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     ui.add(
                         egui::TextEdit::multiline(content)
                             .desired_rows(3)
-                            .desired_width(360.0),
+                            .desired_width(366.0),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
@@ -1017,19 +1077,35 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                 Ok(()) => {
                                     app.invalidate_textures();
                                     app.tool_mode = ToolMode::Browse;
+                                    app.modal_error = None;
                                     app.status_msg = Some(("Sayfa notu eklendi.".into(), false));
                                     close_now = true;
                                 }
-                                Err(e) => app.status_msg = Some((e, true)),
+                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
                 }
             }
+
+            // Modal içi hata gösterimi (pencere arkasında gizlenmez — M9)
+            if let Some(ref err) = app.modal_error {
+                ui.add_space(8.0);
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(err)
+                            .font(regular_font(11.0))
+                            .color(pal.danger),
+                    )
+                    .wrap(),
+                );
+            }
         });
 
     if keep_open && !close_now {
         app.command_modal = Some(modal);
+    } else {
+        app.modal_error = None;
     }
 }
 

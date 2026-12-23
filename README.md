@@ -1,4 +1,4 @@
-# AnvilPress v1.0.0
+# AnvilPress v1.0.1
 
 **AnvilPress**, Anvil ekosisteminin (`Anvil Forge`, `AnvilGrid`, `AnvilWrite`) saf Native Rust (`eframe`/`egui`/`glow` + `hayro` + `lopdf`) yerel PDF görüntüleyici, düzenleyici ve dönüştürücü uygulamasıdır.
 
