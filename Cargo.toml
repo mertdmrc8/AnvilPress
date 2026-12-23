@@ -1,0 +1,38 @@
+[package]
+name = "anvilpress"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["mertdmrc8"]
+repository = "https://github.com/mertdmrc8/AnvilPress"
+description = "AnvilPress — Yüksek performanslı, saf Native Rust yerel PDF görüntüleyici, düzenleyici ve dönüştürücü."
+
+[[bin]]
+name = "AnvilPress"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow"] }
+egui = "0.31"
+hayro = { version = "0.10", features = ["embed-fonts"] }
+hayro-interpret = { version = "0.10", features = ["embed-fonts"] }
+hayro-syntax = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+lopdf = { version = "0.48", default-features = false, features = ["embed_image"] }
+memory-stats = "1.2"
+native-tls = "0.2"
+rfd = "0.15"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "2", default-features = false, features = ["json", "native-tls"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

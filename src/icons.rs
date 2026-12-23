@@ -1,0 +1,331 @@
+//! Saf anti-aliased vektör PDF düzenleyici simgeleri (emoji / soru işareti yok — UI/UX Pro Max).
+
+use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Stroke, Vec2};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Open,
+    Save,
+    Convert,
+    Print,
+    Undo,
+    Redo,
+    Search,
+    Settings,
+    ThemeSun,
+    ThemeMoon,
+    Plus,
+    InsertPdf,
+    MergePdf,
+    Rotate,
+    Crop,
+    Extract,
+    Split,
+    TextEdit,
+    TextBox,
+    Image,
+    Signature,
+    Note,
+    Highlight,
+    Redact,
+    Ocr,
+    Compress,
+    Star,
+    StarFilled,
+    ChevronLeft,
+    ChevronRight,
+    Trash,
+}
+
+pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let c = rect.center();
+    let s = rect.width().min(rect.height());
+    let u = s / 16.0;
+    let st = Stroke::new((1.4 * u).clamp(1.2, 2.0), color);
+    let p = |dx: f32, dy: f32| Pos2::new(c.x + dx * u, c.y + dy * u);
+
+    match icon {
+        Icon::Open => {
+            let body = Rect::from_min_max(p(-6.0, -2.5), p(6.0, 5.2));
+            painter.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-6.0, -2.5), p(-6.0, -4.8)], st);
+            painter.line_segment([p(-6.0, -4.8), p(-1.2, -4.8)], st);
+            painter.line_segment([p(-1.2, -4.8), p(0.5, -2.5)], st);
+        }
+        Icon::Save => {
+            let body = Rect::from_min_max(p(-5.5, -5.5), p(5.5, 5.5));
+            painter.rect_stroke(body, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.0, -5.5), p(2.4, -1.5)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.2, 1.0), p(3.2, 5.5)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Convert => {
+            painter.line_segment([p(-5.5, -2.5), p(4.5, -2.5)], st);
+            painter.line_segment([p(2.2, -5.0), p(4.8, -2.5)], st);
+            painter.line_segment([p(2.2, 0.0), p(4.8, -2.5)], st);
+            painter.line_segment([p(5.5, 2.5), p(-4.5, 2.5)], st);
+            painter.line_segment([p(-2.2, 0.0), p(-4.8, 2.5)], st);
+            painter.line_segment([p(-2.2, 5.0), p(-4.8, 2.5)], st);
+        }
+        Icon::Print => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.5, -5.8), p(3.5, -1.8)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -1.8), p(5.8, 3.0)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.2, 1.4), p(3.2, 5.8)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Undo => {
+            painter.line_segment([p(-5.0, -1.2), p(-1.5, -4.5)], st);
+            painter.line_segment([p(-5.0, -1.2), p(-1.5, 2.1)], st);
+            painter.line_segment([p(-4.5, -1.2), p(3.0, -1.2)], st);
+            painter.line_segment([p(3.0, -1.2), p(5.0, 0.8)], st);
+            painter.line_segment([p(5.0, 0.8), p(5.0, 3.8)], st);
+            painter.line_segment([p(5.0, 3.8), p(2.0, 4.5)], st);
+        }
+        Icon::Redo => {
+            painter.line_segment([p(5.0, -1.2), p(1.5, -4.5)], st);
+            painter.line_segment([p(5.0, -1.2), p(1.5, 2.1)], st);
+            painter.line_segment([p(4.5, -1.2), p(-3.0, -1.2)], st);
+            painter.line_segment([p(-3.0, -1.2), p(-5.0, 0.8)], st);
+            painter.line_segment([p(-5.0, 0.8), p(-5.0, 3.8)], st);
+            painter.line_segment([p(-5.0, 3.8), p(-2.0, 4.5)], st);
+        }
+        Icon::Search => {
+            painter.circle_stroke(p(-1.2, -1.2), 4.2 * u, st);
+            painter.line_segment(
+                [p(2.0, 2.0), p(5.6, 5.6)],
+                Stroke::new((1.7 * u).clamp(1.3, 2.2), color),
+            );
+        }
+        Icon::Rotate => {
+            let r = 4.8 * u;
+            let pts: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = -0.35 + (i as f32 / 18.0) * (std::f32::consts::TAU * 0.78);
+                    Pos2::new(c.x + a.cos() * r, c.y + a.sin() * r)
+                })
+                .collect();
+            for w in pts.windows(2) {
+                painter.line_segment([w[0], w[1]], st);
+            }
+            if let Some(&end) = pts.last() {
+                painter.line_segment([end, Pos2::new(end.x - 3.2 * u, end.y - 1.2 * u)], st);
+                painter.line_segment([end, Pos2::new(end.x + 1.2 * u, end.y - 3.2 * u)], st);
+            }
+        }
+        Icon::Settings => {
+            painter.circle_stroke(c, 2.4 * u, st);
+            painter.circle_stroke(c, 5.0 * u, Stroke::new((1.2 * u).clamp(1.0, 1.6), color));
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = ang.sin_cos();
+                painter.line_segment([p(cs * 4.8, sn * 4.8), p(cs * 6.4, sn * 6.4)], st);
+            }
+        }
+        Icon::ThemeSun => {
+            painter.circle_stroke(c, 2.8 * u, st);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sn, cs) = ang.sin_cos();
+                painter.line_segment([p(cs * 4.5, sn * 4.5), p(cs * 6.2, sn * 6.2)], st);
+            }
+        }
+        Icon::ThemeMoon => {
+            painter.circle_stroke(p(-0.5, 0.0), 4.8 * u, st);
+            painter.line_segment([p(1.5, -3.5), p(0.0, 0.0)], st);
+            painter.line_segment([p(0.0, 0.0), p(2.2, 3.6)], st);
+        }
+        Icon::Plus => {
+            painter.line_segment([p(-4.8, 0.0), p(4.8, 0.0)], st);
+            painter.line_segment([p(0.0, -4.8), p(0.0, 4.8)], st);
+        }
+        Icon::InsertPdf => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.0, -5.5), p(3.5, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(1.5, 2.5), p(6.0, 2.5)], st);
+            painter.line_segment([p(3.75, 0.2), p(3.75, 4.8)], st);
+        }
+        Icon::MergePdf => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -5.2), p(1.4, 2.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-1.4, -2.2), p(5.8, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Crop => {
+            painter.line_segment([p(-3.5, -6.0), p(-3.5, 3.5)], st);
+            painter.line_segment([p(-3.5, 3.5), p(6.0, 3.5)], st);
+            painter.line_segment([p(-6.0, -3.5), p(3.5, -3.5)], st);
+            painter.line_segment([p(3.5, -3.5), p(3.5, 6.0)], st);
+        }
+        Icon::Extract => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.5, -1.0), p(5.5, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(0.0, -5.8), p(0.0, 2.5)], st);
+            painter.line_segment([p(-2.8, -0.2), p(0.0, 2.8)], st);
+            painter.line_segment([p(2.8, -0.2), p(0.0, 2.8)], st);
+        }
+        Icon::Split => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-6.0, -4.8), p(-1.2, 4.8)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(1.2, -4.8), p(6.0, 4.8)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::TextEdit => {
+            painter.line_segment([p(-4.8, -4.8), p(4.8, -4.8)], st);
+            painter.line_segment([p(0.0, -4.8), p(0.0, 5.2)], st);
+            painter.line_segment([p(-2.2, 5.2), p(2.2, 5.2)], st);
+        }
+        Icon::TextBox => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -4.5), p(5.8, 4.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.5, -1.8), p(2.5, -1.8)], st);
+            painter.line_segment([p(0.0, -1.8), p(0.0, 2.4)], st);
+        }
+        Icon::Image => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -4.5), p(5.8, 4.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(p(-2.5, -1.8), 1.2 * u, color);
+            painter.line_segment([p(-5.2, 3.8), p(-1.2, -0.2)], st);
+            painter.line_segment([p(-1.2, -0.2), p(1.4, 2.2)], st);
+            painter.line_segment([p(0.8, 1.6), p(3.2, -0.6)], st);
+            painter.line_segment([p(3.2, -0.6), p(5.2, 3.8)], st);
+        }
+        Icon::Signature => {
+            painter.line_segment([p(-5.5, 4.2), p(5.5, 4.2)], st);
+            painter.line_segment([p(-4.5, 1.8), p(-2.0, -3.5)], st);
+            painter.line_segment([p(-2.0, -3.5), p(0.2, 1.5)], st);
+            painter.line_segment([p(0.2, 1.5), p(2.6, -2.0)], st);
+            painter.line_segment([p(2.6, -2.0), p(4.8, 1.2)], st);
+        }
+        Icon::Note => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.2, -5.2), p(5.2, 5.2)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-3.0, -1.8), p(3.0, -1.8)], st);
+            painter.line_segment([p(-3.0, 1.4), p(1.6, 1.4)], st);
+        }
+        Icon::Highlight => {
+            let hl = Rect::from_min_max(p(-5.5, -1.5), p(5.5, 4.2));
+            painter.rect_filled(hl, CornerRadius::same(1), color.gamma_multiply(0.35));
+            painter.rect_stroke(hl, CornerRadius::same(1), st, egui::StrokeKind::Inside);
+            painter.line_segment([p(-2.0, -5.2), p(2.8, -1.5)], st);
+        }
+        Icon::Redact => {
+            painter.rect_filled(
+                Rect::from_min_max(p(-5.5, -3.5), p(5.5, 3.5)),
+                CornerRadius::same(1),
+                color,
+            );
+        }
+        Icon::Ocr => {
+            // Köşe tarama çerçevesi + metin satırları
+            for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                painter.line_segment([p(sx * 5.8, sy * 5.8), p(sx * 2.5, sy * 5.8)], st);
+                painter.line_segment([p(sx * 5.8, sy * 5.8), p(sx * 5.8, sy * 2.5)], st);
+            }
+            painter.line_segment([p(-3.0, -1.5), p(3.0, -1.5)], st);
+            painter.line_segment([p(-3.0, 1.5), p(2.0, 1.5)], st);
+        }
+        Icon::Compress => {
+            painter.line_segment([p(-5.5, -5.5), p(-1.5, -1.5)], st);
+            painter.line_segment([p(5.5, 5.5), p(1.5, 1.5)], st);
+            painter.line_segment([p(-1.5, -4.5), p(-1.5, -1.5)], st);
+            painter.line_segment([p(-4.5, -1.5), p(-1.5, -1.5)], st);
+            painter.line_segment([p(1.5, 4.5), p(1.5, 1.5)], st);
+            painter.line_segment([p(4.5, 1.5), p(1.5, 1.5)], st);
+        }
+        Icon::Star => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { 5.8 } else { 2.5 };
+                    let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::TAU / 10.0;
+                    p(a.cos() * r, a.sin() * r)
+                })
+                .collect();
+            for i in 0..10 {
+                painter.line_segment([pts[i], pts[(i + 1) % 10]], st);
+            }
+        }
+        Icon::StarFilled => {
+            painter.circle_filled(c, 4.2 * u, color);
+        }
+        Icon::ChevronLeft => {
+            painter.line_segment([p(2.2, -4.5), p(-2.5, 0.0)], st);
+            painter.line_segment([p(-2.5, 0.0), p(2.2, 4.5)], st);
+        }
+        Icon::ChevronRight => {
+            painter.line_segment([p(-2.2, -4.5), p(2.5, 0.0)], st);
+            painter.line_segment([p(2.5, 0.0), p(-2.2, 4.5)], st);
+        }
+        Icon::Trash => {
+            painter.line_segment([p(-5.0, -3.5), p(5.0, -3.5)], st);
+            painter.line_segment([p(-2.0, -5.5), p(2.0, -5.5)], st);
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.8, -3.5), p(3.8, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-1.2, -1.5), p(-1.2, 3.5)], st);
+            painter.line_segment([p(1.2, -1.5), p(1.2, 3.5)], st);
+        }
+    }
+    let _ = Vec2::ZERO;
+}
