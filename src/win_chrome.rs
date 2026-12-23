@@ -60,6 +60,7 @@ mod imp {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
+        fn GetProcAddress(hmodule: Hinstance, lp_proc_name: *const u8) -> *const c_void;
     }
 
     #[link(name = "dwmapi")]
@@ -136,6 +137,18 @@ mod imp {
     }
 
     pub fn init_aumid() {
+        unsafe {
+            // Windows 10/11 Per-Monitor-V2 DPI farkındalığı (sıfır ek yük).
+            let u32_w = to_wide("user32.dll");
+            let u32_mod = GetModuleHandleW(u32_w.as_ptr());
+            if u32_mod != 0 {
+                let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !p.is_null() {
+                    let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p);
+                    let _ = f(-4isize); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+                }
+            }
+        }
         let wide = to_wide("mertdmrc8.AnvilPress");
         unsafe {
             let _ = SetCurrentProcessExplicitAppUserModelID(wide.as_ptr());

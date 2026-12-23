@@ -1,9 +1,17 @@
-//! Windows sistem fontları (Segoe UI / Arial) yükleyicisi — her zaman güvenli yedek zincirli.
+//! Windows sistem fontları (`Segoe UI`, `Segoe UI Semibold` ve Windows 11 `Segoe Fluent Icons`)
+//! ile sıfır ek yükle tam-piksel çizim yapılandırması.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use egui::{FontData, FontDefinitions, FontFamily};
+
+static FLUENT_ICONS_LOADED: AtomicBool = AtomicBool::new(false);
+
+pub fn has_fluent_icons() -> bool {
+    FLUENT_ICONS_LOADED.load(Ordering::Relaxed)
+}
 
 pub fn init_system_fonts(ctx: &egui::Context) {
     let mut defs = FontDefinitions::default();
@@ -19,7 +27,7 @@ pub fn init_system_fonts(ctx: &egui::Context) {
     let fonts_dir = windir.join("Fonts");
 
     let regular_candidates = ["segoeui.ttf", "arial.ttf", "calibri.ttf", "tahoma.ttf"];
-    let bold_candidates = ["segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "tahomabd.ttf"];
+    let bold_candidates = ["seguisb.ttf", "segoeuib.ttf", "arialbd.ttf", "calibrib.ttf", "tahomabd.ttf"];
 
     if let Some(bytes) = load_first_existing(&fonts_dir, &regular_candidates) {
         defs.font_data.insert(
@@ -47,7 +55,30 @@ pub fn init_system_fonts(ctx: &egui::Context) {
     defs.families
         .insert(FontFamily::Name("bold".into()), bold_chain);
 
+    // Windows 11 Segoe Fluent Icons (yedek: Windows 10 Segoe MDL2 Assets)
+    let mut loaded_icons = false;
+    if let Some(bytes) = load_first_existing(&fonts_dir, &["SegoeIcons.ttf", "segmdl2.ttf"]) {
+        defs.font_data.insert(
+            "fluent_icons".to_string(),
+            Arc::new(FontData::from_owned(bytes)),
+        );
+        defs.families.insert(
+            FontFamily::Name("fluent_icons".into()),
+            vec!["fluent_icons".to_string()],
+        );
+        loaded_icons = true;
+    }
+    FLUENT_ICONS_LOADED.store(loaded_icons, Ordering::Relaxed);
+
     ctx.set_fonts(defs);
+    // Sıfır ek GPU/RAM maliyetiyle tam piksel hizalı, keskin 1px kenarlıklar ve metinler
+    ctx.tessellation_options_mut(|opts| {
+        opts.round_text_to_pixels = true;
+        opts.round_line_segments_to_pixels = true;
+        opts.round_rects_to_pixels = true;
+        opts.feathering = true;
+        opts.feathering_size_in_pixels = 0.65;
+    });
 }
 
 fn load_first_existing(dir: &PathBuf, names: &[&str]) -> Option<Vec<u8>> {

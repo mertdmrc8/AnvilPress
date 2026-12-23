@@ -969,6 +969,8 @@ pub struct AnvilPressApp {
     failed_pages: HashSet<(u64, usize)>,
 
     app_icon_tex: Option<TextureHandle>,
+    app_icon_small_tex: Option<TextureHandle>,
+    last_icon_ppp: f32,
     page_textures: HashMap<(u64, usize, u32), TextureHandle>,
     page_tex_lru: VecDeque<(u64, usize, u32)>,
     thumb_textures: HashMap<(u64, usize), TextureHandle>,
@@ -1068,6 +1070,8 @@ impl AnvilPressApp {
             in_flight_thumbs: HashSet::new(),
             failed_pages: HashSet::new(),
             app_icon_tex: None,
+            app_icon_small_tex: None,
+            last_icon_ppp: 0.0,
             page_textures: HashMap::new(),
             page_tex_lru: VecDeque::new(),
             thumb_textures: HashMap::new(),
@@ -1668,7 +1672,7 @@ impl AnvilPressApp {
         page_idx: usize,
         max_px: u32,
     ) -> Option<TextureHandle> {
-        let bucket = ((max_px + 199) / 200 * 200).clamp(600, 2200);
+        let bucket = ((max_px + 32) / 64 * 64).clamp(640, 2400);
         let key = (self.ws.revision, page_idx, bucket);
         if let Some(t) = self.page_textures.get(&key) {
             return Some(t.clone());
@@ -2434,13 +2438,43 @@ impl AnvilPressApp {
             self.applied_theme = Some(self.settings.theme);
         }
 
-        if self.app_icon_tex.is_none() {
+        let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
+        if (ppp - self.last_icon_ppp).abs() > 0.05 {
+            self.app_icon_tex = None;
+            self.app_icon_small_tex = None;
+            self.last_icon_ppp = ppp;
+        }
+        if self.app_icon_tex.is_none() || self.app_icon_small_tex.is_none() {
             if let Ok(img) = image::load_from_memory(crate::PRESS_ICON_PNG) {
                 let rgba = img.to_rgba8();
-                let (w, h) = rgba.dimensions();
+                let large_px = (64.0 * ppp).round().clamp(64.0, 128.0) as u32;
+                let small_px = (21.0 * ppp).round().clamp(21.0, 64.0) as u32;
+                let large_img = image::imageops::resize(
+                    &rgba,
+                    large_px,
+                    large_px,
+                    image::imageops::FilterType::Lanczos3,
+                );
+                let small_img = image::imageops::resize(
+                    &rgba,
+                    small_px,
+                    small_px,
+                    image::imageops::FilterType::Lanczos3,
+                );
                 self.app_icon_tex = Some(ctx.load_texture(
                     "anvilpress_icon_tex",
-                    ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba.as_raw()),
+                    ColorImage::from_rgba_unmultiplied(
+                        [large_px as usize, large_px as usize],
+                        large_img.as_raw(),
+                    ),
+                    TextureOptions::LINEAR,
+                ));
+                self.app_icon_small_tex = Some(ctx.load_texture(
+                    "anvilpress_icon_small_tex",
+                    ColorImage::from_rgba_unmultiplied(
+                        [small_px as usize, small_px as usize],
+                        small_img.as_raw(),
+                    ),
                     TextureOptions::LINEAR,
                 ));
             }
@@ -2592,7 +2626,7 @@ impl AnvilPressApp {
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
-                    if let Some(ref tex) = self.app_icon_tex {
+                    if let Some(ref tex) = self.app_icon_small_tex.as_ref().or(self.app_icon_tex.as_ref()) {
                         ui.image((tex.id(), Vec2::splat(21.0)));
                     }
                     ui.add_space(4.0);
@@ -4666,7 +4700,7 @@ impl AnvilPressApp {
                         })
                         .sum::<f32>()
                         + if row.len() > 1 { gap } else { 0.0 };
-                    let pad_x = ((avail.x - row_w) * 0.5).max(8.0);
+                    let pad_x = (((avail.x - row_w) * 0.5).max(8.0) * ppp).round() / ppp;
                     let sense = if self.tool_mode == ToolMode::Browse {
                         Sense::click()
                     } else {
@@ -4686,11 +4720,16 @@ impl AnvilPressApp {
                                 .get(idx)
                                 .copied()
                                 .unwrap_or((595.0, 842.0));
-                            let draw_w = (pw * target_scale).max(120.0);
-                            let draw_h = (ph * target_scale).max(120.0);
+                            // Tam fiziksel piksel hizalaması: bilineer bulanıklığı sıfırlar (sıfır ek VRAM!)
+                            let draw_w = ((pw * target_scale).max(120.0) * ppp).round() / ppp;
+                            let draw_h = ((ph * target_scale).max(120.0) * ppp).round() / ppp;
                             let (r, resp) =
                                 ui.allocate_exact_size(Vec2::new(draw_w, draw_h), sense);
-                            allocated.push((idx, r, resp));
+                            let snapped = Rect::from_min_size(
+                                Pos2::new((r.min.x * ppp).round() / ppp, (r.min.y * ppp).round() / ppp),
+                                Vec2::new(draw_w, draw_h),
+                            );
+                            allocated.push((idx, snapped, resp));
                         }
                     });
 
