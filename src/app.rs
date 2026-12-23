@@ -39,6 +39,7 @@ pub enum ToolMode {
     Browse,
     Crop,
     EditText,
+    EditImage,
     AddTextBox,
     AddNote,
     Highlight,
@@ -52,6 +53,7 @@ impl ToolMode {
             Self::Browse => None,
             Self::Crop => Some("Kırpma modu: Sayfada bırakmak istediğiniz alanı fare ile sürükleyerek seçin (Esc: iptal)."),
             Self::EditText => Some("Yazı düzenleme modu: Değiştirmek istediğiniz metnin üzerine dikdörtgen çizin (Esc: iptal)."),
+            Self::EditImage => Some("Görsel düzenleme modu: Değiştirmek veya kaldırmak istediğiniz görselin üzerine dikdörtgen çizin (Esc: iptal)."),
             Self::AddTextBox => Some("Metin kutusu modu: Metin eklemek istediğiniz yere tıklayın (Esc: iptal)."),
             Self::AddNote => Some("Not modu: Yapışkan not bırakmak istediğiniz noktaya tıklayın (Esc: iptal)."),
             Self::Highlight => Some("Vurgulama modu: Vurgulamak istediğiniz metin alanını sürükleyerek seçin (Esc: iptal)."),
@@ -90,6 +92,10 @@ pub enum CommandModal {
         page_idx: usize,
         norm_pt: [f32; 2],
         content: String,
+    },
+    EditImage {
+        page_idx: usize,
+        norm_rect: [f32; 4],
     },
 }
 
@@ -158,6 +164,11 @@ enum WorkerResp {
         bucket: u32,
         result: Result<(usize, usize, Vec<u8>), String>,
     },
+    PageSkipped {
+        rev: u64,
+        page_idx: usize,
+        bucket: u32,
+    },
     ThumbRendered {
         rev: u64,
         page_idx: usize,
@@ -199,18 +210,38 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                 batch.push(more);
             }
 
-            // En son RenderPage isteğini öne al; eski RenderPage isteklerini atla
-            let mut latest_page_req: Option<WorkerReq> = None;
+            // Sürekli kaydırmada aynı anda görünen en son 3 farklı sayfanın çizimini öne al; eski/çakışanları temizce atla
+            let mut page_reqs: Vec<WorkerReq> = Vec::new();
             let mut other_reqs: Vec<WorkerReq> = Vec::new();
             for req in batch {
                 match req {
-                    WorkerReq::RenderPage { .. } => {
-                        latest_page_req = Some(req);
-                    }
+                    WorkerReq::RenderPage { .. } => page_reqs.push(req),
                     other => other_reqs.push(other),
                 }
             }
-            if let Some(p_req) = latest_page_req {
+            let mut kept_pages: Vec<WorkerReq> = Vec::new();
+            let mut seen_pages: HashSet<(u64, usize)> = HashSet::new();
+            for req in page_reqs.into_iter().rev() {
+                if let WorkerReq::RenderPage {
+                    rev,
+                    page_idx,
+                    max_px,
+                    ..
+                } = &req
+                {
+                    if kept_pages.len() < 3 && seen_pages.insert((*rev, *page_idx)) {
+                        kept_pages.push(req);
+                    } else {
+                        let _ = resp_tx.send(WorkerResp::PageSkipped {
+                            rev: *rev,
+                            page_idx: *page_idx,
+                            bucket: *max_px,
+                        });
+                    }
+                }
+            }
+            kept_pages.reverse();
+            for p_req in kept_pages.into_iter().rev() {
                 other_reqs.insert(0, p_req);
             }
 
@@ -373,8 +404,11 @@ pub struct AnvilPressApp {
     pub tool_mode: ToolMode,
     pub highlight_color: [f32; 3],
 
+    pub drag_page_idx: Option<usize>,
     pub drag_start_norm: Option<[f32; 2]>,
     pub drag_cur_norm: Option<[f32; 2]>,
+    pub pending_scroll_to_page: Option<usize>,
+    scroll_settle_frames: u8,
 
     pub pending_image_bytes: Option<Vec<u8>>,
     pub pending_image_is_signature: bool,
@@ -454,8 +488,11 @@ impl AnvilPressApp {
             last_effective_scale: 1.0,
             tool_mode: ToolMode::Browse,
             highlight_color: [1.0, 0.92, 0.25],
+            drag_page_idx: None,
             drag_start_norm: None,
             drag_cur_norm: None,
+            pending_scroll_to_page: None,
+            scroll_settle_frames: 0,
             pending_image_bytes: None,
             pending_image_is_signature: false,
             pending_image_rect: [0.25, 0.25, 0.75, 0.55],
@@ -547,8 +584,20 @@ impl AnvilPressApp {
         self.tool_mode = ToolMode::Browse;
         self.pending_image_bytes = None;
         self.pending_image_tex = None;
+        self.drag_page_idx = None;
         self.drag_start_norm = None;
         self.drag_cur_norm = None;
+    }
+
+    pub fn jump_to_page(&mut self, page_idx: usize) {
+        let total = self.ws.page_count();
+        if total == 0 {
+            return;
+        }
+        let target = page_idx.min(total - 1);
+        self.current_page = target;
+        self.pending_scroll_to_page = Some(target);
+        self.scroll_settle_frames = 2;
     }
 
     pub fn set_pending_image_bytes(
@@ -787,7 +836,7 @@ impl AnvilPressApp {
                         Ok((arc, sizes)) => {
                             let count = sizes.len();
                             self.ws.set_loaded_document(arc, sizes, Some(path.clone()));
-                            self.current_page = 0;
+                            self.jump_to_page(0);
                             self.clear_pending_overlays();
                             self.invalidate_textures();
                             self.settings.push_recent(&path);
@@ -882,6 +931,13 @@ impl AnvilPressApp {
                         }
                     }
                 }
+                WorkerResp::PageSkipped {
+                    rev,
+                    page_idx,
+                    bucket,
+                } => {
+                    self.in_flight_pages.remove(&(rev, page_idx, bucket));
+                }
                 WorkerResp::ThumbRendered {
                     rev,
                     page_idx,
@@ -918,7 +974,8 @@ impl AnvilPressApp {
                     self.search_hits = hits;
                     self.search_idx = 0;
                     if let Some(first) = self.search_hits.first() {
-                        self.current_page = first.page_index;
+                        let pg = first.page_index;
+                        self.jump_to_page(pg);
                     }
                 }
                 WorkerResp::CompressDone { rev, result } => {
@@ -1197,10 +1254,16 @@ impl AnvilPressApp {
             if self.ws.is_open() {
                 let total = self.ws.page_count();
                 if ctx.input(|i| i.key_pressed(Key::PageDown)) && self.current_page + 1 < total {
-                    self.current_page += 1;
+                    self.jump_to_page(self.current_page + 1);
                 }
                 if ctx.input(|i| i.key_pressed(Key::PageUp)) && self.current_page > 0 {
-                    self.current_page -= 1;
+                    self.jump_to_page(self.current_page - 1);
+                }
+                if ctx.input(|i| i.key_pressed(Key::Home)) && total > 0 {
+                    self.jump_to_page(0);
+                }
+                if ctx.input(|i| i.key_pressed(Key::End)) && total > 0 {
+                    self.jump_to_page(total - 1);
                 }
             }
             if self.tool_mode == ToolMode::PlaceImage && ctx.input(|i| i.key_pressed(Key::Enter)) {
@@ -1639,20 +1702,35 @@ impl AnvilPressApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let total = self.ws.page_count();
-                    if ui.small_button("‹").clicked() && self.current_page > 0 {
-                        self.current_page -= 1;
+                    if ui
+                        .small_button("‹")
+                        .on_hover_text("Önceki sayfa (PageUp)")
+                        .clicked()
+                        && self.current_page > 0
+                    {
+                        self.jump_to_page(self.current_page - 1);
                     }
                     ui.label(
                         egui::RichText::new(format!("Sayfa {} / {}", self.current_page + 1, total))
                             .font(bold_font(11.5))
                             .color(pal.text_primary),
-                    );
-                    if ui.small_button("›").clicked() && self.current_page + 1 < total {
-                        self.current_page += 1;
+                    )
+                    .on_hover_text("Fare tekerleği ile sayfalar arasında kesintisiz kaydırabilirsiniz");
+                    if ui
+                        .small_button("›")
+                        .on_hover_text("Sonraki sayfa (PageDown)")
+                        .clicked()
+                        && self.current_page + 1 < total
+                    {
+                        self.jump_to_page(self.current_page + 1);
                     }
 
                     ui.add_space(16.0);
-                    if ui.small_button("−").clicked() {
+                    if ui
+                        .small_button("−")
+                        .on_hover_text("Uzaklaştır (Ctrl + Fare Tekerleği)")
+                        .clicked()
+                    {
                         if self.zoom_fit {
                             self.zoom_scale = self.last_effective_scale;
                             self.zoom_fit = false;
@@ -1685,7 +1763,11 @@ impl AnvilPressApp {
                                 }
                             }
                         });
-                    if ui.small_button("+").clicked() {
+                    if ui
+                        .small_button("+")
+                        .on_hover_text("Yakınlaştır (Ctrl + Fare Tekerleği)")
+                        .clicked()
+                    {
                         if self.zoom_fit {
                             self.zoom_scale = self.last_effective_scale;
                             self.zoom_fit = false;
@@ -1878,7 +1960,7 @@ impl AnvilPressApp {
                                 }
 
                                 if resp.clicked() {
-                                    self.current_page = idx;
+                                    self.jump_to_page(idx);
                                 }
                             }
                             ui.add_space(6.0);
@@ -1888,7 +1970,7 @@ impl AnvilPressApp {
                 if let Some((from, to)) = reorder_action {
                     match self.ws.reorder_page(from, to) {
                         Ok(()) => {
-                            self.current_page = to;
+                            self.jump_to_page(to);
                             self.invalidate_textures();
                             self.status_msg = Some((
                                 format!("Sayfa {} → {} konumuna taşındı.", from + 1, to + 1),
@@ -1903,7 +1985,7 @@ impl AnvilPressApp {
 
     fn draw_tools_panel(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::SidePanel::right("anvilpress_tools_panel")
-            .exact_width(222.0)
+            .exact_width(226.0)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -1913,7 +1995,7 @@ impl AnvilPressApp {
             )
             .show(ctx, |ui| {
                 ui.label(
-                    egui::RichText::new("PDF Araçları")
+                    egui::RichText::new("Araçlar")
                         .font(bold_font(13.0))
                         .color(pal.text_primary),
                 );
@@ -1923,58 +2005,238 @@ impl AnvilPressApp {
                 let mut triggered: Option<&'static str> = None;
                 let mut toggle_fav: Option<&'static str> = None;
 
-                let all_tools: &[(&'static str, &'static str, Icon, &'static str, bool)] = &[
-                    ("blank", "Boş Sayfa Ekle", Icon::Plus, "sayfa", true),
-                    ("insert", "Araya PDF Ekle", Icon::InsertPdf, "sayfa", true),
-                    ("merge", "PDF Birleştir", Icon::MergePdf, "sayfa", false),
-                    ("delete", "Sayfayı Sil", Icon::Trash, "sayfa", true),
-                    ("rotate", "Döndür", Icon::Rotate, "sayfa", true),
-                    ("crop", "Kırp (Crop)", Icon::Crop, "sayfa", true),
-                    ("extract", "Sayfaları Çıkar", Icon::Extract, "sayfa", true),
-                    ("split", "PDF Böl (.zip)", Icon::Split, "sayfa", true),
-                    ("edit_text", "Yazı Düzenle", Icon::TextEdit, "duzen", true),
-                    ("text_box", "Metin Kutusu", Icon::TextBox, "duzen", true),
-                    ("image", "Görsel Ekle", Icon::Image, "duzen", true),
-                    ("sign", "İmza Çiz", Icon::Signature, "duzen", true),
-                    ("note", "Not Ekle", Icon::Note, "duzen", true),
-                    ("highlight", "Vurgula", Icon::Highlight, "duzen", true),
-                    ("redact", "Kalıcı Karart", Icon::Redact, "duzen", true),
-                    ("find", "Metin Ara (Ctrl+F)", Icon::Search, "belge", true),
-                    ("ocr", "OCR (TR + EN)", Icon::Ocr, "belge", true),
-                    ("compress", "Sıkıştır", Icon::Compress, "belge", true),
-                    ("convert", "Dönüştür (Convert)", Icon::Convert, "belge", false),
+                // (id, etiket, ikon, grup, belge_gerekli, tehlikeli, araç_açıklaması)
+                let all_tools: &[(
+                    &'static str,
+                    &'static str,
+                    Icon,
+                    &'static str,
+                    bool,
+                    bool,
+                    &'static str,
+                )] = &[
+                    (
+                        "blank",
+                        "Boş sayfa",
+                        Icon::Plus,
+                        "sayfa",
+                        true,
+                        false,
+                        "Seçili sayfadan sonra yeni bir boş sayfa ekler.",
+                    ),
+                    (
+                        "insert",
+                        "PDF ekle",
+                        Icon::InsertPdf,
+                        "sayfa",
+                        true,
+                        false,
+                        "Başka bir PDF dosyasının sayfalarını geçerli sayfadan sonra araya ekler.",
+                    ),
+                    (
+                        "merge",
+                        "PDF birleştir",
+                        Icon::MergePdf,
+                        "sayfa",
+                        false,
+                        false,
+                        "Bir veya daha fazla PDF dosyasını belgenin sonuna birleştirir.",
+                    ),
+                    (
+                        "delete",
+                        "Sayfayı sil",
+                        Icon::Trash,
+                        "sayfa",
+                        true,
+                        true,
+                        "Geçerli sayfayı belgeden siler (Geri al ile geri getirilebilir).",
+                    ),
+                    (
+                        "rotate",
+                        "Döndür",
+                        Icon::Rotate,
+                        "sayfa",
+                        true,
+                        false,
+                        "Seçilen sayfaları 90° saat yönünde, 90° ters veya 180° döndürür.",
+                    ),
+                    (
+                        "crop",
+                        "Kırp",
+                        Icon::Crop,
+                        "sayfa",
+                        true,
+                        false,
+                        "Sayfa üzerinde dikdörtgen sürükleyerek görünen kenarları kırpar.",
+                    ),
+                    (
+                        "extract",
+                        "Sayfaları çıkar",
+                        Icon::Extract,
+                        "sayfa",
+                        true,
+                        false,
+                        "Belirttiğiniz sayfa aralığını ayrı bir PDF dosyası olarak kaydeder.",
+                    ),
+                    (
+                        "split",
+                        "PDF böl",
+                        Icon::Split,
+                        "sayfa",
+                        true,
+                        false,
+                        "Belgeyi belirlediğiniz sayfa gruplarına ayırıp .zip arşivi oluşturur.",
+                    ),
+                    (
+                        "edit_text",
+                        "Yazı",
+                        Icon::TextEdit,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfadaki mevcut bir yazının üzerini seçip yeni metinle değiştirir.",
+                    ),
+                    (
+                        "image",
+                        "Görsel ekle",
+                        Icon::Image,
+                        "duzen",
+                        true,
+                        false,
+                        "Bilgisayardan seçtiğiniz PNG veya JPG görseli sayfaya yerleştirir.",
+                    ),
+                    (
+                        "edit_image",
+                        "Görseli düzenle",
+                        Icon::EditImage,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfadaki bir görselin üzerine alan çizip o görseli yenisiyle değiştirir veya kaldırır.",
+                    ),
+                    (
+                        "sign",
+                        "İmza",
+                        Icon::Signature,
+                        "duzen",
+                        true,
+                        false,
+                        "Fareyle imza çizip sayfanın istediğiniz yerine yerleştirir.",
+                    ),
+                    (
+                        "text_box",
+                        "Metin kutusu",
+                        Icon::TextBox,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfada tıkladığınız noktaya yeni bir metin kutusu ekler.",
+                    ),
+                    (
+                        "note",
+                        "Not ekle",
+                        Icon::Note,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfada tıkladığınız noktaya açılır yapışkan not (yorum) bırakır.",
+                    ),
+                    (
+                        "highlight",
+                        "Vurgula",
+                        Icon::Highlight,
+                        "duzen",
+                        true,
+                        false,
+                        "Sürüklediğiniz alanı yarı saydam fosforlu kalemle vurgular.",
+                    ),
+                    (
+                        "redact",
+                        "Kalıcı karart",
+                        Icon::Redact,
+                        "duzen",
+                        true,
+                        false,
+                        "Seçili alandaki metin ve görselleri geri döndürülemez biçimde karartır ve altındaki veriyi siler.",
+                    ),
+                    (
+                        "find",
+                        "Ara",
+                        Icon::Search,
+                        "belge",
+                        true,
+                        false,
+                        "PDF genelinde kelime arar ve eşleşen sayfalara gider (Ctrl+F).",
+                    ),
+                    (
+                        "ocr",
+                        "OCR",
+                        Icon::Ocr,
+                        "belge",
+                        true,
+                        false,
+                        "Taranmış veya görsel sayfalardaki Türkçe/İngilizce yazıları aranabilir metne dönüştürür.",
+                    ),
+                    (
+                        "compress",
+                        "Sıkıştır",
+                        Icon::Compress,
+                        "belge",
+                        true,
+                        false,
+                        "PDF içindeki görselleri optimize ederek dosya boyutunu küçültür.",
+                    ),
+                    (
+                        "convert",
+                        "Dönüştür",
+                        Icon::Convert,
+                        "belge",
+                        false,
+                        false,
+                        "PDF'yi DOCX, TXT veya PNG/JPEG'e; görselleri de PDF'ye dönüştürür.",
+                    ),
                 ];
 
+                let avail_h = (ui.available_height() - 40.0).max(160.0);
                 egui::ScrollArea::vertical()
                     .id_salt("ap_tools_scroll")
+                    .max_height(avail_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        if !self.settings.favorite_tools.is_empty() {
+                        ui.label(
+                            egui::RichText::new("FAVORİLER")
+                                .font(bold_font(9.8))
+                                .color(pal.accent_bright),
+                        );
+                        ui.add_space(3.0);
+                        if self.settings.favorite_tools.is_empty() {
                             ui.label(
-                                egui::RichText::new("FAVORİLER")
-                                    .font(bold_font(9.8))
-                                    .color(pal.accent_bright),
+                                egui::RichText::new(
+                                    "Favoriye eklemek için aracın yanındaki yıldıza bas.",
+                                )
+                                .font(regular_font(10.2))
+                                .color(pal.text_muted),
                             );
-                            ui.add_space(3.0);
-                            for &(id, lbl, icon, _, needs_doc) in all_tools {
+                        } else {
+                            for &(id, lbl, icon, _, needs_doc, is_danger, tip) in all_tools {
                                 if !self.settings.is_favorite(id) {
                                     continue;
                                 }
                                 let enabled = (!needs_doc || has_doc) && self.busy_label.is_none();
                                 let active = self.is_tool_active(id);
                                 if tool_row_btn(
-                                    ui, ctx, pal, icon, lbl, active, enabled, true, &mut toggle_fav,
-                                    "fav", id,
+                                    ui, ctx, pal, icon, lbl, tip, active, enabled, is_danger, true,
+                                    &mut toggle_fav, "fav", id,
                                 ) {
                                     triggered = Some(id);
                                 }
                             }
-                            ui.add_space(8.0);
                         }
+                        ui.add_space(8.0);
 
                         for (group_key, group_title) in [
                             ("sayfa", "SAYFA İŞLEMLERİ"),
-                            ("duzen", "DÜZENLEME & İŞARETLEME"),
+                            ("duzen", "DÜZENLEME"),
                             ("belge", "BELGE ARAÇLARI"),
                         ] {
                             ui.label(
@@ -1983,7 +2245,7 @@ impl AnvilPressApp {
                                     .color(pal.text_muted),
                             );
                             ui.add_space(3.0);
-                            for &(id, lbl, icon, grp, needs_doc) in all_tools {
+                            for &(id, lbl, icon, grp, needs_doc, is_danger, tip) in all_tools {
                                 if grp != group_key {
                                     continue;
                                 }
@@ -1991,8 +2253,8 @@ impl AnvilPressApp {
                                 let active = self.is_tool_active(id);
                                 let fav = self.settings.is_favorite(id);
                                 if tool_row_btn(
-                                    ui, ctx, pal, icon, lbl, active, enabled, fav, &mut toggle_fav,
-                                    group_key, id,
+                                    ui, ctx, pal, icon, lbl, tip, active, enabled, is_danger, fav,
+                                    &mut toggle_fav, group_key, id,
                                 ) {
                                     triggered = Some(id);
                                 }
@@ -2000,6 +2262,41 @@ impl AnvilPressApp {
                             ui.add_space(8.0);
                         }
                     });
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let half = ((ui.available_width() - 6.0) * 0.5).max(80.0);
+                    let can_u = self.ws.can_undo() && self.busy_label.is_none();
+                    let can_r = self.ws.can_redo() && self.busy_label.is_none();
+                    let ur = ui
+                        .add_enabled_ui(can_u, |ui| {
+                            fluent_secondary_btn(ui, pal, "Geri al", half)
+                        })
+                        .inner
+                        .on_hover_text("Son yapılan işlemi geri alır (Ctrl+Z)");
+                    if ur.clicked() && can_u {
+                        if let Err(e) = self.ws.undo() {
+                            self.status_msg = Some((e, true));
+                        } else {
+                            self.invalidate_textures();
+                            self.status_msg = Some(("Son işlem geri alındı.".into(), false));
+                        }
+                    }
+                    let rr = ui
+                        .add_enabled_ui(can_r, |ui| {
+                            fluent_secondary_btn(ui, pal, "Yinele", half)
+                        })
+                        .inner
+                        .on_hover_text("Geri alınan işlemi yeniden uygular (Ctrl+Y)");
+                    if rr.clicked() && can_r {
+                        if let Err(e) = self.ws.redo() {
+                            self.status_msg = Some((e, true));
+                        } else {
+                            self.invalidate_textures();
+                            self.status_msg = Some(("İşlem yinelendi.".into(), false));
+                        }
+                    }
+                });
 
                 if let Some(fid) = toggle_fav {
                     self.settings.toggle_favorite(fid);
@@ -2014,6 +2311,7 @@ impl AnvilPressApp {
         match (id, self.tool_mode) {
             ("crop", ToolMode::Crop)
             | ("edit_text", ToolMode::EditText)
+            | ("edit_image", ToolMode::EditImage)
             | ("text_box", ToolMode::AddTextBox)
             | ("note", ToolMode::AddNote)
             | ("highlight", ToolMode::Highlight)
@@ -2029,7 +2327,7 @@ impl AnvilPressApp {
         match id {
             "blank" => match self.ws.insert_blank_page(self.current_page) {
                 Ok(new_idx) => {
-                    self.current_page = new_idx;
+                    self.jump_to_page(new_idx);
                     self.invalidate_textures();
                     self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
                 }
@@ -2076,6 +2374,7 @@ impl AnvilPressApp {
                 self.command_modal = Some(CommandModal::Split { chunk_size: 1 });
             }
             "edit_text" => self.tool_mode = ToolMode::EditText,
+            "edit_image" => self.tool_mode = ToolMode::EditImage,
             "text_box" => self.tool_mode = ToolMode::AddTextBox,
             "image" => {
                 if let Some(p) = rfd::FileDialog::new()
@@ -2248,11 +2547,13 @@ impl AnvilPressApp {
                     if count > 0 {
                         if ui.small_button("‹").clicked() {
                             self.search_idx = (self.search_idx + count - 1) % count;
-                            self.current_page = self.search_hits[self.search_idx].page_index;
+                            let pg = self.search_hits[self.search_idx].page_index;
+                            self.jump_to_page(pg);
                         }
                         if ui.small_button("›").clicked() {
                             self.search_idx = (self.search_idx + 1) % count;
-                            self.current_page = self.search_hits[self.search_idx].page_index;
+                            let pg = self.search_hits[self.search_idx].page_index;
+                            self.jump_to_page(pg);
                         }
                         if let Some(hit) = self.search_hits.get(self.search_idx) {
                             ui.label(
@@ -2408,291 +2709,415 @@ impl AnvilPressApp {
     }
 
     fn draw_pdf_canvas(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &PressPalette) {
+        let total = self.ws.page_count();
+        if total == 0 {
+            return;
+        }
         let avail = ui.available_size();
-        let (pw, ph) = self
+        let (ref_w, ref_h) = self
             .ws
             .page_sizes
-            .get(self.current_page)
+            .get(self.current_page.min(total - 1))
             .copied()
             .unwrap_or((595.0, 842.0));
 
         let target_scale = if self.zoom_fit {
-            ((avail.x - 36.0) / pw.max(1.0))
-                .min((avail.y - 24.0) / ph.max(1.0))
+            ((avail.x - 42.0) / ref_w.max(1.0))
+                .min((avail.y - 28.0) / ref_h.max(1.0))
                 .clamp(0.25, 2.5)
         } else {
             self.zoom_scale
         };
         self.last_effective_scale = target_scale;
 
-        let draw_w = (pw * target_scale).max(120.0);
-        let draw_h = (ph * target_scale).max(120.0);
-        let render_px = (draw_w.max(draw_h) * ctx.pixels_per_point()).clamp(700.0, 2200.0) as u32;
-
-        let tex = self.get_or_request_page_texture(self.current_page, render_px);
-        let notes = self.ws.list_page_notes_cached(self.current_page);
+        let scroll_target = self.pending_scroll_to_page.take();
+        let mut best_visible_page: Option<(usize, f32)> = None;
+        let ppp = ctx.pixels_per_point();
 
         egui::ScrollArea::both()
             .id_salt("ap_pdf_canvas_scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let pad_x = ((avail.x - draw_w) * 0.5).max(8.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(pad_x);
-                    let (page_r, page_resp) = ui.allocate_exact_size(
-                        Vec2::new(draw_w, draw_h),
-                        Sense::click_and_drag(),
-                    );
+                let viewport_clip = ui.clip_rect();
+                ui.add_space(6.0);
 
-                    ui.painter().rect_filled(page_r, 0.0, Color32::WHITE);
-                    if let Some(ref t) = tex {
-                        ui.painter().image(
-                            t.id(),
-                            page_r,
-                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
+                for idx in 0..total {
+                    let (pw, ph) = self
+                        .ws
+                        .page_sizes
+                        .get(idx)
+                        .copied()
+                        .unwrap_or((595.0, 842.0));
+                    let draw_w = (pw * target_scale).max(120.0);
+                    let draw_h = (ph * target_scale).max(120.0);
+                    let pad_x = ((avail.x - draw_w) * 0.5).max(8.0);
+                    let sense = if self.tool_mode == ToolMode::Browse {
+                        Sense::hover()
                     } else {
-                        ui.painter().text(
-                            page_r.center(),
-                            Align2::CENTER_CENTER,
-                            format!("Sayfa {} çiziliyor...", self.current_page + 1),
-                            bold_font(13.0),
-                            Color32::from_rgb(100, 116, 139),
-                        );
-                    }
-                    ui.painter().rect_stroke(
-                        page_r,
-                        0.0,
-                        Stroke::new(1.0_f32, pal.border),
-                        egui::StrokeKind::Inside,
-                    );
-
-                    for (ni, note) in notes.iter().enumerate() {
-                        let nx = page_r.min.x + note.norm_pos[0] * page_r.width();
-                        let ny = page_r.min.y + note.norm_pos[1] * page_r.height();
-                        let nr = Rect::from_min_size(Pos2::new(nx, ny), Vec2::splat(20.0));
-                        let nresp = ui.interact(
-                            nr,
-                            Id::new(("ap_note_pin", self.current_page, ni)),
-                            Sense::click(),
-                        );
-                        if nresp.hovered() {
-                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        if nresp.on_hover_text(&note.content).clicked() {
-                            self.viewing_note = Some(note.content.clone());
-                        }
-                    }
-
-                    let norm_of = |pos: Pos2| -> [f32; 2] {
-                        [
-                            ((pos.x - page_r.min.x) / page_r.width()).clamp(0.0, 1.0),
-                            ((pos.y - page_r.min.y) / page_r.height()).clamp(0.0, 1.0),
-                        ]
+                        Sense::click_and_drag()
                     };
 
-                    match self.tool_mode {
-                        ToolMode::Browse => {}
-                        ToolMode::Crop | ToolMode::Highlight | ToolMode::Redact | ToolMode::EditText => {
-                            if page_resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                            }
-                            if page_resp.drag_started() {
-                                if let Some(p) = page_resp.interact_pointer_pos() {
-                                    let n = norm_of(p);
-                                    self.drag_start_norm = Some(n);
-                                    self.drag_cur_norm = Some(n);
-                                }
-                            }
-                            if page_resp.dragged() {
-                                if let Some(p) = page_resp.interact_pointer_pos() {
-                                    self.drag_cur_norm = Some(norm_of(p));
-                                }
-                            }
-                            if let (Some(a), Some(b)) = (self.drag_start_norm, self.drag_cur_norm) {
-                                let p0 = Pos2::new(
-                                    page_r.min.x + a[0].min(b[0]) * page_r.width(),
-                                    page_r.min.y + a[1].min(b[1]) * page_r.height(),
-                                );
-                                let p1 = Pos2::new(
-                                    page_r.min.x + a[0].max(b[0]) * page_r.width(),
-                                    page_r.min.y + a[1].max(b[1]) * page_r.height(),
-                                );
-                                let sel_r = Rect::from_min_max(p0, p1);
-                                let (fill, stroke) = match self.tool_mode {
-                                    ToolMode::Highlight => (
-                                        Color32::from_rgba_unmultiplied(255, 235, 64, 95),
-                                        Color32::from_rgb(202, 138, 4),
-                                    ),
-                                    ToolMode::Redact => (
-                                        Color32::from_rgba_unmultiplied(15, 23, 42, 195),
-                                        Color32::from_rgb(239, 68, 68),
-                                    ),
-                                    _ => (
-                                        Color32::from_rgba_unmultiplied(109, 40, 217, 45),
-                                        pal.accent_bright,
-                                    ),
-                                };
-                                ui.painter().rect_filled(sel_r, 0.0, fill);
-                                ui.painter().rect_stroke(
-                                    sel_r,
-                                    0.0,
-                                    Stroke::new(1.5_f32, stroke),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                            if page_resp.drag_stopped() {
-                                if let (Some(a), Some(b)) =
-                                    (self.drag_start_norm.take(), self.drag_cur_norm.take())
-                                {
-                                    let rect = [a[0], a[1], b[0], b[1]];
-                                    match self.tool_mode {
-                                        ToolMode::Crop => {
-                                            match self.ws.crop_page(self.current_page, rect) {
-                                                Ok(()) => {
-                                                    self.invalidate_textures();
-                                                    self.tool_mode = ToolMode::Browse;
-                                                    self.status_msg =
-                                                        Some(("Sayfa kırpıldı.".into(), false));
-                                                }
-                                                Err(e) => self.status_msg = Some((e, true)),
-                                            }
-                                        }
-                                        ToolMode::Highlight => {
-                                            match self.ws.add_highlight(
-                                                self.current_page,
-                                                rect,
-                                                self.highlight_color,
-                                            ) {
-                                                Ok(()) => {
-                                                    self.invalidate_textures();
-                                                    self.status_msg =
-                                                        Some(("Alan vurgulandı.".into(), false));
-                                                }
-                                                Err(e) => self.status_msg = Some((e, true)),
-                                            }
-                                        }
-                                        ToolMode::Redact => {
-                                            match self.ws.redact_area(self.current_page, rect) {
-                                                Ok(()) => {
-                                                    self.invalidate_textures();
-                                                    self.status_msg = Some((
-                                                        "Seçili alan ve altındaki metin kalıcı olarak silindi."
-                                                            .into(),
-                                                        false,
-                                                    ));
-                                                }
-                                                Err(e) => self.status_msg = Some((e, true)),
-                                            }
-                                        }
-                                        ToolMode::EditText => {
-                                            self.command_modal = Some(CommandModal::TextBox {
-                                                page_idx: self.current_page,
-                                                norm_rect: rect,
-                                                text: String::new(),
-                                                font_size: 12.0,
-                                                fill_white: true,
-                                            });
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        ToolMode::AddTextBox | ToolMode::AddNote => {
-                            if page_resp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-                            }
-                            if page_resp.clicked() {
-                                if let Some(p) = page_resp.interact_pointer_pos() {
-                                    let pt = norm_of(p);
-                                    if self.tool_mode == ToolMode::AddTextBox {
-                                        self.command_modal = Some(CommandModal::TextBox {
-                                            page_idx: self.current_page,
-                                            norm_rect: [
-                                                pt[0],
-                                                pt[1],
-                                                (pt[0] + 0.35).min(0.98),
-                                                (pt[1] + 0.08).min(0.98),
-                                            ],
-                                            text: String::new(),
-                                            font_size: 13.0,
-                                            fill_white: false,
-                                        });
-                                    } else {
-                                        self.command_modal = Some(CommandModal::StickyNote {
-                                            page_idx: self.current_page,
-                                            norm_pt: pt,
-                                            content: String::new(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        ToolMode::PlaceImage => {
-                            let pr = sanitize_norm_rect(self.pending_image_rect);
-                            self.pending_image_rect = pr;
-                            let box_r = Rect::from_min_max(
-                                Pos2::new(
-                                    page_r.min.x + pr[0] * page_r.width(),
-                                    page_r.min.y + pr[1] * page_r.height(),
-                                ),
-                                Pos2::new(
-                                    page_r.min.x + pr[2] * page_r.width(),
-                                    page_r.min.y + pr[3] * page_r.height(),
-                                ),
-                            );
-                            if let Some(ref ptex) = self.pending_image_tex {
-                                ui.painter().image(
-                                    ptex.id(),
-                                    box_r,
-                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                    Color32::WHITE,
-                                );
-                            }
-                            ui.painter().rect_stroke(
-                                box_r,
-                                0.0,
-                                Stroke::new(1.8_f32, pal.accent_bright),
-                                egui::StrokeKind::Inside,
-                            );
-                            let handle_r = Rect::from_center_size(box_r.max, Vec2::splat(14.0));
-                            ui.painter()
-                                .rect_filled(handle_r, CornerRadius::same(3), pal.accent);
+                    let mut page_r = Rect::NOTHING;
+                    let mut page_resp_opt: Option<egui::Response> = None;
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad_x);
+                        let (r, resp) =
+                            ui.allocate_exact_size(Vec2::new(draw_w, draw_h), sense);
+                        page_r = r;
+                        page_resp_opt = Some(resp);
+                    });
 
-                            let h_resp =
-                                ui.interact(handle_r, Id::new("ap_img_resize"), Sense::drag());
-                            if h_resp.hovered() || h_resp.dragged() {
-                                ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                    if scroll_target == Some(idx) {
+                        ui.scroll_to_rect(
+                            page_r.expand2(Vec2::new(0.0, 8.0)),
+                            Some(egui::Align::TOP),
+                        );
+                    }
+
+                    let ov_top = page_r.min.y.max(viewport_clip.min.y);
+                    let ov_bot = page_r.max.y.min(viewport_clip.max.y);
+                    let ov = (ov_bot - ov_top).max(0.0);
+                    if ov > best_visible_page.map(|(_, b)| b).unwrap_or(0.0) {
+                        best_visible_page = Some((idx, ov));
+                    }
+
+                    // GÖRÜNÜR ALAN SANALLAŞTIRMASI: yalnızca ekranda veya hemen komşu olan sayfalar çizilir!
+                    let visible = ui.is_rect_visible(page_r.expand2(Vec2::new(0.0, 260.0)));
+                    if visible {
+                        let render_px = (draw_w.max(draw_h) * ppp).clamp(700.0, 2200.0) as u32;
+                        let tex = self.get_or_request_page_texture(idx, render_px);
+                        let notes = self.ws.list_page_notes_cached(idx);
+
+                        ui.painter().rect_filled(page_r, 0.0, Color32::WHITE);
+                        if let Some(ref t) = tex {
+                            ui.painter().image(
+                                t.id(),
+                                page_r,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        } else {
+                            ui.painter().text(
+                                page_r.center(),
+                                Align2::CENTER_CENTER,
+                                format!("Sayfa {} çiziliyor...", idx + 1),
+                                bold_font(13.0),
+                                Color32::from_rgb(100, 116, 139),
+                            );
+                        }
+                        ui.painter().rect_stroke(
+                            page_r,
+                            0.0,
+                            Stroke::new(
+                                if idx == self.current_page {
+                                    1.3_f32
+                                } else {
+                                    1.0_f32
+                                },
+                                if idx == self.current_page {
+                                    pal.accent_bright.gamma_multiply(0.75)
+                                } else {
+                                    pal.border
+                                },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        for (ni, note) in notes.iter().enumerate() {
+                            let nx = page_r.min.x + note.norm_pos[0] * page_r.width();
+                            let ny = page_r.min.y + note.norm_pos[1] * page_r.height();
+                            let nr = Rect::from_min_size(Pos2::new(nx, ny), Vec2::splat(20.0));
+                            let nresp = ui.interact(
+                                nr,
+                                Id::new(("ap_note_pin", idx, ni)),
+                                Sense::click(),
+                            );
+                            if nresp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
-                            if h_resp.dragged() {
-                                if let Some(p) = h_resp.interact_pointer_pos() {
-                                    let n = norm_of(p);
-                                    self.pending_image_rect[2] = n[0].clamp((pr[0] + 0.04).min(1.0), 1.0);
-                                    self.pending_image_rect[3] = n[1].clamp((pr[1] + 0.03).min(1.0), 1.0);
+                            if nresp.on_hover_text(&note.content).clicked() {
+                                self.viewing_note = Some(note.content.clone());
+                            }
+                        }
+
+                        if let Some(page_resp) = page_resp_opt {
+                            let norm_of = |pos: Pos2| -> [f32; 2] {
+                                [
+                                    ((pos.x - page_r.min.x) / page_r.width()).clamp(0.0, 1.0),
+                                    ((pos.y - page_r.min.y) / page_r.height()).clamp(0.0, 1.0),
+                                ]
+                            };
+
+                            match self.tool_mode {
+                                ToolMode::Browse => {}
+                                ToolMode::Crop
+                                | ToolMode::Highlight
+                                | ToolMode::Redact
+                                | ToolMode::EditText
+                                | ToolMode::EditImage => {
+                                    if page_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                    }
+                                    if page_resp.drag_started() {
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            let n = norm_of(p);
+                                            self.drag_page_idx = Some(idx);
+                                            self.current_page = idx;
+                                            self.drag_start_norm = Some(n);
+                                            self.drag_cur_norm = Some(n);
+                                        }
+                                    }
+                                    if page_resp.dragged() && self.drag_page_idx == Some(idx) {
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            self.drag_cur_norm = Some(norm_of(p));
+                                        }
+                                    }
+                                    if self.drag_page_idx == Some(idx) {
+                                        if let (Some(a), Some(b)) =
+                                            (self.drag_start_norm, self.drag_cur_norm)
+                                        {
+                                            let p0 = Pos2::new(
+                                                page_r.min.x + a[0].min(b[0]) * page_r.width(),
+                                                page_r.min.y + a[1].min(b[1]) * page_r.height(),
+                                            );
+                                            let p1 = Pos2::new(
+                                                page_r.min.x + a[0].max(b[0]) * page_r.width(),
+                                                page_r.min.y + a[1].max(b[1]) * page_r.height(),
+                                            );
+                                            let sel_r = Rect::from_min_max(p0, p1);
+                                            let (fill, stroke) = match self.tool_mode {
+                                                ToolMode::Highlight => (
+                                                    Color32::from_rgba_unmultiplied(
+                                                        255, 235, 64, 95,
+                                                    ),
+                                                    Color32::from_rgb(202, 138, 4),
+                                                ),
+                                                ToolMode::Redact => (
+                                                    Color32::from_rgba_unmultiplied(
+                                                        15, 23, 42, 195,
+                                                    ),
+                                                    Color32::from_rgb(239, 68, 68),
+                                                ),
+                                                ToolMode::EditImage => (
+                                                    Color32::from_rgba_unmultiplied(
+                                                        14, 165, 233, 55,
+                                                    ),
+                                                    Color32::from_rgb(14, 165, 233),
+                                                ),
+                                                _ => (
+                                                    Color32::from_rgba_unmultiplied(
+                                                        109, 40, 217, 45,
+                                                    ),
+                                                    pal.accent_bright,
+                                                ),
+                                            };
+                                            ui.painter().rect_filled(sel_r, 0.0, fill);
+                                            ui.painter().rect_stroke(
+                                                sel_r,
+                                                0.0,
+                                                Stroke::new(1.5_f32, stroke),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+                                    if page_resp.drag_stopped() && self.drag_page_idx == Some(idx) {
+                                        self.drag_page_idx = None;
+                                        if let (Some(a), Some(b)) =
+                                            (self.drag_start_norm.take(), self.drag_cur_norm.take())
+                                        {
+                                            let rect = [a[0], a[1], b[0], b[1]];
+                                            match self.tool_mode {
+                                                ToolMode::Crop => {
+                                                    match self.ws.crop_page(idx, rect) {
+                                                        Ok(()) => {
+                                                            self.invalidate_textures();
+                                                            self.tool_mode = ToolMode::Browse;
+                                                            self.status_msg = Some((
+                                                                "Sayfa kırpıldı.".into(),
+                                                                false,
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_msg = Some((e, true))
+                                                        }
+                                                    }
+                                                }
+                                                ToolMode::Highlight => {
+                                                    match self.ws.add_highlight(
+                                                        idx,
+                                                        rect,
+                                                        self.highlight_color,
+                                                    ) {
+                                                        Ok(()) => {
+                                                            self.invalidate_textures();
+                                                            self.status_msg = Some((
+                                                                "Alan vurgulandı.".into(),
+                                                                false,
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_msg = Some((e, true))
+                                                        }
+                                                    }
+                                                }
+                                                ToolMode::Redact => {
+                                                    match self.ws.redact_area(idx, rect) {
+                                                        Ok(()) => {
+                                                            self.invalidate_textures();
+                                                            self.status_msg = Some((
+                                                                "Seçili alan ve altındaki metin kalıcı olarak silindi."
+                                                                    .into(),
+                                                                false,
+                                                            ));
+                                                        }
+                                                        Err(e) => {
+                                                            self.status_msg = Some((e, true))
+                                                        }
+                                                    }
+                                                }
+                                                ToolMode::EditText => {
+                                                    self.command_modal =
+                                                        Some(CommandModal::TextBox {
+                                                            page_idx: idx,
+                                                            norm_rect: rect,
+                                                            text: String::new(),
+                                                            font_size: 12.0,
+                                                            fill_white: true,
+                                                        });
+                                                }
+                                                ToolMode::EditImage => {
+                                                    self.command_modal =
+                                                        Some(CommandModal::EditImage {
+                                                            page_idx: idx,
+                                                            norm_rect: rect,
+                                                        });
+                                                }
+                                                _ => {}
+                                            }
+                                        }
+                                    }
                                 }
-                            } else {
-                                let m_resp =
-                                    ui.interact(box_r, Id::new("ap_img_move"), Sense::drag());
-                                if m_resp.hovered() || m_resp.dragged() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                ToolMode::AddTextBox | ToolMode::AddNote => {
+                                    if page_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                    }
+                                    if page_resp.clicked() {
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            let pt = norm_of(p);
+                                            self.current_page = idx;
+                                            if self.tool_mode == ToolMode::AddTextBox {
+                                                self.command_modal = Some(CommandModal::TextBox {
+                                                    page_idx: idx,
+                                                    norm_rect: [
+                                                        pt[0],
+                                                        pt[1],
+                                                        (pt[0] + 0.35).min(0.98),
+                                                        (pt[1] + 0.08).min(0.98),
+                                                    ],
+                                                    text: String::new(),
+                                                    font_size: 13.0,
+                                                    fill_white: false,
+                                                });
+                                            } else {
+                                                self.command_modal =
+                                                    Some(CommandModal::StickyNote {
+                                                        page_idx: idx,
+                                                        norm_pt: pt,
+                                                        content: String::new(),
+                                                    });
+                                            }
+                                        }
+                                    }
                                 }
-                                if m_resp.dragged() {
-                                    let d = m_resp.drag_delta();
-                                    let dx = d.x / page_r.width();
-                                    let dy = d.y / page_r.height();
-                                    let w = (pr[2] - pr[0]).clamp(0.04, 1.0);
-                                    let h = (pr[3] - pr[1]).clamp(0.03, 1.0);
-                                    let nx0 = (pr[0] + dx).clamp(0.0, (1.0 - w).max(0.0));
-                                    let ny0 = (pr[1] + dy).clamp(0.0, (1.0 - h).max(0.0));
-                                    self.pending_image_rect = [nx0, ny0, (nx0 + w).min(1.0), (ny0 + h).min(1.0)];
+                                ToolMode::PlaceImage if idx == self.current_page => {
+                                    let pr = sanitize_norm_rect(self.pending_image_rect);
+                                    self.pending_image_rect = pr;
+                                    let box_r = Rect::from_min_max(
+                                        Pos2::new(
+                                            page_r.min.x + pr[0] * page_r.width(),
+                                            page_r.min.y + pr[1] * page_r.height(),
+                                        ),
+                                        Pos2::new(
+                                            page_r.min.x + pr[2] * page_r.width(),
+                                            page_r.min.y + pr[3] * page_r.height(),
+                                        ),
+                                    );
+                                    if let Some(ref ptex) = self.pending_image_tex {
+                                        ui.painter().image(
+                                            ptex.id(),
+                                            box_r,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                    }
+                                    ui.painter().rect_stroke(
+                                        box_r,
+                                        0.0,
+                                        Stroke::new(1.8_f32, pal.accent_bright),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let handle_r =
+                                        Rect::from_center_size(box_r.max, Vec2::splat(14.0));
+                                    ui.painter().rect_filled(
+                                        handle_r,
+                                        CornerRadius::same(3),
+                                        pal.accent,
+                                    );
+
+                                    let h_resp = ui.interact(
+                                        handle_r,
+                                        Id::new(("ap_img_resize", idx)),
+                                        Sense::drag(),
+                                    );
+                                    if h_resp.hovered() || h_resp.dragged() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::ResizeNwSe);
+                                    }
+                                    if h_resp.dragged() {
+                                        if let Some(p) = h_resp.interact_pointer_pos() {
+                                            let n = norm_of(p);
+                                            self.pending_image_rect[2] =
+                                                n[0].clamp((pr[0] + 0.04).min(1.0), 1.0);
+                                            self.pending_image_rect[3] =
+                                                n[1].clamp((pr[1] + 0.03).min(1.0), 1.0);
+                                        }
+                                    } else {
+                                        let m_resp = ui.interact(
+                                            box_r,
+                                            Id::new(("ap_img_move", idx)),
+                                            Sense::drag(),
+                                        );
+                                        if m_resp.hovered() || m_resp.dragged() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                        }
+                                        if m_resp.dragged() {
+                                            let d = m_resp.drag_delta();
+                                            let dx = d.x / page_r.width();
+                                            let dy = d.y / page_r.height();
+                                            let w = (pr[2] - pr[0]).clamp(0.04, 1.0);
+                                            let h = (pr[3] - pr[1]).clamp(0.03, 1.0);
+                                            let nx0 = (pr[0] + dx).clamp(0.0, (1.0 - w).max(0.0));
+                                            let ny0 = (pr[1] + dy).clamp(0.0, (1.0 - h).max(0.0));
+                                            self.pending_image_rect =
+                                                [nx0, ny0, (nx0 + w).min(1.0), (ny0 + h).min(1.0)];
+                                        }
+                                    }
                                 }
+                                ToolMode::PlaceImage => {}
                             }
                         }
                     }
-                });
+
+                    ui.add_space(16.0);
+                }
             });
+
+        if scroll_target.is_some() {
+            // Programatik atlama karesi: kaydırma ofsetinin oturmasını bekle
+        } else if self.scroll_settle_frames > 0 {
+            self.scroll_settle_frames -= 1;
+        } else if let Some((vis_idx, _)) = best_visible_page {
+            self.current_page = vis_idx;
+        }
     }
 }
 
@@ -2743,8 +3168,10 @@ fn tool_row_btn(
     pal: &PressPalette,
     icon: Icon,
     label: &str,
+    tooltip: &str,
     active: bool,
     enabled: bool,
+    is_danger: bool,
     favorite: bool,
     toggle_fav: &mut Option<&'static str>,
     section_salt: &'static str,
@@ -2775,14 +3202,24 @@ fn tool_row_btn(
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() && enabled {
-        ui.painter()
-            .rect_filled(r, CornerRadius::same(6), pal.btn_hover_bg);
+        let hover_bg = if is_danger {
+            if pal.dark {
+                Color32::from_rgb(76, 26, 30)
+            } else {
+                Color32::from_rgb(254, 226, 226)
+            }
+        } else {
+            pal.btn_hover_bg
+        };
+        ui.painter().rect_filled(r, CornerRadius::same(6), hover_bg);
     }
 
     let fg = if !enabled {
         pal.text_muted.gamma_multiply(0.45)
     } else if active {
         pal.accent_bright
+    } else if is_danger && resp.hovered() {
+        pal.danger
     } else {
         pal.text_primary
     };
@@ -2820,6 +3257,14 @@ fn tool_row_btn(
         *toggle_fav = Some(id);
         return false;
     }
+
+    // Fareyle aracın üzerine gelince ne işe yaradığını net olarak göster (pasifken bile!)
+    let tip_text = if enabled {
+        format!("{}\n{}", label, tooltip)
+    } else {
+        format!("{}\n{}\n(Önce bir PDF dosyası açın)", label, tooltip)
+    };
+    let resp = resp.on_hover_text(tip_text);
     enabled && resp.clicked()
 }
 

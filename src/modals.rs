@@ -832,6 +832,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
             }
         }
         CommandModal::StickyNote { .. } => "Sayfa Notu Ekle",
+        CommandModal::EditImage { .. } => "Görseli Düzenle",
     };
 
     egui::Window::new(title)
@@ -1082,6 +1083,78 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     close_now = true;
                                 }
                                 Err(e) => app.modal_error = Some(e),
+                            }
+                        }
+                    });
+                }
+                CommandModal::EditImage {
+                    page_idx,
+                    norm_rect,
+                } => {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "Sayfa {} üzerindeki seçili görsel alanı için işlem seçin (Kaldır: Delete):",
+                                *page_idx + 1
+                            ))
+                            .font(regular_font(11.5))
+                            .color(pal.text_primary),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(12.0);
+                    let delete_pressed = ctx.input(|i| i.key_pressed(egui::Key::Delete));
+                    ui.horizontal_wrapped(|ui| {
+                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                            close_now = true;
+                        }
+                        let rm_btn = egui::Button::new(
+                            egui::RichText::new("Kaldır")
+                                .font(bold_font(11.5))
+                                .color(Color32::WHITE),
+                        )
+                        .fill(pal.danger)
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(86.0, 28.0));
+                        let rm_resp = ui
+                            .add(rm_btn)
+                            .on_hover_text("Seçili görsel alanını sayfadan kaldırır (Delete)");
+                        if rm_resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if rm_resp.clicked() || delete_pressed {
+                            match app.ws.erase_area(*page_idx, *norm_rect) {
+                                Ok(()) => {
+                                    app.invalidate_textures();
+                                    app.tool_mode = ToolMode::Browse;
+                                    app.modal_error = None;
+                                    app.status_msg = Some(("Seçili görsel alanı kaldırıldı.".into(), false));
+                                    close_now = true;
+                                }
+                                Err(e) => app.modal_error = Some(e),
+                            }
+                        }
+                        if fluent_primary_btn(ui, pal.accent, "Değiştir...", 108.0)
+                            .on_hover_text("Yeni bir PNG/JPG görsel seçip seçili alanın yerine yerleştirir")
+                            .clicked()
+                        {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_title("Yerine Koyulacak Görseli Seçin")
+                                .add_filter("Görseller", &["png", "jpg", "jpeg"])
+                                .pick_file()
+                            {
+                                match std::fs::read(&p).map_err(|e| e.to_string()).and_then(|b| {
+                                    app.ws.replace_image_in_area(*page_idx, *norm_rect, &b)
+                                }) {
+                                    Ok(()) => {
+                                        app.invalidate_textures();
+                                        app.tool_mode = ToolMode::Browse;
+                                        app.modal_error = None;
+                                        app.status_msg = Some(("Görsel yenisiyle değiştirildi.".into(), false));
+                                        close_now = true;
+                                    }
+                                    Err(e) => app.modal_error = Some(e),
+                                }
                             }
                         }
                     });

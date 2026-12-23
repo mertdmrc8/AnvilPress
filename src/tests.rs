@@ -436,3 +436,69 @@ fn test_heavy_stress_120_page_virtualized_ui_and_real_large_pdf_if_present() {
         );
     }
 }
+
+/// Fare tekerleğiyle sürekli sayfa kaydırma (`current_page` otomatik ilerler) + Görseli düzenle (Kaldır / Değiştir) testi.
+#[test]
+fn test_continuous_scroll_updates_page_and_edit_image_replace_remove() {
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    let pdf = create_sample_pdf(&[
+        "Sayfa 1 — Sürekli Kaydırma",
+        "Sayfa 2 — Sürekli Kaydırma",
+        "Sayfa 3 — Sürekli Kaydırma",
+        "Sayfa 4 — Sürekli Kaydırma",
+        "Sayfa 5 — Sürekli Kaydırma",
+    ])
+    .unwrap();
+    app.ws.open_bytes(pdf, None).unwrap();
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), vec![]);
+    assert_eq!(app.current_page, 0);
+
+    // Fare tuval üzerindeyken aşağı kaydır → sayfa numarası otomatik artmalı!
+    let center = egui::Pos2::new(620.0, 420.0);
+    for _ in 0..8 {
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1340.0, 820.0),
+            vec![
+                egui::Event::PointerMoved(center),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: Vec2::new(0.0, -320.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert!(
+        app.current_page >= 1,
+        "Fare tekerleğiyle kaydırınca sayfa ilerlemeliydi! current_page={}",
+        app.current_page
+    );
+
+    // Programatik atlama (sayfa 4'e git)
+    app.jump_to_page(4);
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), vec![]);
+    assert_eq!(app.current_page, 4);
+
+    // Görseli düzenle: Kaldır + Değiştir + Geri al
+    let mut img = image::RgbaImage::new(24, 24);
+    for px in img.pixels_mut() {
+        *px = image::Rgba([40, 120, 220, 255]);
+    }
+    let mut png_bytes = Vec::new();
+    let mut cur = std::io::Cursor::new(&mut png_bytes);
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cur, image::ImageFormat::Png)
+        .unwrap();
+
+    app.ws
+        .replace_image_in_area(0, [0.2, 0.2, 0.5, 0.4], &png_bytes)
+        .unwrap();
+    assert!(app.ws.dirty);
+    app.ws.erase_area(0, [0.2, 0.2, 0.5, 0.4]).unwrap();
+    assert!(app.ws.can_undo());
+    app.ws.undo().unwrap();
+    app.ws.redo().unwrap();
+}

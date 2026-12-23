@@ -24,6 +24,7 @@ pub enum Icon {
     TextEdit,
     TextBox,
     Image,
+    EditImage,
     Signature,
     Note,
     Highlight,
@@ -243,6 +244,22 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(-1.2, -0.2), p(1.4, 2.2)], st);
             painter.line_segment([p(0.8, 1.6), p(3.2, -0.6)], st);
             painter.line_segment([p(3.2, -0.6), p(5.2, 3.8)], st);
+        }
+        Icon::EditImage => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.6, -4.8), p(3.6, 4.2)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(p(-2.8, -2.0), 1.0 * u, color);
+            painter.line_segment([p(-4.8, 3.2), p(-1.4, 0.2)], st);
+            painter.line_segment([p(-1.4, 0.2), p(0.8, 2.0)], st);
+            painter.line_segment(
+                [p(1.2, 5.2), p(5.6, 0.8)],
+                Stroke::new((1.7 * u).clamp(1.3, 2.2), color),
+            );
+            painter.line_segment([p(0.5, 5.6), p(1.6, 4.8)], st);
         }
         Icon::Signature => {
             painter.line_segment([p(-5.5, 4.2), p(5.5, 4.2)], st);

@@ -782,6 +782,113 @@ impl PdfWorkspace {
         self.commit_edited_bytes(out)
     }
 
+    /// Seçilen görsel alanını sayfa arka plan rengiyle (beyaz) temizler (`Görseli düzenle` → `Kaldır`).
+    pub fn erase_area(&mut self, page_idx: usize, norm_rect: [f32; 4]) -> Result<(), String> {
+        let mut doc = self.load_lopdf()?;
+        let page_ids = ordered_page_ids(&doc)?;
+        let pid = *page_ids
+            .get(page_idx)
+            .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+        let rect = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+        let rw = (rect[2] - rect[0]).abs();
+        let rh = (rect[3] - rect[1]).abs();
+        if rw < 2.0 || rh < 2.0 {
+            return Err("Kaldırılacak görsel alanı çok küçük — daha geniş seçin.".to_string());
+        }
+        let ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            Operation::new(
+                "re",
+                vec![rect[0].into(), rect[1].into(), rw.into(), rh.into()],
+            ),
+            Operation::new("f", vec![]),
+            Operation::new("Q", vec![]),
+        ];
+        append_page_operations(&mut doc, pid, ops)?;
+        let out = save_doc_to_bytes(&mut doc)?;
+        self.commit_edited_bytes(out)
+    }
+
+    /// Seçilen görsel alanını beyazla temizleyip aynı konuma yeni görseli tek işlemde yerleştirir (`Görseli düzenle` → `Değiştir`).
+    pub fn replace_image_in_area(
+        &mut self,
+        page_idx: usize,
+        norm_rect: [f32; 4],
+        img_bytes: &[u8],
+    ) -> Result<(), String> {
+        let mut doc = self.load_lopdf()?;
+        let page_ids = ordered_page_ids(&doc)?;
+        let pid = *page_ids
+            .get(page_idx)
+            .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+        let rect = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+        let rw = (rect[2] - rect[0]).abs();
+        let rh = (rect[3] - rect[1]).abs();
+        if rw < 4.0 || rh < 4.0 {
+            return Err("Görsel alanı çok küçük.".to_string());
+        }
+        let dyn_img = image::load_from_memory(img_bytes)
+            .map_err(|e| format!("Görsel okunamadı: {}", e))?;
+        let rgba = dyn_img.to_rgba8();
+        let (iw, ih) = rgba.dimensions();
+        if iw == 0 || ih == 0 {
+            return Err("Görsel boyutu sıfır.".to_string());
+        }
+        let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+        for px in rgba.pixels() {
+            let a = px[3] as f32 / 255.0;
+            let inv = 1.0 - a;
+            rgb.push((px[0] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+            rgb.push((px[1] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+            rgb.push((px[2] as f32 * a + 255.0 * inv).round().clamp(0.0, 255.0) as u8);
+        }
+        let mut jpg_buf = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpg_buf, 90);
+        enc.encode(&rgb, iw, ih, image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Görsel kodlanamadı: {}", e))?;
+        let img_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => iw as i64,
+                "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            jpg_buf,
+        ));
+        let xobj_name = format!("ApRep{}", img_id.0);
+        register_page_resource(
+            &mut doc,
+            pid,
+            b"XObject",
+            xobj_name.as_bytes(),
+            Object::Reference(img_id),
+        )?;
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+        let [a, b, c, d, e, f] = upright_image_matrix(rect, rw, rh, rot);
+        let ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]),
+            Operation::new(
+                "re",
+                vec![rect[0].into(), rect[1].into(), rw.into(), rh.into()],
+            ),
+            Operation::new("f", vec![]),
+            Operation::new(
+                "cm",
+                vec![a.into(), b.into(), c.into(), d.into(), e.into(), f.into()],
+            ),
+            Operation::new("Do", vec![Object::Name(xobj_name.into_bytes())]),
+            Operation::new("Q", vec![]),
+        ];
+        append_page_operations(&mut doc, pid, ops)?;
+        let out = save_doc_to_bytes(&mut doc)?;
+        self.commit_edited_bytes(out)
+    }
+
     /// Gerçek Kalıcı Karartma (True Redaction — KVKK/GDPR güvenli!):
     /// Sayfayı yüksek çözünürlükte düzleştirir, karartılan alanı piksel düzeyinde kalıcı siyaha boyar,
     /// altındaki TÜM seçilebilir metin/akış/XObject/notları tamamen kaldırır (asla kopyalanamaz!).
