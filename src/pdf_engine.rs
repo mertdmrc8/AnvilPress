@@ -69,6 +69,77 @@ pub struct PageImageInfo {
 }
 
 #[derive(Clone, Debug)]
+pub struct OutlineItem {
+    pub title: String,
+    pub page_index: usize,
+    pub depth: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PdfMetadata {
+    pub title: String,
+    pub author: String,
+    pub subject: String,
+    pub keywords: String,
+    pub pdf_version: String,
+    pub page_count: usize,
+    pub page_w_mm: f32,
+    pub page_h_mm: f32,
+    pub file_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeKind {
+    Rect,
+    Ellipse,
+    Line,
+    Arrow,
+}
+
+impl ShapeKind {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Rect => "Dikdörtgen",
+            Self::Ellipse => "Daire / Elips",
+            Self::Line => "Çizgi",
+            Self::Arrow => "Ok",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeaderFooterPos {
+    TopLeft,
+    TopCenter,
+    TopRight,
+    BottomLeft,
+    BottomCenter,
+    BottomRight,
+}
+
+impl HeaderFooterPos {
+    pub const ALL: &'static [HeaderFooterPos] = &[
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomCenter,
+        Self::BottomRight,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::TopLeft => "Üst Sol",
+            Self::TopCenter => "Üst Orta",
+            Self::TopRight => "Üst Sağ",
+            Self::BottomLeft => "Alt Sol",
+            Self::BottomCenter => "Alt Orta",
+            Self::BottomRight => "Alt Sağ",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SearchHit {
     pub page_index: usize,
     pub snippet: String,
@@ -404,6 +475,218 @@ impl PdfWorkspace {
         let out = save_doc_to_bytes(&mut doc)?;
         self.commit_edited_bytes(out)?;
         Ok(insert_pos)
+    }
+
+    /// Seçili sayfayı hemen arkasına birebir kopyalar (`Sayfayı çoğalt`).
+    pub fn duplicate_page(&mut self, page_idx: usize) -> Result<usize, String> {
+        let mut doc = self.load_lopdf()?;
+        let page_ids = ordered_page_ids(&doc)?;
+        if page_ids.is_empty() {
+            return Err("Belgede sayfa yok.".to_string());
+        }
+        let src_idx = page_idx.min(page_ids.len() - 1);
+        let src_pid = page_ids[src_idx];
+        let pages_root = get_pages_root_id(&doc)?;
+
+        let mut cloned_dict = doc
+            .get_object(src_pid)
+            .and_then(Object::as_dict)
+            .cloned()
+            .map_err(|_| "Kaynak sayfa okunamadı.".to_string())?;
+        for attr in [b"MediaBox".as_slice(), b"CropBox", b"Resources", b"Rotate"] {
+            if !cloned_dict.has(attr) {
+                if let Some(val) = resolve_inherited_attr(&doc, src_pid, attr) {
+                    cloned_dict.set(attr.to_vec(), val);
+                }
+            }
+        }
+        // Çoğaltılan sayfanın içeriğini bağımsız akışa kopyala (düzenlemeler orijinali etkilemesin)
+        let content_bytes = doc.get_page_content(src_pid);
+        let mut content_stream = Stream::new(dictionary! {}, content_bytes);
+        let _ = content_stream.compress();
+        let new_content_id = doc.add_object(content_stream);
+        cloned_dict.set("Contents", Object::Reference(new_content_id));
+        cloned_dict.set("Parent", Object::Reference(pages_root));
+        cloned_dict.remove(b"Annots");
+
+        let dup_pid = doc.add_object(Object::Dictionary(cloned_dict));
+        let mut new_order = page_ids;
+        let insert_pos = (src_idx + 1).min(new_order.len());
+        new_order.insert(insert_pos, dup_pid);
+        rebuild_flat_page_tree(&mut doc, pages_root, &new_order)?;
+
+        let out = save_doc_to_bytes(&mut doc)?;
+        self.commit_edited_bytes(out)?;
+        Ok(insert_pos)
+    }
+
+    /// Sayfaya saf vektörel serbest çizim (kalem) ekler (`m`/`l`/`S`).
+    pub fn add_freehand_stroke(
+        &mut self,
+        page_idx: usize,
+        norm_points: &[[f32; 2]],
+        rgb: [f32; 3],
+        width_pt: f32,
+    ) -> Result<(), String> {
+        if norm_points.len() < 2 {
+            return Err("Çizim en az 2 nokta içermeli.".to_string());
+        }
+        let mut doc = self.load_lopdf()?;
+        let page_ids = ordered_page_ids(&doc)?;
+        let pid = *page_ids
+            .get(page_idx)
+            .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+
+        let mut ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("RG", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
+            Operation::new("w", vec![width_pt.clamp(0.8, 16.0).into()]),
+            Operation::new("J", vec![1.into()]), // Yuvarlak uç
+            Operation::new("j", vec![1.into()]), // Yuvarlak birleşim
+        ];
+        for (i, pt) in norm_points.iter().enumerate() {
+            let (px, py) = norm_point_to_pdf(&doc, pid, *pt);
+            if i == 0 {
+                ops.push(Operation::new("m", vec![px.into(), py.into()]));
+            } else {
+                ops.push(Operation::new("l", vec![px.into(), py.into()]));
+            }
+        }
+        ops.push(Operation::new("S", vec![]));
+        ops.push(Operation::new("Q", vec![]));
+
+        append_page_operations(&mut doc, pid, ops)?;
+        let out = save_doc_to_bytes(&mut doc)?;
+        self.commit_edited_bytes(out)
+    }
+
+    /// Sayfaya saf vektörel şekil (Dikdörtgen, Elips, Çizgi veya Ok) ekler.
+    pub fn add_vector_shape(
+        &mut self,
+        page_idx: usize,
+        kind: ShapeKind,
+        norm_rect: [f32; 4],
+        rgb: [f32; 3],
+        width_pt: f32,
+    ) -> Result<(), String> {
+        let mut doc = self.load_lopdf()?;
+        let page_ids = ordered_page_ids(&doc)?;
+        let pid = *page_ids
+            .get(page_idx)
+            .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+
+        let (x0, y0) = norm_point_to_pdf(&doc, pid, [norm_rect[0], norm_rect[1]]);
+        let (x1, y1) = norm_point_to_pdf(&doc, pid, [norm_rect[2], norm_rect[3]]);
+        let min_x = x0.min(x1);
+        let max_x = x0.max(x1);
+        let min_y = y0.min(y1);
+        let max_y = y0.max(y1);
+        let w = max_x - min_x;
+        let h = max_y - min_y;
+        if w.hypot(h) < 4.0 {
+            return Err("Şekil alanı çok küçük.".to_string());
+        }
+
+        let lw = width_pt.clamp(0.8, 14.0);
+        let mut ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("RG", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
+            Operation::new("rg", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
+            Operation::new("w", vec![lw.into()]),
+            Operation::new("J", vec![1.into()]),
+            Operation::new("j", vec![1.into()]),
+        ];
+
+        match kind {
+            ShapeKind::Rect => {
+                ops.push(Operation::new(
+                    "re",
+                    vec![min_x.into(), min_y.into(), w.into(), h.into()],
+                ));
+                ops.push(Operation::new("S", vec![]));
+            }
+            ShapeKind::Ellipse => {
+                let cx = (min_x + max_x) * 0.5;
+                let cy = (min_y + max_y) * 0.5;
+                let rx = w * 0.5;
+                let ry = h * 0.5;
+                let k = 0.552_284_75_f32;
+                let ox = rx * k;
+                let oy = ry * k;
+                ops.push(Operation::new("m", vec![(cx + rx).into(), cy.into()]));
+                ops.push(Operation::new(
+                    "c",
+                    vec![
+                        (cx + rx).into(),
+                        (cy + oy).into(),
+                        (cx + ox).into(),
+                        (cy + ry).into(),
+                        cx.into(),
+                        (cy + ry).into(),
+                    ],
+                ));
+                ops.push(Operation::new(
+                    "c",
+                    vec![
+                        (cx - ox).into(),
+                        (cy + ry).into(),
+                        (cx - rx).into(),
+                        (cy + oy).into(),
+                        (cx - rx).into(),
+                        cy.into(),
+                    ],
+                ));
+                ops.push(Operation::new(
+                    "c",
+                    vec![
+                        (cx - rx).into(),
+                        (cy - oy).into(),
+                        (cx - ox).into(),
+                        (cy - ry).into(),
+                        cx.into(),
+                        (cy - ry).into(),
+                    ],
+                ));
+                ops.push(Operation::new(
+                    "c",
+                    vec![
+                        (cx + ox).into(),
+                        (cy - ry).into(),
+                        (cx + rx).into(),
+                        (cy - oy).into(),
+                        (cx + rx).into(),
+                        cy.into(),
+                    ],
+                ));
+                ops.push(Operation::new("S", vec![]));
+            }
+            ShapeKind::Line => {
+                ops.push(Operation::new("m", vec![x0.into(), y0.into()]));
+                ops.push(Operation::new("l", vec![x1.into(), y1.into()]));
+                ops.push(Operation::new("S", vec![]));
+            }
+            ShapeKind::Arrow => {
+                ops.push(Operation::new("m", vec![x0.into(), y0.into()]));
+                ops.push(Operation::new("l", vec![x1.into(), y1.into()]));
+                ops.push(Operation::new("S", vec![]));
+                let angle = (y1 - y0).atan2(x1 - x0);
+                let head_len = (lw * 4.2).clamp(10.0, 26.0);
+                let spread = 0.48_f32;
+                let lx = x1 - head_len * (angle - spread).cos();
+                let ly = y1 - head_len * (angle - spread).sin();
+                let rx = x1 - head_len * (angle + spread).cos();
+                let ry = y1 - head_len * (angle + spread).sin();
+                ops.push(Operation::new("m", vec![x1.into(), y1.into()]));
+                ops.push(Operation::new("l", vec![lx.into(), ly.into()]));
+                ops.push(Operation::new("l", vec![rx.into(), ry.into()]));
+                ops.push(Operation::new("f", vec![]));
+            }
+        }
+        ops.push(Operation::new("Q", vec![]));
+
+        append_page_operations(&mut doc, pid, ops)?;
+        let out = save_doc_to_bytes(&mut doc)?;
+        self.commit_edited_bytes(out)
     }
 
     pub fn merge_pdf_files(
@@ -2843,4 +3126,553 @@ pub fn encode_rgba_to_png(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>, St
         .write_to(&mut cur, image::ImageFormat::Png)
         .map_err(|e| format!("PNG kaydedilemedi: {}", e))?;
     Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// İçindekiler (Outlines), Metadata, Filigran, Sayfa Numarası, Damga ve Tek Sayfa Metin
+// ---------------------------------------------------------------------------
+
+fn norm_point_to_pdf(doc: &Document, pid: ObjectId, pt: [f32; 2]) -> (f32, f32) {
+    let bx = get_page_box(doc, pid);
+    let x = pt[0].clamp(0.0, 1.0);
+    let y = pt[1].clamp(0.0, 1.0);
+    let pw = (bx[2] - bx[0]).max(1.0);
+    let ph = (bx[3] - bx[1]).max(1.0);
+    let rot = ((get_page_rotation(doc, pid) % 360) + 360) % 360;
+    match rot {
+        90 => (bx[0] + y * pw, bx[1] + x * ph),
+        180 => (bx[2] - x * pw, bx[1] + y * ph),
+        270 => (bx[2] - y * pw, bx[3] - x * ph),
+        _ => (bx[0] + x * pw, bx[3] - y * ph),
+    }
+}
+
+fn encode_utf16be_pdf(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + text.len() * 2);
+    out.extend_from_slice(&[0xFE, 0xFF]);
+    for u in text.encode_utf16() {
+        out.extend_from_slice(&u.to_be_bytes());
+    }
+    out
+}
+
+fn resolve_dest_page_idx(
+    doc: &Document,
+    dest_obj: &Object,
+    page_id_to_idx: &HashMap<ObjectId, usize>,
+) -> Option<usize> {
+    let resolved = match dest_obj {
+        Object::Reference(r) => doc.get_object(*r).ok()?,
+        other => other,
+    };
+    if let Object::Array(arr) = resolved {
+        if let Some(first) = arr.first() {
+            if let Ok(pid) = first.as_reference() {
+                return page_id_to_idx.get(&pid).copied();
+            }
+            if let Ok(idx) = first.as_i64() {
+                if idx >= 0 {
+                    return Some(idx as usize);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn walk_outline_node(
+    doc: &Document,
+    mut node_id: ObjectId,
+    depth: usize,
+    page_id_to_idx: &HashMap<ObjectId, usize>,
+    visited: &mut std::collections::HashSet<ObjectId>,
+    out: &mut Vec<OutlineItem>,
+) {
+    if depth > 8 || out.len() >= 500 {
+        return;
+    }
+    while visited.insert(node_id) && out.len() < 500 {
+        let Ok(dict) = doc.get_object(node_id).and_then(Object::as_dict) else {
+            break;
+        };
+        if let Ok(title_obj) = dict.get(b"Title") {
+            let title = title_obj
+                .as_str()
+                .ok()
+                .map(decode_pdf_text_string)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !title.is_empty() {
+                let mut target_page = dict
+                    .get(b"Dest")
+                    .ok()
+                    .and_then(|d| resolve_dest_page_idx(doc, d, page_id_to_idx));
+                if target_page.is_none() {
+                    if let Ok(act) = dict.get(b"A") {
+                        if let Some(adict) = resolve_dict_from_obj(doc, act) {
+                            target_page = adict
+                                .get(b"D")
+                                .ok()
+                                .and_then(|d| resolve_dest_page_idx(doc, d, page_id_to_idx));
+                        }
+                    }
+                }
+                if let Some(pg) = target_page {
+                    out.push(OutlineItem {
+                        title,
+                        page_index: pg,
+                        depth,
+                    });
+                }
+            }
+        }
+        if let Ok(first_child) = dict.get(b"First").and_then(Object::as_reference) {
+            walk_outline_node(doc, first_child, depth + 1, page_id_to_idx, visited, out);
+        }
+        match dict.get(b"Next").and_then(Object::as_reference) {
+            Ok(next_id) => node_id = next_id,
+            Err(_) => break,
+        }
+    }
+}
+
+/// PDF'nin `/Outlines` (İçindekiler / Yer İmleri) ağacını okur.
+pub fn extract_outlines_from_slice(raw: &[u8]) -> Vec<OutlineItem> {
+    let Ok(doc) = load_lopdf_from_slice(raw) else {
+        return Vec::new();
+    };
+    let Ok(page_ids) = ordered_page_ids(&doc) else {
+        return Vec::new();
+    };
+    let page_map: HashMap<ObjectId, usize> = page_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &pid)| (pid, i))
+        .collect();
+    let Ok(cat_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let Ok(cat_dict) = doc.get_object(cat_id).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    let Ok(outlines_id) = cat_dict.get(b"Outlines").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let Ok(outlines_dict) = doc.get_object(outlines_id).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    let Ok(first_id) = outlines_dict.get(b"First").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    walk_outline_node(&doc, first_id, 0, &page_map, &mut visited, &mut out);
+    out
+}
+
+/// Belge özelliklerini ve `/Info` üst verisini okur.
+pub fn read_metadata_from_slice(raw: &[u8]) -> Result<PdfMetadata, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc).unwrap_or_default();
+    let (w_mm, h_mm) = page_ids
+        .first()
+        .map(|&pid| {
+            let b = get_page_box(&doc, pid);
+            let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+            let (pw, ph) = if rot == 90 || rot == 270 {
+                (b[3] - b[1], b[2] - b[0])
+            } else {
+                (b[2] - b[0], b[3] - b[1])
+            };
+            (pw * 25.4 / 72.0, ph * 25.4 / 72.0)
+        })
+        .unwrap_or((210.0, 297.0));
+
+    let info_dict = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(&doc, o));
+    let get_str = |key: &[u8]| -> String {
+        info_dict
+            .as_ref()
+            .and_then(|d| d.get(key).ok())
+            .and_then(|o| o.as_str().ok())
+            .map(decode_pdf_text_string)
+            .unwrap_or_default()
+    };
+    Ok(PdfMetadata {
+        title: get_str(b"Title"),
+        author: get_str(b"Author"),
+        subject: get_str(b"Subject"),
+        keywords: get_str(b"Keywords"),
+        pdf_version: doc.version.clone(),
+        page_count: page_ids.len(),
+        page_w_mm: w_mm,
+        page_h_mm: h_mm,
+        file_bytes: raw.len(),
+    })
+}
+
+/// PDF `/Info` üst verilerini (Başlık, Yazar, Konu, Anahtar Kelimeler) UTF-16BE olarak günceller.
+pub fn update_metadata_in_slice(
+    raw: &[u8],
+    title: &str,
+    author: &str,
+    subject: &str,
+    keywords: &str,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let mut info = doc
+        .trailer
+        .get(b"Info")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(&doc, o))
+        .unwrap_or_default();
+    info.set("Title", Object::string_literal(encode_utf16be_pdf(title.trim())));
+    info.set("Author", Object::string_literal(encode_utf16be_pdf(author.trim())));
+    info.set("Subject", Object::string_literal(encode_utf16be_pdf(subject.trim())));
+    info.set("Keywords", Object::string_literal(encode_utf16be_pdf(keywords.trim())));
+    info.set("Producer", Object::string_literal("AnvilPress"));
+    let info_id = doc.add_object(Object::Dictionary(info));
+    doc.trailer.set("Info", Object::Reference(info_id));
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Tek sayfanın tüm seçilebilir metnini hızlıca çıkarır.
+pub fn extract_single_page_text_from_slice(raw: &[u8], page_idx: usize) -> Result<String, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let pnum = (page_idx + 1) as u32;
+    Ok(doc.extract_text(&[pnum]).unwrap_or_default().trim().to_string())
+}
+
+/// Belirtilen sayfalara yarı saydam çapraz filigran (Watermark) ekler.
+#[allow(clippy::too_many_arguments)]
+pub fn add_watermark_to_slice(
+    raw: &[u8],
+    pages: &[usize],
+    text: &str,
+    font_size: f32,
+    opacity: f32,
+    rgb: [f32; 3],
+    angle_deg: f32,
+) -> Result<Vec<u8>, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err("Filigran metni boş olamaz.".to_string());
+    }
+    if pages.is_empty() {
+        return Err("Filigran uygulanacak sayfa seçilmedi.".to_string());
+    }
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let safe_txt = encode_winansi_turkish_safe(trimmed);
+    let sz = font_size.clamp(14.0, 120.0);
+    let alpha = opacity.clamp(0.06, 0.85);
+    let rad = angle_deg.to_radians();
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
+    let gs_id = doc.add_object(dictionary! {
+        "Type" => "ExtGState",
+        "ca" => alpha,
+        "CA" => alpha,
+    });
+    let gs_name = format!("ApWmGs{}", gs_id.0);
+
+    for &idx in pages {
+        let Some(&pid) = page_ids.get(idx) else { continue };
+        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        register_page_resource(
+            &mut doc,
+            pid,
+            b"ExtGState",
+            gs_name.as_bytes(),
+            Object::Reference(gs_id),
+        )?;
+        let bx = get_page_box(&doc, pid);
+        let cx = (bx[0] + bx[2]) * 0.5;
+        let cy = (bx[1] + bx[3]) * 0.5;
+        let est_w = safe_txt.len() as f32 * sz * 0.54;
+        let tx = cx - (est_w * 0.5) * cos_a + (sz * 0.3) * sin_a;
+        let ty = cy - (est_w * 0.5) * sin_a - (sz * 0.3) * cos_a;
+
+        let ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("gs", vec![Object::Name(gs_name.as_bytes().to_vec())]),
+            Operation::new("BT", vec![]),
+            Operation::new("rg", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
+            Operation::new("Tf", vec![Object::Name(font_name.into_bytes()), sz.into()]),
+            Operation::new(
+                "Tm",
+                vec![
+                    cos_a.into(),
+                    sin_a.into(),
+                    (-sin_a).into(),
+                    cos_a.into(),
+                    tx.into(),
+                    ty.into(),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::string_literal(safe_txt.clone())]),
+            Operation::new("ET", vec![]),
+            Operation::new("Q", vec![]),
+        ];
+        append_page_operations(&mut doc, pid, ops)?;
+    }
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Sayfalara otomatik sayfa numarası / üstbilgi-altbilgi damgalar (`{n}` = sayfa no, `{total}` = toplam).
+#[allow(clippy::too_many_arguments)]
+pub fn add_page_numbers_to_slice(
+    raw: &[u8],
+    pages: &[usize],
+    template: &str,
+    pos: HeaderFooterPos,
+    font_size: f32,
+    start_num: usize,
+    skip_first: bool,
+) -> Result<Vec<u8>, String> {
+    if pages.is_empty() {
+        return Err("Sayfa numarası eklenecek sayfa seçilmedi.".to_string());
+    }
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let total = page_ids.len();
+    let sz = font_size.clamp(7.0, 32.0);
+    let tpl = if template.trim().is_empty() {
+        "Sayfa {n} / {total}"
+    } else {
+        template.trim()
+    };
+
+    for (seq, &idx) in pages.iter().enumerate() {
+        if skip_first && idx == 0 {
+            continue;
+        }
+        let Some(&pid) = page_ids.get(idx) else { continue };
+        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let num = start_num + seq;
+        let label = tpl
+            .replace("{n}", &num.to_string())
+            .replace("{total}", &total.to_string());
+        let safe = encode_winansi_turkish_safe(&label);
+        let bx = get_page_box(&doc, pid);
+        let pw = (bx[2] - bx[0]).max(1.0);
+        let margin_x = 32.0_f32;
+        let margin_y = 22.0_f32;
+        let est_w = safe.len() as f32 * sz * 0.52;
+
+        let x = match pos {
+            HeaderFooterPos::TopLeft | HeaderFooterPos::BottomLeft => bx[0] + margin_x,
+            HeaderFooterPos::TopCenter | HeaderFooterPos::BottomCenter => {
+                bx[0] + ((pw - est_w) * 0.5).max(8.0)
+            }
+            HeaderFooterPos::TopRight | HeaderFooterPos::BottomRight => {
+                (bx[2] - margin_x - est_w).max(bx[0] + 8.0)
+            }
+        };
+        let y = match pos {
+            HeaderFooterPos::TopLeft | HeaderFooterPos::TopCenter | HeaderFooterPos::TopRight => {
+                bx[3] - margin_y - sz * 0.7
+            }
+            HeaderFooterPos::BottomLeft
+            | HeaderFooterPos::BottomCenter
+            | HeaderFooterPos::BottomRight => bx[1] + margin_y,
+        };
+
+        let ops = vec![
+            Operation::new("q", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new("rg", vec![0.25_f32.into(), 0.28_f32.into(), 0.34_f32.into()]),
+            Operation::new("Tf", vec![Object::Name(font_name.into_bytes()), sz.into()]),
+            Operation::new(
+                "Tm",
+                vec![
+                    1.0.into(),
+                    0.0.into(),
+                    0.0.into(),
+                    1.0.into(),
+                    x.into(),
+                    y.into(),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::string_literal(safe)]),
+            Operation::new("ET", vec![]),
+            Operation::new("Q", vec![]),
+        ];
+        append_page_operations(&mut doc, pid, ops)?;
+    }
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Yüksek çözünürlüklü şeffaf PNG ofis damgası üretir (`ONAYLANDI`, `TASLAK`, `GİZLİ` vb.).
+pub fn render_stamp_png(label: &str, rgb: [u8; 3], subtext: &str) -> Result<Vec<u8>, String> {
+    let text = label.trim().to_uppercase();
+    if text.is_empty() {
+        return Err("Damga metni boş olamaz.".to_string());
+    }
+    let sub = subtext.trim().to_uppercase();
+    let char_count = text.chars().count().max(4);
+    let scale: u32 = 5;
+    let pad_x: u32 = 34;
+    let pad_y: u32 = 24;
+    let glyph_w = 6 * scale;
+    let glyph_h = 7 * scale;
+    let sub_h = if sub.is_empty() { 0 } else { 26 };
+    let w = (char_count as u32 * glyph_w + pad_x * 2).clamp(240, 760);
+    let h = glyph_h + pad_y * 2 + sub_h;
+
+    let mut img = image::RgbaImage::from_pixel(w, h, image::Rgba([0, 0, 0, 0]));
+    let stroke_col = image::Rgba([rgb[0], rgb[1], rgb[2], 230]);
+    let fill_tint = image::Rgba([rgb[0], rgb[1], rgb[2], 22]);
+
+    // Hafif şeffaf dolgu + çift mühür çerçevesi
+    for y in 6..(h - 6) {
+        for x in 6..(w - 6) {
+            img.put_pixel(x, y, fill_tint);
+        }
+    }
+    let draw_rect_border = |im: &mut image::RgbaImage, inset: u32, thick: u32| {
+        for t in 0..thick {
+            let x0 = inset + t;
+            let y0 = inset + t;
+            let x1 = w.saturating_sub(1 + inset + t);
+            let y1 = h.saturating_sub(1 + inset + t);
+            for x in x0..=x1 {
+                im.put_pixel(x, y0, stroke_col);
+                im.put_pixel(x, y1, stroke_col);
+            }
+            for y in y0..=y1 {
+                im.put_pixel(x0, y, stroke_col);
+                im.put_pixel(x1, y, stroke_col);
+            }
+        }
+    };
+    draw_rect_border(&mut img, 4, 5);
+    draw_rect_border(&mut img, 12, 2);
+
+    let text_w = char_count as u32 * glyph_w;
+    let start_x = w.saturating_sub(text_w) / 2;
+    let start_y = pad_y;
+    for (ci, ch) in text.chars().enumerate() {
+        draw_bitmap_char(
+            &mut img,
+            ch,
+            start_x + ci as u32 * glyph_w,
+            start_y,
+            scale,
+            stroke_col,
+        );
+    }
+    if !sub.is_empty() {
+        let s_scale: u32 = 2;
+        let sgw = 6 * s_scale;
+        let sw = sub.chars().count() as u32 * sgw;
+        let sx = w.saturating_sub(sw) / 2;
+        let sy = start_y + glyph_h + 10;
+        for (ci, ch) in sub.chars().enumerate() {
+            draw_bitmap_char(&mut img, ch, sx + ci as u32 * sgw, sy, s_scale, stroke_col);
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut cur = Cursor::new(&mut out);
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cur, image::ImageFormat::Png)
+        .map_err(|e| format!("Damga oluşturulamadı: {}", e))?;
+    Ok(out)
+}
+
+fn draw_bitmap_char(
+    img: &mut image::RgbaImage,
+    ch: char,
+    ox: u32,
+    oy: u32,
+    scale: u32,
+    col: image::Rgba<u8>,
+) {
+    let rows: [u8; 7] = match ch {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' | 'Ç' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' | 'Ğ' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' | 'İ' | 'ı' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' | 'Ö' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' | 'Ş' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' | 'Ü' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
+        _ => [0; 7],
+    };
+    let (iw, ih) = img.dimensions();
+    for (ry, &bits) in rows.iter().enumerate() {
+        for rx in 0..5u32 {
+            if (bits & (1 << (4 - rx))) != 0 {
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let px = ox + rx * scale + dx;
+                        let py = oy + ry as u32 * scale + dy;
+                        if px < iw && py < ih {
+                            img.put_pixel(px, py, col);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Türkçe diakritikler (İ/Ö/Ü noktaları, Ç/Ş çengeli, Ğ çizgisi)
+    let plot = |im: &mut image::RgbaImage, x: u32, y: u32, sz: u32| {
+        for dy in 0..sz {
+            for dx in 0..sz {
+                if x + dx < iw && y + dy < ih {
+                    im.put_pixel(x + dx, y + dy, col);
+                }
+            }
+        }
+    };
+    if matches!(ch, 'İ') && oy >= scale + 1 {
+        plot(img, ox + 2 * scale, oy - scale - 1, scale);
+    } else if matches!(ch, 'Ö' | 'Ü') && oy >= scale + 1 {
+        plot(img, ox + scale, oy - scale - 1, scale);
+        plot(img, ox + 3 * scale, oy - scale - 1, scale);
+    } else if matches!(ch, 'Ğ') && oy >= scale + 1 {
+        plot(img, ox + scale, oy - scale - 1, scale);
+        plot(img, ox + 2 * scale, oy - scale - 1, scale);
+        plot(img, ox + 3 * scale, oy - scale - 1, scale);
+    } else if matches!(ch, 'Ç' | 'Ş') {
+        plot(img, ox + 2 * scale, oy + 7 * scale, scale);
+    }
 }

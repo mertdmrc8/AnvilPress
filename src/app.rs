@@ -19,11 +19,14 @@ use crate::converter::{
 use crate::icons::{paint_icon, Icon};
 use crate::modals;
 use crate::pdf_engine::{
-    apply_image_transforms_bytes, compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png,
-    extract_image_preview_rgba, inspect_page_images_from_slice, parse_pdf_metadata_only,
+    add_page_numbers_to_slice, add_watermark_to_slice, apply_image_transforms_bytes,
+    compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png, extract_image_preview_rgba,
+    extract_outlines_from_slice, extract_single_page_text_from_slice,
+    inspect_page_images_from_slice, parse_pdf_metadata_only, read_metadata_from_slice,
     remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
-    search_text_in_bytes, transform_page_image_from_slice, CompressionPreset, PageImageInfo,
-    PdfWorkspace, RenderEngine, SearchHit,
+    search_text_in_bytes, transform_page_image_from_slice, update_metadata_in_slice,
+    CompressionPreset, HeaderFooterPos, OutlineItem, PageImageInfo, PdfMetadata, PdfWorkspace,
+    RenderEngine, SearchHit, ShapeKind,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -48,6 +51,45 @@ pub enum ToolMode {
     Highlight,
     Redact,
     PlaceImage,
+    FreehandDraw,
+    DrawShape,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewLayout {
+    SingleContinuous,
+    FacingPages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadingTint {
+    Normal,
+    Sepia,
+    Night,
+}
+
+impl ReadingTint {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Normal => Self::Sepia,
+            Self::Sepia => Self::Night,
+            Self::Night => Self::Normal,
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Sepia => "Sepya",
+            Self::Night => "Gece",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeftTab {
+    Pages,
+    Bookmarks,
 }
 
 impl ToolMode {
@@ -59,9 +101,11 @@ impl ToolMode {
             Self::EditImage => Some("Görsel düzenleme: Düzenlemek için sayfadaki bir görsele tıklayın (veya manuel alan sürükleyin — Esc: iptal)."),
             Self::AddTextBox => Some("Metin kutusu modu: Metin eklemek istediğiniz yere tıklayın (Esc: iptal)."),
             Self::AddNote => Some("Not modu: Yapışkan not bırakmak istediğiniz noktaya tıklayın (Esc: iptal)."),
-            Self::Highlight => Some("Vurgulama modu: Vurgulamak istediğiniz metin alanını sürükleyerek seçin (Esc: iptal)."),
+            Self::Highlight => Some("Vurgulama modu: Rengi seçin ve metin alanını sürükleyerek vurgulayın (Esc: iptal)."),
             Self::Redact => Some("Kalıcı karartma modu: Kalıcı olarak gizlenecek alanı sürükleyerek seçin (altındaki metin tamamen silinir — Esc: iptal)."),
             Self::PlaceImage => Some("Yerleştirme modu: Görseli taşıyın, 4 köşeden boyutlandırın, döndürün veya çevirin — Onayla: Enter, İptal: Esc."),
+            Self::FreehandDraw => Some("Serbest çizim (Kalem): Renk ve kalınlık seçip sayfa üzerinde doğrudan çizin (Esc: iptal)."),
+            Self::DrawShape => Some("Şekil modu: Şekil türünü seçip sayfada sürükleyerek çizin (Esc: iptal)."),
         }
     }
 }
@@ -99,6 +143,41 @@ pub enum CommandModal {
     EditImage {
         page_idx: usize,
         norm_rect: [f32; 4],
+    },
+    Stamp {
+        label: String,
+        subtext: String,
+        color: [u8; 3],
+    },
+    Watermark {
+        text: String,
+        range: String,
+        opacity: f32,
+        font_size: f32,
+        angle: f32,
+        color: [f32; 3],
+    },
+    PageNumbers {
+        template: String,
+        pos: HeaderFooterPos,
+        font_size: f32,
+        start_num: usize,
+        skip_first: bool,
+    },
+    DocProperties {
+        title: String,
+        author: String,
+        subject: String,
+        keywords: String,
+        pdf_version: String,
+        page_count: usize,
+        page_w_mm: f32,
+        page_h_mm: f32,
+        file_bytes: usize,
+    },
+    PageTextViewer {
+        page_idx: usize,
+        text: String,
     },
 }
 
@@ -222,6 +301,47 @@ enum WorkerReq {
         replacement_bytes: Option<Vec<u8>>,
         target: PathBuf,
     },
+    LoadOutlines {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+    },
+    ReadMetadata {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+    },
+    UpdateMetadata {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+        title: String,
+        author: String,
+        subject: String,
+        keywords: String,
+    },
+    ExtractPageText {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+        page_idx: usize,
+    },
+    AddWatermark {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+        pages: Vec<usize>,
+        text: String,
+        font_size: f32,
+        opacity: f32,
+        color: [f32; 3],
+        angle: f32,
+    },
+    AddPageNumbers {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+        pages: Vec<usize>,
+        template: String,
+        pos: HeaderFooterPos,
+        font_size: f32,
+        start_num: usize,
+        skip_first: bool,
+    },
 }
 
 enum WorkerResp {
@@ -284,6 +404,19 @@ enum WorkerResp {
         rev: u64,
         label: String,
         result: Result<Vec<u8>, String>,
+    },
+    OutlinesLoaded {
+        rev: u64,
+        items: Vec<OutlineItem>,
+    },
+    MetadataLoaded {
+        rev: u64,
+        result: Result<PdfMetadata, String>,
+    },
+    PageTextExtracted {
+        rev: u64,
+        page_idx: usize,
+        result: Result<String, String>,
     },
 }
 
@@ -600,6 +733,97 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                             result: res,
                         }
                     }
+                    WorkerReq::LoadOutlines { rev, bytes } => {
+                        let items = extract_outlines_from_slice(bytes.as_slice());
+                        WorkerResp::OutlinesLoaded { rev, items }
+                    }
+                    WorkerReq::ReadMetadata { rev, bytes } => {
+                        let res = read_metadata_from_slice(bytes.as_slice());
+                        WorkerResp::MetadataLoaded { rev, result: res }
+                    }
+                    WorkerReq::UpdateMetadata {
+                        rev,
+                        bytes,
+                        title,
+                        author,
+                        subject,
+                        keywords,
+                    } => {
+                        let res = update_metadata_in_slice(
+                            bytes.as_slice(),
+                            &title,
+                            &author,
+                            &subject,
+                            &keywords,
+                        );
+                        WorkerResp::ImageOpDone {
+                            rev,
+                            label: "Belge üst verileri güncellendi.".to_string(),
+                            result: res,
+                        }
+                    }
+                    WorkerReq::ExtractPageText {
+                        rev,
+                        bytes,
+                        page_idx,
+                    } => {
+                        let res = extract_single_page_text_from_slice(bytes.as_slice(), page_idx);
+                        WorkerResp::PageTextExtracted {
+                            rev,
+                            page_idx,
+                            result: res,
+                        }
+                    }
+                    WorkerReq::AddWatermark {
+                        rev,
+                        bytes,
+                        pages,
+                        text,
+                        font_size,
+                        opacity,
+                        color,
+                        angle,
+                    } => {
+                        let res = add_watermark_to_slice(
+                            bytes.as_slice(),
+                            &pages,
+                            &text,
+                            font_size,
+                            opacity,
+                            color,
+                            angle,
+                        );
+                        WorkerResp::ImageOpDone {
+                            rev,
+                            label: format!("{} sayfaya filigran uygulandı.", pages.len()),
+                            result: res,
+                        }
+                    }
+                    WorkerReq::AddPageNumbers {
+                        rev,
+                        bytes,
+                        pages,
+                        template,
+                        pos,
+                        font_size,
+                        start_num,
+                        skip_first,
+                    } => {
+                        let res = add_page_numbers_to_slice(
+                            bytes.as_slice(),
+                            &pages,
+                            &template,
+                            pos,
+                            font_size,
+                            start_num,
+                            skip_first,
+                        );
+                        WorkerResp::ImageOpDone {
+                            rev,
+                            label: "Sayfa numaraları eklendi.".to_string(),
+                            result: res,
+                        }
+                    }
                 };
                 if resp_tx.send(resp).is_err() {
                     return;
@@ -617,10 +841,26 @@ pub struct AnvilPressApp {
     pub ws: PdfWorkspace,
     pub current_page: usize,
     pub zoom_fit: bool,
+    pub zoom_fit_width: bool,
     pub zoom_scale: f32,
     pub last_effective_scale: f32,
+    pub view_layout: ViewLayout,
+    pub reading_tint: ReadingTint,
+    pub left_tab: LeftTab,
+    pub page_jump_buf: String,
+    pub page_jump_synced_page: usize,
+    pub focus_page_jump: bool,
+    pub outlines: Vec<OutlineItem>,
+    pub outlines_loaded_rev: Option<u64>,
+    pub outlines_loading: bool,
+
     pub tool_mode: ToolMode,
     pub highlight_color: [f32; 3],
+    pub draw_color: [f32; 3],
+    pub draw_width: f32,
+    pub draw_shape_kind: ShapeKind,
+    pub live_pen_page: Option<usize>,
+    pub live_pen_points: Vec<[f32; 2]>,
 
     pub drag_page_idx: Option<usize>,
     pub drag_start_norm: Option<[f32; 2]>,
@@ -711,10 +951,25 @@ impl AnvilPressApp {
             ws: PdfWorkspace::default(),
             current_page: 0,
             zoom_fit: true,
+            zoom_fit_width: false,
             zoom_scale: 1.0,
             last_effective_scale: 1.0,
+            view_layout: ViewLayout::SingleContinuous,
+            reading_tint: ReadingTint::Normal,
+            left_tab: LeftTab::Pages,
+            page_jump_buf: "1".to_string(),
+            page_jump_synced_page: 0,
+            focus_page_jump: false,
+            outlines: Vec::new(),
+            outlines_loaded_rev: None,
+            outlines_loading: false,
             tool_mode: ToolMode::Browse,
             highlight_color: [1.0, 0.92, 0.25],
+            draw_color: [0.88, 0.16, 0.18],
+            draw_width: 2.5,
+            draw_shape_kind: ShapeKind::Rect,
+            live_pen_page: None,
+            live_pen_points: Vec::new(),
             drag_page_idx: None,
             drag_start_norm: None,
             drag_cur_norm: None,
@@ -813,9 +1068,14 @@ impl AnvilPressApp {
         self.page_images_cache.clear();
         self.in_flight_img_inspect.clear();
         self.selected_image = None;
+        self.outlines.clear();
+        self.outlines_loaded_rev = None;
+        self.outlines_loading = false;
         if self.current_page >= self.ws.page_count() {
             self.current_page = self.ws.page_count().saturating_sub(1);
         }
+        self.page_jump_buf = (self.current_page + 1).to_string();
+        self.page_jump_synced_page = self.current_page;
     }
 
     fn clear_pending_overlays(&mut self) {
@@ -829,6 +1089,105 @@ impl AnvilPressApp {
         self.drag_page_idx = None;
         self.drag_start_norm = None;
         self.drag_cur_norm = None;
+        self.live_pen_page = None;
+        self.live_pen_points.clear();
+    }
+
+    pub fn request_watermark_async(
+        &mut self,
+        pages: Vec<usize>,
+        text: String,
+        font_size: f32,
+        opacity: f32,
+        color: [f32; 3],
+        angle: f32,
+    ) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some("Filigran uygulanıyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::AddWatermark {
+            rev: self.ws.revision,
+            bytes: Arc::clone(bytes),
+            pages,
+            text,
+            font_size,
+            opacity,
+            color,
+            angle,
+        });
+    }
+
+    pub fn request_page_numbers_async(
+        &mut self,
+        pages: Vec<usize>,
+        template: String,
+        pos: HeaderFooterPos,
+        font_size: f32,
+        start_num: usize,
+        skip_first: bool,
+    ) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some("Sayfa numaraları ekleniyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::AddPageNumbers {
+            rev: self.ws.revision,
+            bytes: Arc::clone(bytes),
+            pages,
+            template,
+            pos,
+            font_size,
+            start_num,
+            skip_first,
+        });
+    }
+
+    pub fn request_update_metadata_async(
+        &mut self,
+        title: String,
+        author: String,
+        subject: String,
+        keywords: String,
+    ) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some("Belge üst verileri kaydediliyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::UpdateMetadata {
+            rev: self.ws.revision,
+            bytes: Arc::clone(bytes),
+            title,
+            author,
+            subject,
+            keywords,
+        });
+    }
+
+    pub fn request_read_metadata_async(&mut self) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some("Belge özellikleri okunuyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::ReadMetadata {
+            rev: self.ws.revision,
+            bytes: Arc::clone(bytes),
+        });
+    }
+
+    pub fn request_extract_page_text_async(&mut self, page_idx: usize) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some(format!("Sayfa {} metni çıkarılıyor...", page_idx + 1));
+        let _ = self.worker_tx.send(WorkerReq::ExtractPageText {
+            rev: self.ws.revision,
+            bytes: Arc::clone(bytes),
+            page_idx,
+        });
+    }
+
+    fn ensure_outlines_loaded(&mut self) {
+        if self.outlines_loaded_rev == Some(self.ws.revision) || self.outlines_loading {
+            return;
+        }
+        if let Some(ref bytes) = self.ws.bytes {
+            self.outlines_loading = true;
+            let _ = self.worker_tx.send(WorkerReq::LoadOutlines {
+                rev: self.ws.revision,
+                bytes: Arc::clone(bytes),
+            });
+        }
     }
 
     pub fn jump_to_page(&mut self, page_idx: usize) {
@@ -1563,6 +1922,65 @@ impl AnvilPressApp {
                         Err(e) => self.status_msg = Some((e, true)),
                     }
                 }
+                WorkerResp::OutlinesLoaded { rev, items } => {
+                    self.outlines_loading = false;
+                    if rev != self.ws.revision {
+                        continue;
+                    }
+                    self.outlines = items;
+                    self.outlines_loaded_rev = Some(rev);
+                }
+                WorkerResp::MetadataLoaded { rev, result } => {
+                    self.busy_label = None;
+                    if rev != self.ws.revision {
+                        continue;
+                    }
+                    match result {
+                        Ok(m) => {
+                            self.command_modal = Some(CommandModal::DocProperties {
+                                title: m.title,
+                                author: m.author,
+                                subject: m.subject,
+                                keywords: m.keywords,
+                                pdf_version: m.pdf_version,
+                                page_count: m.page_count,
+                                page_w_mm: m.page_w_mm,
+                                page_h_mm: m.page_h_mm,
+                                file_bytes: m.file_bytes,
+                            });
+                        }
+                        Err(e) => self.status_msg = Some((e, true)),
+                    }
+                }
+                WorkerResp::PageTextExtracted {
+                    rev,
+                    page_idx,
+                    result,
+                } => {
+                    self.busy_label = None;
+                    if rev != self.ws.revision {
+                        continue;
+                    }
+                    match result {
+                        Ok(txt) => {
+                            if txt.is_empty() {
+                                self.status_msg = Some((
+                                    format!(
+                                        "Sayfa {} üzerinde seçilebilir metin bulunamadı (taranmış sayfa için OCR kullanabilirsiniz).",
+                                        page_idx + 1
+                                    ),
+                                    false,
+                                ));
+                            } else {
+                                self.command_modal = Some(CommandModal::PageTextViewer {
+                                    page_idx,
+                                    text: txt,
+                                });
+                            }
+                        }
+                        Err(e) => self.status_msg = Some((e, true)),
+                    }
+                }
             }
         }
 
@@ -1703,9 +2121,10 @@ impl AnvilPressApp {
                 }
             });
             if wheel_steps != 0 {
-                if self.zoom_fit {
+                if self.zoom_fit || self.zoom_fit_width {
                     self.zoom_scale = self.last_effective_scale;
                     self.zoom_fit = false;
+                    self.zoom_fit_width = false;
                 }
                 self.zoom_scale = (self.zoom_scale + wheel_steps as f32 * 0.10).clamp(0.25, 3.0);
             }
@@ -1747,6 +2166,39 @@ impl AnvilPressApp {
         }
         if ctrl && ctx.input(|i| i.key_pressed(Key::F)) && self.ws.is_open() {
             self.search_open = true;
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(Key::G)) && self.ws.is_open() {
+            self.focus_page_jump = true;
+        }
+        if ctrl && ctx.input(|i| i.key_pressed(Key::D)) && self.ws.is_open() && self.busy_label.is_none() {
+            self.request_read_metadata_async();
+        }
+        if ctrl && self.ws.is_open() {
+            if ctx.input(|i| i.key_pressed(Key::Num0)) {
+                self.zoom_fit = true;
+                self.zoom_fit_width = false;
+            } else if ctx.input(|i| i.key_pressed(Key::Num1)) {
+                self.zoom_fit = false;
+                self.zoom_fit_width = false;
+                self.zoom_scale = 1.0;
+            } else if ctx.input(|i| i.key_pressed(Key::Num2)) {
+                self.zoom_fit = false;
+                self.zoom_fit_width = true;
+            } else if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
+                if self.zoom_fit || self.zoom_fit_width {
+                    self.zoom_scale = self.last_effective_scale;
+                    self.zoom_fit = false;
+                    self.zoom_fit_width = false;
+                }
+                self.zoom_scale = (self.zoom_scale + 0.10).clamp(0.25, 3.0);
+            } else if ctx.input(|i| i.key_pressed(Key::Minus)) {
+                if self.zoom_fit || self.zoom_fit_width {
+                    self.zoom_scale = self.last_effective_scale;
+                    self.zoom_fit = false;
+                    self.zoom_fit_width = false;
+                }
+                self.zoom_scale = (self.zoom_scale - 0.10).clamp(0.25, 3.0);
+            }
         }
 
         // Metin kutusunda yazarken Ctrl+Z/Ctrl+Y/Enter/PageUp-Down belgeyi ETKİLEMEMELİ (H2)!
@@ -2272,6 +2724,10 @@ impl AnvilPressApp {
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     let total = self.ws.page_count();
+                    if self.page_jump_synced_page != self.current_page {
+                        self.page_jump_buf = (self.current_page + 1).to_string();
+                        self.page_jump_synced_page = self.current_page;
+                    }
                     if ui
                         .small_button("‹")
                         .on_hover_text("Önceki sayfa (PageUp)")
@@ -2280,12 +2736,34 @@ impl AnvilPressApp {
                     {
                         self.jump_to_page(self.current_page - 1);
                     }
+                    // Doğrudan sayfa numarası yazıp Enter ile atlama kutusu (`Ctrl+G`)
+                    let jump_resp = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.page_jump_buf)
+                                .desired_width(40.0)
+                                .horizontal_align(egui::Align::Center),
+                        )
+                        .on_hover_text("Sayfa numarası yazıp Enter'a basın (Ctrl+G)");
+                    if self.focus_page_jump {
+                        jump_resp.request_focus();
+                        self.focus_page_jump = false;
+                    }
+                    if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                        if let Ok(p) = self.page_jump_buf.trim().parse::<usize>() {
+                            if p >= 1 && p <= total {
+                                self.jump_to_page(p - 1);
+                            } else {
+                                self.page_jump_buf = (self.current_page + 1).to_string();
+                            }
+                        } else {
+                            self.page_jump_buf = (self.current_page + 1).to_string();
+                        }
+                    }
                     ui.label(
-                        egui::RichText::new(format!("Sayfa {} / {}", self.current_page + 1, total))
-                            .font(bold_font(11.5))
-                            .color(pal.text_primary),
-                    )
-                    .on_hover_text("Fare tekerleği ile sayfalar arasında kesintisiz kaydırabilirsiniz");
+                        egui::RichText::new(format!("/ {}", total))
+                            .font(bold_font(11.3))
+                            .color(pal.text_muted),
+                    );
                     if ui
                         .small_button("›")
                         .on_hover_text("Sonraki sayfa (PageDown)")
@@ -2295,52 +2773,101 @@ impl AnvilPressApp {
                         self.jump_to_page(self.current_page + 1);
                     }
 
-                    ui.add_space(16.0);
+                    ui.add_space(10.0);
+                    // Tek Sayfa / Çift Sayfa (Kitap / Katalog) Görünümü
+                    let spread = self.view_layout == ViewLayout::FacingPages;
                     if ui
-                        .small_button("−")
-                        .on_hover_text("Uzaklaştır (Ctrl + Fare Tekerleği)")
+                        .selectable_label(!spread, "Tek")
+                        .on_hover_text("Tek sütun sürekli sayfa görünümü")
                         .clicked()
                     {
-                        if self.zoom_fit {
+                        self.view_layout = ViewLayout::SingleContinuous;
+                    }
+                    if ui
+                        .selectable_label(spread, "Çift")
+                        .on_hover_text("Çift sayfa (kitap / katalog yan yana görünüm)")
+                        .clicked()
+                    {
+                        self.view_layout = ViewLayout::FacingPages;
+                    }
+
+                    ui.add_space(8.0);
+                    // Göz Koruma Okuma Tonu (yalnızca ekranda, belgeyi değiştirmez)
+                    if ui
+                        .small_button(format!("Okuma: {}", self.reading_tint.label_tr()))
+                        .on_hover_text(
+                            "Göz koruma okuma tonunu değiştirir (Normal / Sepya / Gece — PDF dosyasını değiştirmez)",
+                        )
+                        .clicked()
+                    {
+                        self.reading_tint = self.reading_tint.next();
+                    }
+
+                    ui.add_space(10.0);
+                    if ui
+                        .small_button("−")
+                        .on_hover_text("Uzaklaştır (Ctrl+- veya Ctrl+Tekerlek)")
+                        .clicked()
+                    {
+                        if self.zoom_fit || self.zoom_fit_width {
                             self.zoom_scale = self.last_effective_scale;
                             self.zoom_fit = false;
+                            self.zoom_fit_width = false;
                         }
                         self.zoom_scale = (self.zoom_scale - 0.15).clamp(0.25, 3.0);
                     }
                     let zoom_lbl = if self.zoom_fit {
-                        format!("Sığdır ({:.0}%)", self.last_effective_scale * 100.0)
+                        format!("Sayfa ({:.0}%)", self.last_effective_scale * 100.0)
+                    } else if self.zoom_fit_width {
+                        format!("Genişlik ({:.0}%)", self.last_effective_scale * 100.0)
                     } else {
                         format!("{:.0}%", self.zoom_scale * 100.0)
                     };
                     egui::ComboBox::from_id_salt("ap_zoom_combo")
-                        .width(104.0)
+                        .width(114.0)
                         .selected_text(zoom_lbl)
                         .show_ui(ui, |ui| {
-                            if ui.selectable_label(self.zoom_fit, "Sığdır").clicked() {
+                            if ui
+                                .selectable_label(self.zoom_fit, "Sayfaya Sığdır (Ctrl+0)")
+                                .clicked()
+                            {
                                 self.zoom_fit = true;
+                                self.zoom_fit_width = false;
                             }
+                            if ui
+                                .selectable_label(self.zoom_fit_width, "Genişliğe Sığdır (Ctrl+2)")
+                                .clicked()
+                            {
+                                self.zoom_fit = false;
+                                self.zoom_fit_width = true;
+                            }
+                            ui.separator();
                             for pct in [50, 75, 100, 125, 150, 200, 300] {
                                 let s = pct as f32 / 100.0;
                                 if ui
                                     .selectable_label(
-                                        !self.zoom_fit && (self.zoom_scale - s).abs() < 0.02,
+                                        !self.zoom_fit
+                                            && !self.zoom_fit_width
+                                            && (self.zoom_scale - s).abs() < 0.02,
                                         format!("{}%", pct),
                                     )
                                     .clicked()
                                 {
                                     self.zoom_fit = false;
+                                    self.zoom_fit_width = false;
                                     self.zoom_scale = s;
                                 }
                             }
                         });
                     if ui
                         .small_button("+")
-                        .on_hover_text("Yakınlaştır (Ctrl + Fare Tekerleği)")
+                        .on_hover_text("Yakınlaştır (Ctrl++ veya Ctrl+Tekerlek)")
                         .clicked()
                     {
-                        if self.zoom_fit {
+                        if self.zoom_fit || self.zoom_fit_width {
                             self.zoom_scale = self.last_effective_scale;
                             self.zoom_fit = false;
+                            self.zoom_fit_width = false;
                         }
                         self.zoom_scale = (self.zoom_scale + 0.15).clamp(0.25, 3.0);
                     }
@@ -2366,7 +2893,7 @@ impl AnvilPressApp {
 
     fn draw_pages_panel(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::SidePanel::left("anvilpress_pages_panel")
-            .exact_width(164.0)
+            .exact_width(172.0)
             .resizable(false)
             .frame(
                 Frame::new()
@@ -2376,30 +2903,108 @@ impl AnvilPressApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new("Sayfalar")
-                            .font(bold_font(12.5))
-                            .color(pal.text_primary),
-                    );
-                    paint_badge(
-                        ui,
-                        &self.ws.page_count().to_string(),
-                        pal.divider,
-                        pal.text_primary,
-                    );
+                    if ui
+                        .selectable_label(
+                            self.left_tab == LeftTab::Pages,
+                            egui::RichText::new(format!("Sayfalar ({})", self.ws.page_count()))
+                                .font(bold_font(11.0)),
+                        )
+                        .on_hover_text("Sayfa küçük resimleri (sağ tık ile sayfa işlemleri)")
+                        .clicked()
+                    {
+                        self.left_tab = LeftTab::Pages;
+                    }
+                    if ui
+                        .selectable_label(
+                            self.left_tab == LeftTab::Bookmarks,
+                            egui::RichText::new("İçindekiler").font(bold_font(11.0)),
+                        )
+                        .on_hover_text("PDF içindeki bölüm başlıkları / yer imleri")
+                        .clicked()
+                    {
+                        self.left_tab = LeftTab::Bookmarks;
+                        if self.ws.is_open() {
+                            self.ensure_outlines_loaded();
+                        }
+                    }
                 });
                 ui.add_space(6.0);
 
                 if !self.ws.is_open() {
                     ui.label(
-                        egui::RichText::new("PDF açtığınızda sayfa önizlemeleri burada görünür.")
+                        egui::RichText::new("PDF açtığınızda sayfa önizlemeleri ve içindekiler burada görünür.")
                             .font(regular_font(10.8))
                             .color(pal.text_muted),
                     );
                     return;
                 }
 
-                let mut reorder_action: Option<(usize, usize)> = None;
+                if self.left_tab == LeftTab::Bookmarks {
+                    self.ensure_outlines_loaded();
+                    if self.outlines_loading {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("İçindekiler okunuyor...")
+                                    .font(regular_font(10.8))
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    } else if self.outlines.is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "Bu PDF belgesinde gömülü içindekiler (yer imi) başlığı bulunmuyor.",
+                            )
+                            .font(regular_font(10.8))
+                            .color(pal.text_muted),
+                        );
+                    } else {
+                        let items = self.outlines.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("ap_outlines_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for item in &items {
+                                    let indent = (item.depth as f32 * 10.0).min(40.0);
+                                    let active = item.page_index == self.current_page;
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(indent);
+                                        let r = ui
+                                            .selectable_label(
+                                                active,
+                                                egui::RichText::new(format!(
+                                                    "{}  (s.{})",
+                                                    item.title,
+                                                    item.page_index + 1
+                                                ))
+                                                .font(if active {
+                                                    bold_font(10.8)
+                                                } else {
+                                                    regular_font(10.6)
+                                                }),
+                                            )
+                                            .on_hover_text(format!(
+                                                "Sayfa {} konumuna git",
+                                                item.page_index + 1
+                                            ));
+                                        if r.clicked() {
+                                            self.jump_to_page(item.page_index);
+                                        }
+                                    });
+                                }
+                            });
+                    }
+                    return;
+                }
+
+                enum ThumbCtxAction {
+                    Reorder(usize, usize),
+                    Rotate(usize, i32),
+                    Duplicate(usize),
+                    InsertBlank(usize),
+                    Delete(usize),
+                }
+                let mut action: Option<ThumbCtxAction> = None;
                 let total = self.ws.page_count();
 
                 egui::ScrollArea::vertical()
@@ -2414,11 +3019,11 @@ impl AnvilPressApp {
                                 .get(idx)
                                 .copied()
                                 .unwrap_or((595.0, 842.0));
-                            let thumb_w = 128.0_f32;
+                            let thumb_w = 132.0_f32;
                             let thumb_h = (thumb_w * (ph / pw.max(1.0))).clamp(64.0, 176.0);
 
                             let (card_r, resp) = ui.allocate_exact_size(
-                                Vec2::new(140.0, thumb_h + 26.0),
+                                Vec2::new(146.0, thumb_h + 26.0),
                                 Sense::click(),
                             );
                             // GÖRÜNÜR ALAN SANALLAŞTIRMASI (C2): yalnızca ekranda görünen sayfalar çizilir!
@@ -2506,7 +3111,7 @@ impl AnvilPressApp {
                                             },
                                         );
                                         if ur.on_hover_text("Yukarı taşı").clicked() {
-                                            reorder_action = Some((idx, idx - 1));
+                                            action = Some(ThumbCtxAction::Reorder(idx, idx - 1));
                                         }
                                     }
                                     if idx + 1 < total {
@@ -2524,10 +3129,48 @@ impl AnvilPressApp {
                                             },
                                         );
                                         if dr.on_hover_text("Aşağı taşı").clicked() {
-                                            reorder_action = Some((idx, idx + 1));
+                                            action = Some(ThumbCtxAction::Reorder(idx, idx + 1));
                                         }
                                     }
                                 }
+
+                                // Küçük resim sağ tık bağlam menüsü
+                                resp.context_menu(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("Sayfa {}", idx + 1))
+                                            .font(bold_font(11.0)),
+                                    );
+                                    ui.separator();
+                                    if ui.button("↻ 90° Sağ Döndür").clicked() {
+                                        action = Some(ThumbCtxAction::Rotate(idx, 90));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("↺ 90° Sol Döndür").clicked() {
+                                        action = Some(ThumbCtxAction::Rotate(idx, -90));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Sayfayı Çoğalt").clicked() {
+                                        action = Some(ThumbCtxAction::Duplicate(idx));
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Sonrasına Boş Sayfa Ekle").clicked() {
+                                        action = Some(ThumbCtxAction::InsertBlank(idx));
+                                        ui.close_menu();
+                                    }
+                                    if total > 1 {
+                                        ui.separator();
+                                        if ui
+                                            .button(
+                                                egui::RichText::new("Sayfayı Sil")
+                                                    .color(pal.danger),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(ThumbCtxAction::Delete(idx));
+                                            ui.close_menu();
+                                        }
+                                    }
+                                });
 
                                 if resp.clicked() {
                                     self.jump_to_page(idx);
@@ -2537,18 +3180,58 @@ impl AnvilPressApp {
                         }
                     });
 
-                if let Some((from, to)) = reorder_action {
-                    match self.ws.reorder_page(from, to) {
-                        Ok(()) => {
-                            self.jump_to_page(to);
+                match action {
+                    Some(ThumbCtxAction::Reorder(from, to)) => {
+                        match self.ws.reorder_page(from, to) {
+                            Ok(()) => {
+                                self.jump_to_page(to);
+                                self.invalidate_textures();
+                                self.status_msg = Some((
+                                    format!("Sayfa {} → {} konumuna taşındı.", from + 1, to + 1),
+                                    false,
+                                ));
+                            }
+                            Err(e) => self.status_msg = Some((e, true)),
+                        }
+                    }
+                    Some(ThumbCtxAction::Rotate(idx, deg)) => {
+                        match self.ws.rotate_pages(&[idx], deg) {
+                            Ok(()) => {
+                                self.invalidate_textures();
+                                self.status_msg =
+                                    Some((format!("Sayfa {} döndürüldü.", idx + 1), false));
+                            }
+                            Err(e) => self.status_msg = Some((e, true)),
+                        }
+                    }
+                    Some(ThumbCtxAction::Duplicate(idx)) => match self.ws.duplicate_page(idx) {
+                        Ok(new_idx) => {
+                            self.jump_to_page(new_idx);
                             self.invalidate_textures();
-                            self.status_msg = Some((
-                                format!("Sayfa {} → {} konumuna taşındı.", from + 1, to + 1),
-                                false,
-                            ));
+                            self.status_msg =
+                                Some((format!("Sayfa {} çoğaltıldı.", idx + 1), false));
                         }
                         Err(e) => self.status_msg = Some((e, true)),
+                    },
+                    Some(ThumbCtxAction::InsertBlank(idx)) => {
+                        match self.ws.insert_blank_page(idx) {
+                            Ok(new_idx) => {
+                                self.jump_to_page(new_idx);
+                                self.invalidate_textures();
+                                self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
+                            }
+                            Err(e) => self.status_msg = Some((e, true)),
+                        }
                     }
+                    Some(ThumbCtxAction::Delete(idx)) => match self.ws.delete_pages(&[idx]) {
+                        Ok(()) => {
+                            self.invalidate_textures();
+                            self.status_msg =
+                                Some((format!("Sayfa {} silindi.", idx + 1), false));
+                        }
+                        Err(e) => self.status_msg = Some((e, true)),
+                    },
+                    None => {}
                 }
             });
     }
@@ -2593,6 +3276,15 @@ impl AnvilPressApp {
                         true,
                         false,
                         "Seçili sayfadan sonra yeni bir boş sayfa ekler.",
+                    ),
+                    (
+                        "duplicate",
+                        "Sayfayı çoğalt",
+                        Icon::Duplicate,
+                        "sayfa",
+                        true,
+                        false,
+                        "Geçerli sayfanın birebir kopyasını hemen arkasına ekler.",
                     ),
                     (
                         "insert",
@@ -2694,6 +3386,33 @@ impl AnvilPressApp {
                         "Fareyle imza çizip sayfanın istediğiniz yerine yerleştirir.",
                     ),
                     (
+                        "stamp",
+                        "Damga",
+                        Icon::Stamp,
+                        "duzen",
+                        true,
+                        false,
+                        "ONAYLANDI, TASLAK, GİZLİ gibi şeffaf ofis damgaları (isteğe bağlı tarihle) ekler.",
+                    ),
+                    (
+                        "pen",
+                        "Çiz (Kalem)",
+                        Icon::Pen,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfa üzerine renk ve kalınlık seçerek serbest vektörel çizim yapar.",
+                    ),
+                    (
+                        "shape",
+                        "Şekil",
+                        Icon::Shape,
+                        "duzen",
+                        true,
+                        false,
+                        "Sayfaya vektörel dikdörtgen, ok, çizgi veya daire/elips çizer.",
+                    ),
+                    (
                         "text_box",
                         "Metin kutusu",
                         Icon::TextBox,
@@ -2739,6 +3458,33 @@ impl AnvilPressApp {
                         "PDF genelinde kelime arar ve eşleşen sayfalara gider (Ctrl+F).",
                     ),
                     (
+                        "page_numbers",
+                        "Sayfa No",
+                        Icon::PageNumber,
+                        "belge",
+                        true,
+                        false,
+                        "Tüm sayfalara otomatik sayfa numarası veya üstbilgi/altbilgi ekler.",
+                    ),
+                    (
+                        "watermark",
+                        "Filigran",
+                        Icon::Watermark,
+                        "belge",
+                        true,
+                        false,
+                        "Sayfalara yarı saydam çapraz metin filigranı (GİZLİ, TASLAK vb.) ekler.",
+                    ),
+                    (
+                        "copy_text",
+                        "Metni kopyala",
+                        Icon::CopyText,
+                        "belge",
+                        true,
+                        false,
+                        "Geçerli sayfadaki tüm seçilebilir metni çıkarıp panoya kopyalamanızı sağlar.",
+                    ),
+                    (
                         "ocr",
                         "OCR",
                         Icon::Ocr,
@@ -2764,6 +3510,15 @@ impl AnvilPressApp {
                         false,
                         false,
                         "PDF'yi DOCX, TXT veya PNG/JPEG'e; görselleri de PDF'ye dönüştürür.",
+                    ),
+                    (
+                        "properties",
+                        "Belge özellikleri",
+                        Icon::Info,
+                        "belge",
+                        true,
+                        false,
+                        "PDF sürümü, sayfa boyutu (mm), başlık, yazar ve anahtar kelimeleri düzenler (Ctrl+D).",
                     ),
                 ];
 
@@ -2885,7 +3640,9 @@ impl AnvilPressApp {
             | ("text_box", ToolMode::AddTextBox)
             | ("note", ToolMode::AddNote)
             | ("highlight", ToolMode::Highlight)
-            | ("redact", ToolMode::Redact) => true,
+            | ("redact", ToolMode::Redact)
+            | ("pen", ToolMode::FreehandDraw)
+            | ("shape", ToolMode::DrawShape) => true,
             ("sign", ToolMode::PlaceImage) => self.pending_image_is_signature,
             ("image", ToolMode::PlaceImage) => !self.pending_image_is_signature,
             _ => false,
@@ -2900,6 +3657,14 @@ impl AnvilPressApp {
                     self.jump_to_page(new_idx);
                     self.invalidate_textures();
                     self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
+                }
+                Err(e) => self.status_msg = Some((e, true)),
+            },
+            "duplicate" => match self.ws.duplicate_page(self.current_page) {
+                Ok(new_idx) => {
+                    self.jump_to_page(new_idx);
+                    self.invalidate_textures();
+                    self.status_msg = Some(("Sayfa çoğaltıldı.".into(), false));
                 }
                 Err(e) => self.status_msg = Some((e, true)),
             },
@@ -2981,6 +3746,46 @@ impl AnvilPressApp {
                 });
             }
             "convert" => self.convert_modal_open = true,
+            "stamp" => {
+                self.command_modal = Some(CommandModal::Stamp {
+                    label: "ONAYLANDI".to_string(),
+                    subtext: String::new(),
+                    color: [22, 163, 74],
+                });
+            }
+            "pen" => {
+                self.tool_mode = ToolMode::FreehandDraw;
+                self.live_pen_points.clear();
+                self.live_pen_page = None;
+            }
+            "shape" => {
+                self.tool_mode = ToolMode::DrawShape;
+            }
+            "watermark" => {
+                self.command_modal = Some(CommandModal::Watermark {
+                    text: "TASLAK".to_string(),
+                    range: String::new(),
+                    opacity: 0.22,
+                    font_size: 56.0,
+                    angle: 45.0,
+                    color: [0.45, 0.48, 0.54],
+                });
+            }
+            "page_numbers" => {
+                self.command_modal = Some(CommandModal::PageNumbers {
+                    template: "Sayfa {n} / {total}".to_string(),
+                    pos: HeaderFooterPos::BottomCenter,
+                    font_size: 10.0,
+                    start_num: 1,
+                    skip_first: false,
+                });
+            }
+            "copy_text" => {
+                self.request_extract_page_text_async(self.current_page);
+            }
+            "properties" => {
+                self.request_read_metadata_async();
+            }
             _ => {}
         }
     }
@@ -3369,6 +4174,101 @@ impl AnvilPressApp {
                         {
                             self.commit_pending_image();
                         }
+                    } else if self.tool_mode == ToolMode::Highlight {
+                        ui.label(
+                            egui::RichText::new("Vurgulama rengi:")
+                                .font(bold_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        for (name, rgb) in [
+                            ("Sarı", [1.0_f32, 0.92, 0.25]),
+                            ("Yeşil", [0.40, 0.92, 0.52]),
+                            ("Pembe", [1.0, 0.52, 0.72]),
+                            ("Mavi", [0.42, 0.78, 1.0]),
+                        ] {
+                            let sel = (self.highlight_color[0] - rgb[0]).abs() < 0.05
+                                && (self.highlight_color[1] - rgb[1]).abs() < 0.05;
+                            let sw = Color32::from_rgb(
+                                (rgb[0] * 255.0) as u8,
+                                (rgb[1] * 255.0) as u8,
+                                (rgb[2] * 255.0) as u8,
+                            );
+                            let btn = egui::Button::new(
+                                egui::RichText::new(name)
+                                    .font(bold_font(10.5))
+                                    .color(Color32::from_rgb(15, 23, 42)),
+                            )
+                            .fill(sw)
+                            .stroke(Stroke::new(
+                                if sel { 2.0_f32 } else { 1.0_f32 },
+                                if sel { pal.accent_bright } else { pal.border },
+                            ))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(btn).clicked() {
+                                self.highlight_color = rgb;
+                            }
+                        }
+                    } else if self.tool_mode == ToolMode::FreehandDraw
+                        || self.tool_mode == ToolMode::DrawShape
+                    {
+                        if self.tool_mode == ToolMode::DrawShape {
+                            for kind in [
+                                ShapeKind::Rect,
+                                ShapeKind::Arrow,
+                                ShapeKind::Line,
+                                ShapeKind::Ellipse,
+                            ] {
+                                if ui
+                                    .selectable_label(self.draw_shape_kind == kind, kind.label_tr())
+                                    .clicked()
+                                {
+                                    self.draw_shape_kind = kind;
+                                }
+                            }
+                            ui.separator();
+                        } else {
+                            ui.label(
+                                egui::RichText::new("Kalem:")
+                                    .font(bold_font(11.0))
+                                    .color(pal.text_primary),
+                            );
+                        }
+                        for (name, rgb) in [
+                            ("Kırmızı", [0.88_f32, 0.16, 0.18]),
+                            ("Mavi", [0.15, 0.39, 0.92]),
+                            ("Siyah", [0.08, 0.10, 0.16]),
+                            ("Yeşil", [0.09, 0.62, 0.28]),
+                            ("Turuncu", [0.92, 0.44, 0.08]),
+                        ] {
+                            let sel = (self.draw_color[0] - rgb[0]).abs() < 0.06
+                                && (self.draw_color[1] - rgb[1]).abs() < 0.06;
+                            let sw = Color32::from_rgb(
+                                (rgb[0] * 255.0) as u8,
+                                (rgb[1] * 255.0) as u8,
+                                (rgb[2] * 255.0) as u8,
+                            );
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().circle_filled(r.center(), 7.5, sw);
+                            if sel {
+                                ui.painter().circle_stroke(
+                                    r.center(),
+                                    9.2,
+                                    Stroke::new(2.0_f32, pal.accent_bright),
+                                );
+                            }
+                            if resp.on_hover_text(name).clicked() {
+                                self.draw_color = rgb;
+                            }
+                        }
+                        ui.label(egui::RichText::new("Kalınlık:").font(regular_font(10.5)));
+                        ui.add(
+                            egui::Slider::new(&mut self.draw_width, 1.0..=8.0)
+                                .show_value(false)
+                                .max_decimals(1),
+                        );
                     } else {
                         ui.label(
                             egui::RichText::new(hint)
@@ -3596,10 +4496,15 @@ impl AnvilPressApp {
             .copied()
             .unwrap_or((595.0, 842.0));
 
+        let spread_mode = self.view_layout == ViewLayout::FacingPages && total > 1;
         let target_scale = if self.zoom_fit {
-            ((avail.x - 42.0) / ref_w.max(1.0))
+            let eff_w = if spread_mode { ref_w * 2.0 + 18.0 } else { ref_w };
+            ((avail.x - 42.0) / eff_w.max(1.0))
                 .min((avail.y - 28.0) / ref_h.max(1.0))
                 .clamp(0.25, 2.5)
+        } else if self.zoom_fit_width {
+            let eff_w = if spread_mode { ref_w * 2.0 + 18.0 } else { ref_w };
+            ((avail.x - 42.0) / eff_w.max(1.0)).clamp(0.25, 3.0)
         } else {
             self.zoom_scale
         };
@@ -3609,113 +4514,254 @@ impl AnvilPressApp {
         let mut best_visible_page: Option<(usize, f32)> = None;
         let ppp = ctx.pixels_per_point();
 
+        // Çift sayfa (kitap/katalog) düzeninde satır gruplarını kur: [0], [1,2], [3,4], ...
+        let rows: Vec<Vec<usize>> = if spread_mode {
+            let mut r = Vec::new();
+            r.push(vec![0]);
+            let mut i = 1;
+            while i < total {
+                if i + 1 < total {
+                    r.push(vec![i, i + 1]);
+                    i += 2;
+                } else {
+                    r.push(vec![i]);
+                    i += 1;
+                }
+            }
+            r
+        } else {
+            (0..total).map(|i| vec![i]).collect()
+        };
+
+        let space_pan = self.tool_mode == ToolMode::Browse
+            && !ctx.wants_keyboard_input()
+            && ctx.input(|i| i.key_down(Key::Space));
+
         egui::ScrollArea::both()
             .id_salt("ap_pdf_canvas_scroll")
             .auto_shrink([false, false])
+            .drag_to_scroll(space_pan)
             .show(ui, |ui| {
                 let viewport_clip = ui.clip_rect();
                 ui.add_space(6.0);
 
-                for idx in 0..total {
-                    let (pw, ph) = self
-                        .ws
-                        .page_sizes
-                        .get(idx)
-                        .copied()
-                        .unwrap_or((595.0, 842.0));
-                    let draw_w = (pw * target_scale).max(120.0);
-                    let draw_h = (ph * target_scale).max(120.0);
-                    let pad_x = ((avail.x - draw_w) * 0.5).max(8.0);
+                for row in &rows {
+                    let gap = 14.0_f32;
+                    let row_w: f32 = row
+                        .iter()
+                        .map(|&idx| {
+                            let (pw, _) = self
+                                .ws
+                                .page_sizes
+                                .get(idx)
+                                .copied()
+                                .unwrap_or((595.0, 842.0));
+                            (pw * target_scale).max(120.0)
+                        })
+                        .sum::<f32>()
+                        + if row.len() > 1 { gap } else { 0.0 };
+                    let pad_x = ((avail.x - row_w) * 0.5).max(8.0);
                     let sense = if self.tool_mode == ToolMode::Browse {
-                        Sense::hover()
+                        Sense::click()
                     } else {
                         Sense::click_and_drag()
                     };
 
-                    let mut page_r = Rect::NOTHING;
-                    let mut page_resp_opt: Option<egui::Response> = None;
+                    let mut allocated: Vec<(usize, Rect, egui::Response)> = Vec::with_capacity(row.len());
                     ui.horizontal(|ui| {
                         ui.add_space(pad_x);
-                        let (r, resp) =
-                            ui.allocate_exact_size(Vec2::new(draw_w, draw_h), sense);
-                        page_r = r;
-                        page_resp_opt = Some(resp);
+                        for (pos_in_row, &idx) in row.iter().enumerate() {
+                            if pos_in_row > 0 {
+                                ui.add_space(gap);
+                            }
+                            let (pw, ph) = self
+                                .ws
+                                .page_sizes
+                                .get(idx)
+                                .copied()
+                                .unwrap_or((595.0, 842.0));
+                            let draw_w = (pw * target_scale).max(120.0);
+                            let draw_h = (ph * target_scale).max(120.0);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(draw_w, draw_h), sense);
+                            allocated.push((idx, r, resp));
+                        }
                     });
 
-                    if scroll_target == Some(idx) {
-                        ui.scroll_to_rect(
-                            page_r.expand2(Vec2::new(0.0, 8.0)),
-                            Some(egui::Align::TOP),
-                        );
-                    }
+                    for (idx, page_r, page_resp) in allocated {
+                        if scroll_target == Some(idx) {
+                            ui.scroll_to_rect(
+                                page_r.expand2(Vec2::new(0.0, 8.0)),
+                                Some(egui::Align::TOP),
+                            );
+                        }
+                        let ov_top = page_r.min.y.max(viewport_clip.min.y);
+                        let ov_bot = page_r.max.y.min(viewport_clip.max.y);
+                        let ov = (ov_bot - ov_top).max(0.0);
+                        if ov > best_visible_page.map(|(_, b)| b).unwrap_or(0.0) {
+                            best_visible_page = Some((idx, ov));
+                        }
 
-                    let ov_top = page_r.min.y.max(viewport_clip.min.y);
-                    let ov_bot = page_r.max.y.min(viewport_clip.max.y);
-                    let ov = (ov_bot - ov_top).max(0.0);
-                    if ov > best_visible_page.map(|(_, b)| b).unwrap_or(0.0) {
-                        best_visible_page = Some((idx, ov));
-                    }
+                        // GÖRÜNÜR ALAN SANALLAŞTIRMASI: yalnızca ekranda veya komşu sayfalar çizilir!
+                        let visible = ui.is_rect_visible(page_r.expand2(Vec2::new(0.0, 260.0)));
+                        if visible {
+                            let render_px = (page_r.width().max(page_r.height()) * ppp)
+                                .clamp(700.0, 2200.0) as u32;
+                            let tex = self.get_or_request_page_texture(idx, render_px);
+                            let notes = self.ws.list_page_notes_cached(idx);
 
-                    // GÖRÜNÜR ALAN SANALLAŞTIRMASI: yalnızca ekranda veya hemen komşu olan sayfalar çizilir!
-                    let visible = ui.is_rect_visible(page_r.expand2(Vec2::new(0.0, 260.0)));
-                    if visible {
-                        let render_px = (draw_w.max(draw_h) * ppp).clamp(700.0, 2200.0) as u32;
-                        let tex = self.get_or_request_page_texture(idx, render_px);
-                        let notes = self.ws.list_page_notes_cached(idx);
+                            let sheet_bg = match self.reading_tint {
+                                ReadingTint::Normal => Color32::WHITE,
+                                ReadingTint::Sepia => Color32::from_rgb(248, 240, 222),
+                                ReadingTint::Night => Color32::from_rgb(212, 216, 224),
+                            };
+                            let img_tint = match self.reading_tint {
+                                ReadingTint::Normal => Color32::WHITE,
+                                ReadingTint::Sepia => Color32::from_rgb(250, 241, 220),
+                                ReadingTint::Night => Color32::from_rgb(198, 204, 214),
+                            };
 
-                        ui.painter().rect_filled(page_r, 0.0, Color32::WHITE);
-                        if let Some(ref t) = tex {
-                            ui.painter().image(
-                                t.id(),
+                            ui.painter().rect_filled(page_r, 0.0, sheet_bg);
+                            if let Some(ref t) = tex {
+                                ui.painter().image(
+                                    t.id(),
+                                    page_r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    img_tint,
+                                );
+                            } else {
+                                ui.painter().text(
+                                    page_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("Sayfa {} çiziliyor...", idx + 1),
+                                    bold_font(13.0),
+                                    Color32::from_rgb(100, 116, 139),
+                                );
+                            }
+                            ui.painter().rect_stroke(
                                 page_r,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
+                                0.0,
+                                Stroke::new(
+                                    if idx == self.current_page {
+                                        1.3_f32
+                                    } else {
+                                        1.0_f32
+                                    },
+                                    if idx == self.current_page {
+                                        pal.accent_bright.gamma_multiply(0.75)
+                                    } else {
+                                        pal.border
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
                             );
-                        } else {
-                            ui.painter().text(
-                                page_r.center(),
-                                Align2::CENTER_CENTER,
-                                format!("Sayfa {} çiziliyor...", idx + 1),
-                                bold_font(13.0),
-                                Color32::from_rgb(100, 116, 139),
-                            );
-                        }
-                        ui.painter().rect_stroke(
-                            page_r,
-                            0.0,
-                            Stroke::new(
-                                if idx == self.current_page {
-                                    1.3_f32
-                                } else {
-                                    1.0_f32
-                                },
-                                if idx == self.current_page {
-                                    pal.accent_bright.gamma_multiply(0.75)
-                                } else {
-                                    pal.border
-                                },
-                            ),
-                            egui::StrokeKind::Inside,
-                        );
 
-                        for (ni, note) in notes.iter().enumerate() {
-                            let nx = page_r.min.x + note.norm_pos[0] * page_r.width();
-                            let ny = page_r.min.y + note.norm_pos[1] * page_r.height();
-                            let nr = Rect::from_min_size(Pos2::new(nx, ny), Vec2::splat(20.0));
-                            let nresp = ui.interact(
-                                nr,
-                                Id::new(("ap_note_pin", idx, ni)),
-                                Sense::click(),
-                            );
-                            if nresp.hovered() {
-                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            // Tuval sağ tık bağlam menüsü (Gezinme modunda)
+                            if self.tool_mode == ToolMode::Browse {
+                                if space_pan && page_resp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                }
+                                let mut ctx_act: Option<&'static str> = None;
+                                page_resp.context_menu(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("Sayfa {}", idx + 1))
+                                            .font(bold_font(11.0)),
+                                    );
+                                    ui.separator();
+                                    if ui.button("Sayfaya Sığdır (Ctrl+0)").clicked() {
+                                        self.zoom_fit = true;
+                                        self.zoom_fit_width = false;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Genişliğe Sığdır (Ctrl+2)").clicked() {
+                                        self.zoom_fit = false;
+                                        self.zoom_fit_width = true;
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("↻ Sayfayı 90° Döndür").clicked() {
+                                        ctx_act = Some("rot90");
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Sayfayı Çoğalt").clicked() {
+                                        ctx_act = Some("dup");
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Metin Kutusu Ekle").clicked() {
+                                        self.current_page = idx;
+                                        self.tool_mode = ToolMode::AddTextBox;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Not Ekle").clicked() {
+                                        self.current_page = idx;
+                                        self.tool_mode = ToolMode::AddNote;
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Görseli Düzenle").clicked() {
+                                        self.current_page = idx;
+                                        ctx_act = Some("edit_image");
+                                        ui.close_menu();
+                                    }
+                                    ui.separator();
+                                    if ui.button("Sayfa Metnini Kopyala").clicked() {
+                                        ctx_act = Some("copy_text");
+                                        ui.close_menu();
+                                    }
+                                    if ui.button("Belge Özellikleri (Ctrl+D)").clicked() {
+                                        ctx_act = Some("props");
+                                        ui.close_menu();
+                                    }
+                                });
+                                match ctx_act {
+                                    Some("rot90") => {
+                                        if self.ws.rotate_pages(&[idx], 90).is_ok() {
+                                            self.invalidate_textures();
+                                            self.status_msg = Some((
+                                                format!("Sayfa {} 90° döndürüldü.", idx + 1),
+                                                false,
+                                            ));
+                                        }
+                                    }
+                                    Some("dup") => {
+                                        if let Ok(new_idx) = self.ws.duplicate_page(idx) {
+                                            self.jump_to_page(new_idx);
+                                            self.invalidate_textures();
+                                            self.status_msg =
+                                                Some(("Sayfa çoğaltıldı.".into(), false));
+                                        }
+                                    }
+                                    Some("edit_image") => {
+                                        self.tool_mode = ToolMode::EditImage;
+                                        self.selected_image = None;
+                                        self.request_inspect_page_images(idx);
+                                    }
+                                    Some("copy_text") => {
+                                        self.request_extract_page_text_async(idx);
+                                    }
+                                    Some("props") => {
+                                        self.request_read_metadata_async();
+                                    }
+                                    _ => {}
+                                }
                             }
-                            if nresp.on_hover_text(&note.content).clicked() {
-                                self.viewing_note = Some(note.content.clone());
-                            }
-                        }
 
-                        if let Some(page_resp) = page_resp_opt {
+                            for (ni, note) in notes.iter().enumerate() {
+                                let nx = page_r.min.x + note.norm_pos[0] * page_r.width();
+                                let ny = page_r.min.y + note.norm_pos[1] * page_r.height();
+                                let nr = Rect::from_min_size(Pos2::new(nx, ny), Vec2::splat(20.0));
+                                let nresp = ui.interact(
+                                    nr,
+                                    Id::new(("ap_note_pin", idx, ni)),
+                                    Sense::click(),
+                                );
+                                if nresp.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if nresp.on_hover_text(&note.content).clicked() {
+                                    self.viewing_note = Some(note.content.clone());
+                                }
+                            }
+
                             let norm_of = |pos: Pos2| -> [f32; 2] {
                                 [
                                     ((pos.x - page_r.min.x) / page_r.width()).clamp(0.0, 1.0),
@@ -3723,9 +4769,179 @@ impl AnvilPressApp {
                                 ]
                             };
 
-                            match self.tool_mode {
-                                ToolMode::Browse => {}
-                                ToolMode::EditImage => {
+                            let page_resp_opt = Some(page_resp);
+                            if let Some(page_resp) = page_resp_opt {
+                                match self.tool_mode {
+                                    ToolMode::Browse => {}
+                                    ToolMode::FreehandDraw => {
+                                        if page_resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                        }
+                                        if page_resp.drag_started() {
+                                            if let Some(p) = page_resp.interact_pointer_pos() {
+                                                self.live_pen_page = Some(idx);
+                                                self.current_page = idx;
+                                                self.live_pen_points.clear();
+                                                self.live_pen_points.push(norm_of(p));
+                                            }
+                                        }
+                                        if page_resp.dragged() && self.live_pen_page == Some(idx) {
+                                            if let Some(p) = page_resp.interact_pointer_pos() {
+                                                let n = norm_of(p);
+                                                let push = self
+                                                    .live_pen_points
+                                                    .last()
+                                                    .map(|last| {
+                                                        (last[0] - n[0]).hypot(last[1] - n[1])
+                                                            > 0.0025
+                                                    })
+                                                    .unwrap_or(true);
+                                                if push {
+                                                    self.live_pen_points.push(n);
+                                                }
+                                            }
+                                        }
+                                        if self.live_pen_page == Some(idx)
+                                            && self.live_pen_points.len() >= 2
+                                        {
+                                            let col = Color32::from_rgb(
+                                                (self.draw_color[0] * 255.0) as u8,
+                                                (self.draw_color[1] * 255.0) as u8,
+                                                (self.draw_color[2] * 255.0) as u8,
+                                            );
+                                            let st = Stroke::new(
+                                                (self.draw_width * target_scale).max(1.5),
+                                                col,
+                                            );
+                                            let pts: Vec<Pos2> = self
+                                                .live_pen_points
+                                                .iter()
+                                                .map(|p| {
+                                                    Pos2::new(
+                                                        page_r.min.x + p[0] * page_r.width(),
+                                                        page_r.min.y + p[1] * page_r.height(),
+                                                    )
+                                                })
+                                                .collect();
+                                            for w in pts.windows(2) {
+                                                ui.painter().line_segment([w[0], w[1]], st);
+                                            }
+                                        }
+                                        if page_resp.drag_stopped()
+                                            && self.live_pen_page == Some(idx)
+                                        {
+                                            self.live_pen_page = None;
+                                            let pts = std::mem::take(&mut self.live_pen_points);
+                                            if pts.len() >= 2 {
+                                                match self.ws.add_freehand_stroke(
+                                                    idx,
+                                                    &pts,
+                                                    self.draw_color,
+                                                    self.draw_width,
+                                                ) {
+                                                    Ok(()) => {
+                                                        self.invalidate_textures();
+                                                        self.status_msg =
+                                                            Some(("Çizim eklendi.".into(), false));
+                                                    }
+                                                    Err(e) => self.status_msg = Some((e, true)),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ToolMode::DrawShape => {
+                                        if page_resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                                        }
+                                        if page_resp.drag_started() {
+                                            if let Some(p) = page_resp.interact_pointer_pos() {
+                                                let n = norm_of(p);
+                                                self.drag_page_idx = Some(idx);
+                                                self.current_page = idx;
+                                                self.drag_start_norm = Some(n);
+                                                self.drag_cur_norm = Some(n);
+                                            }
+                                        }
+                                        if page_resp.dragged() && self.drag_page_idx == Some(idx) {
+                                            if let Some(p) = page_resp.interact_pointer_pos() {
+                                                self.drag_cur_norm = Some(norm_of(p));
+                                            }
+                                        }
+                                        if self.drag_page_idx == Some(idx) {
+                                            if let (Some(a), Some(b)) =
+                                                (self.drag_start_norm, self.drag_cur_norm)
+                                            {
+                                                let col = Color32::from_rgb(
+                                                    (self.draw_color[0] * 255.0) as u8,
+                                                    (self.draw_color[1] * 255.0) as u8,
+                                                    (self.draw_color[2] * 255.0) as u8,
+                                                );
+                                                let st = Stroke::new(
+                                                    (self.draw_width * target_scale).max(1.5),
+                                                    col,
+                                                );
+                                                let p0 = Pos2::new(
+                                                    page_r.min.x + a[0] * page_r.width(),
+                                                    page_r.min.y + a[1] * page_r.height(),
+                                                );
+                                                let p1 = Pos2::new(
+                                                    page_r.min.x + b[0] * page_r.width(),
+                                                    page_r.min.y + b[1] * page_r.height(),
+                                                );
+                                                match self.draw_shape_kind {
+                                                    ShapeKind::Rect => {
+                                                        ui.painter().rect_stroke(
+                                                            Rect::from_two_pos(p0, p1),
+                                                            0.0,
+                                                            st,
+                                                            egui::StrokeKind::Inside,
+                                                        );
+                                                    }
+                                                    ShapeKind::Ellipse => {
+                                                        let r = Rect::from_two_pos(p0, p1);
+                                                        ui.painter().circle_stroke(
+                                                            r.center(),
+                                                            r.width().min(r.height()) * 0.5,
+                                                            st,
+                                                        );
+                                                    }
+                                                    ShapeKind::Line | ShapeKind::Arrow => {
+                                                        ui.painter().line_segment([p0, p1], st);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if page_resp.drag_stopped()
+                                            && self.drag_page_idx == Some(idx)
+                                        {
+                                            self.drag_page_idx = None;
+                                            if let (Some(a), Some(b)) = (
+                                                self.drag_start_norm.take(),
+                                                self.drag_cur_norm.take(),
+                                            ) {
+                                                match self.ws.add_vector_shape(
+                                                    idx,
+                                                    self.draw_shape_kind,
+                                                    [a[0], a[1], b[0], b[1]],
+                                                    self.draw_color,
+                                                    self.draw_width,
+                                                ) {
+                                                    Ok(()) => {
+                                                        self.invalidate_textures();
+                                                        self.status_msg = Some((
+                                                            format!(
+                                                                "{} eklendi.",
+                                                                self.draw_shape_kind.label_tr()
+                                                            ),
+                                                            false,
+                                                        ));
+                                                    }
+                                                    Err(e) => self.status_msg = Some((e, true)),
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ToolMode::EditImage => {
                                     // Görünür sayfanın gömülü görsellerini arka planda otomatik algıla
                                     if idx == self.current_page {
                                         self.request_inspect_page_images(idx);
@@ -4145,6 +5361,7 @@ impl AnvilPressApp {
                                 ToolMode::PlaceImage => {}
                             }
                         }
+                    }
                     }
 
                     ui.add_space(16.0);

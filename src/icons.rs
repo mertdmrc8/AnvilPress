@@ -36,6 +36,14 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     Trash,
+    Duplicate,
+    Pen,
+    Shape,
+    Stamp,
+    Watermark,
+    PageNumber,
+    Info,
+    CopyText,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -342,6 +350,82 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             );
             painter.line_segment([p(-1.2, -1.5), p(-1.2, 3.5)], st);
             painter.line_segment([p(1.2, -1.5), p(1.2, 3.5)], st);
+        }
+        Icon::Duplicate => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.2, -5.2), p(2.2, 2.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(-2.2, -2.2), p(5.2, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Pen => {
+            painter.line_segment([p(-4.8, 4.8), p(3.8, -3.8)], st);
+            painter.line_segment([p(3.8, -3.8), p(5.4, -2.2)], st);
+            painter.line_segment([p(5.4, -2.2), p(-3.2, 6.0)], st);
+            painter.line_segment([p(-4.8, 4.8), p(-5.5, 5.8)], st);
+        }
+        Icon::Shape => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.5, -4.8), p(1.5, 2.2)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_stroke(p(2.5, 2.5), 3.3 * u, st);
+        }
+        Icon::Stamp => {
+            painter.circle_stroke(p(0.0, -3.2), 2.3 * u, st);
+            painter.line_segment([p(0.0, -0.9), p(0.0, 2.2)], st);
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.5, 2.2), p(5.5, 5.2)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+        }
+        Icon::Watermark => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.5, -5.5), p(5.5, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-3.8, 3.2), p(3.8, -3.2)], st);
+            painter.line_segment([p(-1.2, 3.8), p(3.8, -0.5)], st);
+        }
+        Icon::PageNumber => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-4.8, -5.5), p(4.8, 5.5)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.5, -2.2), p(2.5, -2.2)], st);
+            painter.line_segment([p(-2.5, 0.2), p(2.5, 0.2)], st);
+            painter.line_segment([p(-0.8, 3.2), p(1.8, 3.2)], Stroke::new((1.8 * u).clamp(1.4, 2.4), color));
+        }
+        Icon::Info => {
+            painter.circle_stroke(c, 5.6 * u, st);
+            painter.circle_filled(p(0.0, -2.5), 0.9 * u, color);
+            painter.line_segment([p(0.0, -0.4), p(0.0, 3.2)], st);
+        }
+        Icon::CopyText => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.0, -5.2), p(3.5, 4.8)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.8, -2.4), p(1.6, -2.4)], st);
+            painter.line_segment([p(-2.8, 0.0), p(1.6, 0.0)], st);
+            painter.line_segment([p(-2.8, 2.4), p(0.4, 2.4)], st);
         }
     }
     let _ = Vec2::ZERO;

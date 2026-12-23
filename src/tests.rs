@@ -608,3 +608,96 @@ fn test_real_pdf_image_inspect_transform_replace_remove_and_catalog_page2() {
         );
     }
 }
+
+/// v1.3.0 tam kapsamlı okuma & düzenleme testi: çoğaltma, serbest kalem, 4 vektör şekil,
+/// ofis damgası, filigran, sayfa numarası, Türkçe UTF-16BE metadata, çift sayfa & okuma tonları!
+#[test]
+fn test_v130_full_editor_and_reader_suite_duplicate_pen_shapes_stamp_watermark_metadata() {
+    use crate::app::{LeftTab, ReadingTint, ViewLayout};
+    use crate::pdf_engine::{
+        add_page_numbers_to_slice, add_watermark_to_slice, extract_outlines_from_slice,
+        extract_single_page_text_from_slice, read_metadata_from_slice, render_stamp_png,
+        update_metadata_in_slice, HeaderFooterPos, ShapeKind,
+    };
+
+    let mut ws = PdfWorkspace::default();
+    let pdf = create_sample_pdf(&["AnvilPress Kapak", "Bölüm Bir İçerik"]).unwrap();
+    ws.open_bytes(pdf, None).unwrap();
+    assert_eq!(ws.page_count(), 2);
+
+    // 1. Sayfayı çoğalt
+    let dup_idx = ws.duplicate_page(1).unwrap();
+    assert_eq!(dup_idx, 2);
+    assert_eq!(ws.page_count(), 3);
+
+    // 2. Serbest çizim (kalem) + 4 vektör şekil
+    ws.add_freehand_stroke(
+        0,
+        &[[0.1, 0.2], [0.25, 0.3], [0.4, 0.22]],
+        [0.85, 0.12, 0.15],
+        3.0,
+    )
+    .unwrap();
+    for kind in [
+        ShapeKind::Rect,
+        ShapeKind::Ellipse,
+        ShapeKind::Line,
+        ShapeKind::Arrow,
+    ] {
+        ws.add_vector_shape(1, kind, [0.15, 0.2, 0.65, 0.55], [0.1, 0.3, 0.85], 2.2)
+            .unwrap();
+    }
+
+    // 3. Şeffaf Türkçe ofis damgası PNG üret & doğrula
+    let stamp_png = render_stamp_png("ONAYLANDI", [22, 163, 74], "23.12.2026").unwrap();
+    let stamp_img = image::load_from_memory(&stamp_png).unwrap();
+    assert!(stamp_img.width() >= 240 && stamp_img.height() >= 70);
+
+    // 4. Filigran + Sayfa Numaraları + Metadata (UTF-16BE Türkçe)
+    let raw = ws.bytes.as_ref().unwrap().as_slice();
+    let with_wm =
+        add_watermark_to_slice(raw, &[0, 1, 2], "GİZLİ TASLAK", 48.0, 0.22, [0.5, 0.5, 0.5], 45.0)
+            .unwrap();
+    let with_nums = add_page_numbers_to_slice(
+        &with_wm,
+        &[0, 1, 2],
+        "Sayfa {n} / {total}",
+        HeaderFooterPos::BottomCenter,
+        10.0,
+        1,
+        true,
+    )
+    .unwrap();
+    let with_meta = update_metadata_in_slice(
+        &with_nums,
+        "Yıllık Değerlendirme Raporu — Şube 3",
+        "Mert Demirci",
+        "Kurumsal PDF Düzenleme",
+        "anvil, pdf, rapor, türkçe",
+    )
+    .unwrap();
+
+    let meta = read_metadata_from_slice(&with_meta).unwrap();
+    assert_eq!(meta.title, "Yıllık Değerlendirme Raporu — Şube 3");
+    assert_eq!(meta.author, "Mert Demirci");
+    assert_eq!(meta.page_count, 3);
+    assert!(meta.page_w_mm > 150.0 && meta.page_h_mm > 200.0);
+
+    let p_txt = extract_single_page_text_from_slice(&with_meta, 0).unwrap();
+    assert!(!p_txt.is_empty());
+    let _ = extract_outlines_from_slice(&with_meta);
+
+    // 5. Çift Sayfa (Kitap) + Genişliğe Sığdır + Okuma Tonları + İçindekiler UI akıcılık testi
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(with_meta, None).unwrap();
+    app.view_layout = ViewLayout::FacingPages;
+    app.zoom_fit = false;
+    app.zoom_fit_width = true;
+    app.reading_tint = ReadingTint::Sepia;
+    app.left_tab = LeftTab::Bookmarks;
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), vec![]);
+    app.reading_tint = ReadingTint::Night;
+    app.left_tab = LeftTab::Pages;
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), vec![]);
+}
