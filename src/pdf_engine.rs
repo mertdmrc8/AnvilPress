@@ -56,6 +56,18 @@ pub struct PageNote {
     pub content: String,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageImageInfo {
+    pub index: usize,
+    pub xobj_id: (u32, u16),
+    pub xobj_name: String,
+    pub owner_form_id: Option<(u32, u16)>,
+    pub do_occurrence: usize,
+    pub norm_rect: [f32; 4],
+    pub pixel_size: (u32, u32),
+    pub color_space: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchHit {
     pub page_index: usize,
@@ -2097,4 +2109,738 @@ fn remove_intersecting_annots(doc: &mut Document, pid: ObjectId, box_rect: [f32;
     if let Ok(d) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
         d.set("Annots", Object::Array(kept));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Gerçek PDF Gömülü Görsel Algılama, Silme, Taşıma/Döndürme/Ayna ve Değiştirme
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn mat_mul(m1: [f32; 6], m2: [f32; 6]) -> [f32; 6] {
+    [
+        m1[0] * m2[0] + m1[2] * m2[1],
+        m1[1] * m2[0] + m1[3] * m2[1],
+        m1[0] * m2[2] + m1[2] * m2[3],
+        m1[1] * m2[2] + m1[3] * m2[3],
+        m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+        m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ]
+}
+
+#[inline]
+fn mat_apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) {
+    (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5])
+}
+
+fn composed_image_matrix(
+    pdf_box: [f32; 4],
+    w: f32,
+    h: f32,
+    page_rot: i32,
+    extra_rot_cw: i32,
+    flip_h: bool,
+    flip_v: bool,
+) -> [f32; 6] {
+    let base = upright_image_matrix(pdf_box, w, h, page_rot);
+    let mut local = [1.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0];
+    if flip_h {
+        local = mat_mul([-1.0, 0.0, 0.0, 1.0, 1.0, 0.0], local);
+    }
+    if flip_v {
+        local = mat_mul([1.0, 0.0, 0.0, -1.0, 0.0, 1.0], local);
+    }
+    let rot_norm = ((extra_rot_cw % 360) + 360) % 360;
+    let m_rot = match rot_norm {
+        90 => [0.0, -1.0, 1.0, 0.0, 0.0, 1.0],
+        180 => [-1.0, 0.0, 0.0, -1.0, 1.0, 1.0],
+        270 => [0.0, 1.0, -1.0, 0.0, 1.0, 0.0],
+        _ => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+    };
+    let combined_local = mat_mul(m_rot, local);
+    mat_mul(base, combined_local)
+}
+
+fn pdf_box_to_norm_rect(page_box: [f32; 4], rot: i32, img_box: [f32; 4]) -> [f32; 4] {
+    let pw = (page_box[2] - page_box[0]).max(1.0);
+    let ph = (page_box[3] - page_box[1]).max(1.0);
+    let pts = [
+        (img_box[0], img_box[1]),
+        (img_box[2], img_box[1]),
+        (img_box[0], img_box[3]),
+        (img_box[2], img_box[3]),
+    ];
+    let mut nx0 = 1.0_f32;
+    let mut ny0 = 1.0_f32;
+    let mut nx1 = 0.0_f32;
+    let mut ny1 = 0.0_f32;
+    for (px, py) in pts {
+        let (nx, ny) = match rot {
+            90 => ((py - page_box[1]) / ph, (px - page_box[0]) / pw),
+            180 => ((page_box[2] - px) / pw, (py - page_box[1]) / ph),
+            270 => ((page_box[3] - py) / ph, (page_box[2] - px) / pw),
+            _ => ((px - page_box[0]) / pw, (page_box[3] - py) / ph),
+        };
+        nx0 = nx0.min(nx);
+        ny0 = ny0.min(ny);
+        nx1 = nx1.max(nx);
+        ny1 = ny1.max(ny);
+    }
+    [
+        nx0.clamp(0.0, 1.0),
+        ny0.clamp(0.0, 1.0),
+        nx1.clamp(0.0, 1.0),
+        ny1.clamp(0.0, 1.0),
+    ]
+}
+
+fn obj_to_f32(o: &Object) -> Option<f32> {
+    match o {
+        Object::Real(f) => Some(*f as f32),
+        Object::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn resolve_dict_from_obj(doc: &Document, obj: &Object) -> Option<lopdf::Dictionary> {
+    match obj {
+        Object::Dictionary(d) => Some(d.clone()),
+        Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).cloned().ok(),
+        _ => None,
+    }
+}
+
+fn xobject_map_from_resources(
+    doc: &Document,
+    res_dict: &lopdf::Dictionary,
+) -> HashMap<Vec<u8>, ObjectId> {
+    let mut map = HashMap::new();
+    let Some(xobj_dict) = res_dict
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(doc, o))
+    else {
+        return map;
+    };
+    for (k, v) in xobj_dict.iter() {
+        if let Ok(id) = v.as_reference() {
+            map.insert(k.clone(), id);
+        }
+    }
+    map
+}
+
+fn describe_color_space(doc: &Document, stream: &Stream) -> String {
+    let cs = stream.dict.get(b"ColorSpace").ok();
+    let resolved = cs.and_then(|o| match o {
+        Object::Reference(id) => doc.get_object(*id).ok(),
+        other => Some(other),
+    });
+    match resolved {
+        Some(Object::Name(n)) => match n.as_slice() {
+            b"DeviceRGB" => "RGB".into(),
+            b"DeviceCMYK" => "CMYK".into(),
+            b"DeviceGray" => "Gri".into(),
+            _ => String::from_utf8_lossy(n).to_string(),
+        },
+        Some(Object::Array(arr)) => arr
+            .first()
+            .and_then(|o| o.as_name().ok())
+            .map(|n| match n {
+                b"ICCBased" => "ICC".into(),
+                b"Indexed" => "İndeksli".into(),
+                b"Separation" | b"DeviceN" => "Spot".into(),
+                _ => String::from_utf8_lossy(n).to_string(),
+            })
+            .unwrap_or_else(|| "Görsel".into()),
+        _ => "Görsel".into(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_content_for_images(
+    doc: &Document,
+    content_bytes: &[u8],
+    res_dict: &lopdf::Dictionary,
+    base_ctm: [f32; 6],
+    page_box: [f32; 4],
+    page_rot: i32,
+    owner_form_id: Option<ObjectId>,
+    depth: u8,
+    out: &mut Vec<PageImageInfo>,
+) {
+    if depth > 6 || out.len() >= 120 {
+        return;
+    }
+    let Ok(parsed) = Content::decode(content_bytes) else {
+        return;
+    };
+    let xobjs = xobject_map_from_resources(doc, res_dict);
+    let mut stack: Vec<[f32; 6]> = Vec::new();
+    let mut ctm = base_ctm;
+    let mut do_counts: HashMap<Vec<u8>, usize> = HashMap::new();
+
+    for op in &parsed.operations {
+        match op.operator.as_str() {
+            "q" => {
+                if stack.len() < 64 {
+                    stack.push(ctm);
+                }
+            }
+            "Q" => {
+                if let Some(prev) = stack.pop() {
+                    ctm = prev;
+                }
+            }
+            "cm" if op.operands.len() >= 6 => {
+                if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                    obj_to_f32(&op.operands[0]),
+                    obj_to_f32(&op.operands[1]),
+                    obj_to_f32(&op.operands[2]),
+                    obj_to_f32(&op.operands[3]),
+                    obj_to_f32(&op.operands[4]),
+                    obj_to_f32(&op.operands[5]),
+                ) {
+                    ctm = mat_mul(ctm, [a, b, c, d, e, f]);
+                }
+            }
+            "Do" if !op.operands.is_empty() => {
+                let Ok(name_bytes) = op.operands[0].as_name() else {
+                    continue;
+                };
+                let occ = {
+                    let entry = do_counts.entry(name_bytes.to_vec()).or_insert(0);
+                    let cur = *entry;
+                    *entry += 1;
+                    cur
+                };
+                let Some(&target_id) = xobjs.get(name_bytes) else {
+                    continue;
+                };
+                let Ok(stream) = doc.get_object(target_id).and_then(Object::as_stream) else {
+                    continue;
+                };
+                let subtype = stream.dict.get(b"Subtype").and_then(Object::as_name).ok();
+                if subtype == Some(b"Image") {
+                    let (x0, y0) = mat_apply(ctm, 0.0, 0.0);
+                    let (x1, y1) = mat_apply(ctm, 1.0, 0.0);
+                    let (x2, y2) = mat_apply(ctm, 0.0, 1.0);
+                    let (x3, y3) = mat_apply(ctm, 1.0, 1.0);
+                    let img_box = [
+                        x0.min(x1).min(x2).min(x3),
+                        y0.min(y1).min(y2).min(y3),
+                        x0.max(x1).max(x2).max(x3),
+                        y0.max(y1).max(y2).max(y3),
+                    ];
+                    let norm = pdf_box_to_norm_rect(page_box, page_rot, img_box);
+                    if (norm[2] - norm[0]) < 0.01 || (norm[3] - norm[1]) < 0.01 {
+                        continue;
+                    }
+                    let pw = stream
+                        .dict
+                        .get(b"Width")
+                        .and_then(Object::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u32;
+                    let ph = stream
+                        .dict
+                        .get(b"Height")
+                        .and_then(Object::as_i64)
+                        .unwrap_or(0)
+                        .max(0) as u32;
+                    let cs = describe_color_space(doc, stream);
+                    out.push(PageImageInfo {
+                        index: out.len(),
+                        xobj_id: target_id,
+                        xobj_name: String::from_utf8_lossy(name_bytes).to_string(),
+                        owner_form_id,
+                        do_occurrence: occ,
+                        norm_rect: norm,
+                        pixel_size: (pw, ph),
+                        color_space: cs,
+                    });
+                } else if subtype == Some(b"Form") {
+                    let form_mat = stream
+                        .dict
+                        .get(b"Matrix")
+                        .ok()
+                        .and_then(|o| o.as_array().ok())
+                        .and_then(|a| {
+                            if a.len() >= 6 {
+                                Some([
+                                    obj_to_f32(&a[0])?,
+                                    obj_to_f32(&a[1])?,
+                                    obj_to_f32(&a[2])?,
+                                    obj_to_f32(&a[3])?,
+                                    obj_to_f32(&a[4])?,
+                                    obj_to_f32(&a[5])?,
+                                ])
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                    let child_res = stream
+                        .dict
+                        .get(b"Resources")
+                        .ok()
+                        .and_then(|o| resolve_dict_from_obj(doc, o))
+                        .unwrap_or_else(|| res_dict.clone());
+                    let child_bytes = stream
+                        .decompressed_content()
+                        .unwrap_or_else(|_| stream.content.clone());
+                    walk_content_for_images(
+                        doc,
+                        &child_bytes,
+                        &child_res,
+                        mat_mul(ctm, form_mat),
+                        page_box,
+                        page_rot,
+                        Some(target_id),
+                        depth + 1,
+                        out,
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Sayfadaki tüm gömülü PDF görsellerini (`XObject /Image`, Form içindekiler dahil) koordinatlarıyla algılar.
+pub fn inspect_page_images_from_slice(
+    raw: &[u8],
+    page_idx: usize,
+) -> Result<Vec<PageImageInfo>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let pid = *page_ids
+        .get(page_idx)
+        .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+    let page_box = get_page_box(&doc, pid);
+    let page_rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let res_dict = resolve_inherited_attr(&doc, pid, b"Resources")
+        .and_then(|o| resolve_dict_from_obj(&doc, &o))
+        .unwrap_or_default();
+    let content_bytes = doc.get_page_content(pid);
+    let mut found = Vec::new();
+    walk_content_for_images(
+        &doc,
+        &content_bytes,
+        &res_dict,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        page_box,
+        page_rot,
+        None,
+        0,
+        &mut found,
+    );
+    Ok(found)
+}
+
+fn strip_do_occurrence(content_bytes: &[u8], target_name: &[u8], occurrence: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut parsed = Content::decode(content_bytes)
+        .map_err(|e| format!("Sayfa akışı çözümlenemedi: {}", e))?;
+    let mut seen = 0usize;
+    let mut removed = false;
+    parsed.operations.retain(|op| {
+        if !removed
+            && op.operator == "Do"
+            && op
+                .operands
+                .first()
+                .and_then(|o| o.as_name().ok())
+                == Some(target_name)
+        {
+            if seen == occurrence {
+                removed = true;
+                return false;
+            }
+            seen += 1;
+        }
+        true
+    });
+    let encoded = parsed
+        .encode()
+        .map_err(|e| format!("Sayfa akışı kodlanamadı: {}", e))?;
+    Ok((encoded, removed))
+}
+
+fn replace_form_ref_in_dict(
+    doc: &mut Document,
+    dict_owner: ObjectId,
+    old_id: ObjectId,
+    new_id: ObjectId,
+    depth: u8,
+) {
+    if depth > 6 {
+        return;
+    }
+    let res_obj = doc
+        .get_object(dict_owner)
+        .ok()
+        .and_then(|o| match o {
+            Object::Dictionary(d) => d.get(b"Resources").ok().cloned(),
+            Object::Stream(s) => s.dict.get(b"Resources").ok().cloned(),
+            _ => None,
+        });
+    let Some(res_obj) = res_obj else { return };
+    let mut res_dict = match resolve_dict_from_obj(doc, &res_obj) {
+        Some(d) => d,
+        None => return,
+    };
+    let Some(mut xobj_dict) = res_dict
+        .get(b"XObject")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(doc, o))
+    else {
+        return;
+    };
+    let mut changed = false;
+    let mut child_forms = Vec::new();
+    for (k, v) in xobj_dict.iter() {
+        if let Ok(r) = v.as_reference() {
+            if r == old_id {
+                changed = true;
+            } else {
+                child_forms.push((k.clone(), r));
+            }
+        }
+    }
+    if changed {
+        let keys: Vec<Vec<u8>> = xobj_dict
+            .iter()
+            .filter_map(|(k, v)| {
+                if v.as_reference().ok() == Some(old_id) {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for k in keys {
+            xobj_dict.set(k, Object::Reference(new_id));
+        }
+        res_dict.set("XObject", Object::Dictionary(xobj_dict));
+        if let Ok(obj) = doc.get_object_mut(dict_owner) {
+            match obj {
+                Object::Dictionary(d) => d.set("Resources", Object::Dictionary(res_dict)),
+                Object::Stream(s) => s.dict.set("Resources", Object::Dictionary(res_dict)),
+                _ => {}
+            }
+        }
+        return;
+    }
+    for (_, child_id) in child_forms {
+        let is_form = doc
+            .get_object(child_id)
+            .and_then(Object::as_stream)
+            .ok()
+            .and_then(|s| s.dict.get(b"Subtype").and_then(Object::as_name).ok())
+            == Some(b"Form");
+        if is_form {
+            replace_form_ref_in_dict(doc, child_id, old_id, new_id, depth + 1);
+        }
+    }
+}
+
+fn remove_image_draw_in_doc(
+    doc: &mut Document,
+    pid: ObjectId,
+    info: &PageImageInfo,
+) -> Result<bool, String> {
+    let target_name = info.xobj_name.as_bytes();
+    if let Some(form_id) = info.owner_form_id {
+        let orig_stream = doc
+            .get_object(form_id)
+            .and_then(Object::as_stream)
+            .cloned()
+            .map_err(|_| "Form XObject bulunamadı.".to_string())?;
+        let raw_bytes = orig_stream
+            .decompressed_content()
+            .unwrap_or_else(|_| orig_stream.content.clone());
+        let (updated, removed) = strip_do_occurrence(&raw_bytes, target_name, info.do_occurrence)?;
+        if !removed {
+            return Ok(false);
+        }
+        let mut cloned = Stream::new(orig_stream.dict.clone(), updated);
+        cloned.dict.remove(b"Filter");
+        cloned.dict.remove(b"DecodeParms");
+        let _ = cloned.compress();
+        let new_form_id = doc.add_object(cloned);
+        replace_form_ref_in_dict(doc, pid, form_id, new_form_id, 0);
+        Ok(true)
+    } else {
+        let content_bytes = doc.get_page_content(pid);
+        let (updated, removed) =
+            strip_do_occurrence(&content_bytes, target_name, info.do_occurrence)?;
+        if !removed {
+            return Ok(false);
+        }
+        let mut new_stream = Stream::new(dictionary! {}, updated);
+        let _ = new_stream.compress();
+        let new_id = doc.add_object(new_stream);
+        let page_dict = doc
+            .get_object_mut(pid)
+            .and_then(Object::as_dict_mut)
+            .map_err(|_| "Sayfa sözlüğü bulunamadı.".to_string())?;
+        page_dict.set("Contents", Object::Reference(new_id));
+        Ok(true)
+    }
+}
+
+/// Gerçek PDF görsel silme — beyaz kutu kapatmadan doğrudan `Do /XObject` çizimini kaldırır!
+pub fn remove_page_image_from_slice(
+    raw: &[u8],
+    page_idx: usize,
+    info: &PageImageInfo,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let pid = *page_ids
+        .get(page_idx)
+        .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+    let removed = remove_image_draw_in_doc(&mut doc, pid, info)?;
+    if !removed {
+        return Err("Görsel referansı sayfada bulunamadı.".to_string());
+    }
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Kalite kayıpsız görsel taşıma / boyutlandırma / 90° döndürme / yatay-dikey ayna (orijinal `XObject` korunur!).
+pub fn transform_page_image_from_slice(
+    raw: &[u8],
+    page_idx: usize,
+    info: &PageImageInfo,
+    new_norm_rect: [f32; 4],
+    extra_rot_cw: i32,
+    flip_h: bool,
+    flip_v: bool,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let pid = *page_ids
+        .get(page_idx)
+        .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+
+    let _ = remove_image_draw_in_doc(&mut doc, pid, info)?;
+
+    let pdf_box = norm_rect_to_pdf_box(&doc, pid, new_norm_rect)?;
+    let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let w = (pdf_box[2] - pdf_box[0]).max(6.0);
+    let h = (pdf_box[3] - pdf_box[1]).max(6.0);
+
+    let xobj_name = format!("ApEd{}", info.xobj_id.0);
+    register_page_resource(
+        &mut doc,
+        pid,
+        b"XObject",
+        xobj_name.as_bytes(),
+        Object::Reference(info.xobj_id),
+    )?;
+    let cm = composed_image_matrix(pdf_box, w, h, rot, extra_rot_cw, flip_h, flip_v);
+    let ops = vec![
+        Operation::new("q", vec![]),
+        Operation::new("cm", cm.into_iter().map(Object::from).collect()),
+        Operation::new("Do", vec![Object::Name(xobj_name.into_bytes())]),
+        Operation::new("Q", vec![]),
+    ];
+    append_page_operations(&mut doc, pid, ops)?;
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Şeffaflık (`SMask`) koruyarak görseli yenisiyle değiştirir; eski `XObject` çizimini gerçek olarak siler!
+#[allow(clippy::too_many_arguments)]
+pub fn replace_page_image_from_slice(
+    raw: &[u8],
+    page_idx: usize,
+    info: Option<&PageImageInfo>,
+    new_norm_rect: [f32; 4],
+    img_bytes: &[u8],
+    extra_rot_cw: i32,
+    flip_h: bool,
+    flip_v: bool,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let pid = *page_ids
+        .get(page_idx)
+        .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+
+    let mut had_real_removal = false;
+    if let Some(img_info) = info {
+        had_real_removal = remove_image_draw_in_doc(&mut doc, pid, img_info).unwrap_or(false);
+    }
+
+    let pdf_box = norm_rect_to_pdf_box(&doc, pid, new_norm_rect)?;
+    let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let w = (pdf_box[2] - pdf_box[0]).max(6.0);
+    let h = (pdf_box[3] - pdf_box[1]).max(6.0);
+
+    let transformed = apply_image_transforms_bytes(img_bytes, extra_rot_cw, flip_h, flip_v)?;
+    let dyn_img = image::load_from_memory(&transformed)
+        .map_err(|e| format!("Görsel okunamadı: {}", e))?;
+    let rgba = dyn_img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+    if iw == 0 || ih == 0 {
+        return Err("Görsel boyutu sıfır.".to_string());
+    }
+    let has_alpha = rgba.pixels().any(|p| p[3] < 250);
+
+    let img_stream = if has_alpha {
+        let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
+        let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
+        for px in rgba.pixels() {
+            rgb_raw.push(px[0]);
+            rgb_raw.push(px[1]);
+            rgb_raw.push(px[2]);
+            alpha_raw.push(px[3]);
+        }
+        let mut smask = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => iw as i64,
+                "Height" => ih as i64,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            alpha_raw,
+        );
+        let _ = smask.compress();
+        let smask_id = doc.add_object(smask);
+        let mut main_img = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => iw as i64,
+                "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "SMask" => smask_id,
+            },
+            rgb_raw,
+        );
+        let _ = main_img.compress();
+        main_img
+    } else {
+        let rgb = dyn_img.to_rgb8();
+        let mut jpg = Vec::new();
+        let mut enc = JpegEncoder::new_with_quality(&mut jpg, 90);
+        enc.encode_image(&rgb)
+            .map_err(|e| format!("Görsel kodlanamadı: {}", e))?;
+        Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => iw as i64,
+                "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            jpg,
+        )
+    };
+
+    let img_id = doc.add_object(img_stream);
+    let xobj_name = format!("ApRep{}", img_id.0);
+    register_page_resource(
+        &mut doc,
+        pid,
+        b"XObject",
+        xobj_name.as_bytes(),
+        Object::Reference(img_id),
+    )?;
+    let cm = upright_image_matrix(pdf_box, w, h, rot);
+    let mut ops = vec![Operation::new("q", vec![])];
+    if !had_real_removal && info.is_none() {
+        // Manuel çizilen (XObject içermeyen) alanda yalnızca alt bölgeyi temizle
+        ops.push(Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]));
+        ops.push(Operation::new(
+            "re",
+            vec![pdf_box[0].into(), pdf_box[1].into(), w.into(), h.into()],
+        ));
+        ops.push(Operation::new("f", vec![]));
+    }
+    ops.push(Operation::new(
+        "cm",
+        cm.into_iter().map(Object::from).collect(),
+    ));
+    ops.push(Operation::new("Do", vec![Object::Name(xobj_name.into_bytes())]));
+    ops.push(Operation::new("Q", vec![]));
+
+    append_page_operations(&mut doc, pid, ops)?;
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Görsele 90°/180°/270° döndürme ve yatay/dikey ayna uygular (PNG baytları döner).
+pub fn apply_image_transforms_bytes(
+    img_bytes: &[u8],
+    rot_cw: i32,
+    flip_h: bool,
+    flip_v: bool,
+) -> Result<Vec<u8>, String> {
+    let rot_norm = ((rot_cw % 360) + 360) % 360;
+    if rot_norm == 0 && !flip_h && !flip_v {
+        return Ok(img_bytes.to_vec());
+    }
+    let mut img =
+        image::load_from_memory(img_bytes).map_err(|e| format!("Görsel okunamadı: {}", e))?;
+    if flip_h {
+        img = img.fliph();
+    }
+    if flip_v {
+        img = img.flipv();
+    }
+    img = match rot_norm {
+        90 => img.rotate90(),
+        180 => img.rotate180(),
+        270 => img.rotate270(),
+        _ => img,
+    };
+    let mut out = Vec::new();
+    let mut cur = Cursor::new(&mut out);
+    img.write_to(&mut cur, image::ImageFormat::Png)
+        .map_err(|e| format!("Görsel dönüştürülemedi: {}", e))?;
+    Ok(out)
+}
+
+/// Seçili görsel bölgesini renk yönetimli `hayro` motorundan kırpar (CMYK/ICC/SMask dahil %100 doğru renk!).
+pub fn extract_image_preview_rgba(
+    render_eng: &mut RenderEngine,
+    rev: u64,
+    bytes: Arc<Vec<u8>>,
+    page_idx: usize,
+    norm_rect: [f32; 4],
+    max_page_px: u32,
+) -> Result<(usize, usize, Vec<u8>), String> {
+    let (pw, ph, rgba) = render_eng.render_rgba(rev, bytes, page_idx, max_page_px)?;
+    let x0 = ((norm_rect[0].min(norm_rect[2]).clamp(0.0, 1.0) * pw as f32).floor() as usize)
+        .min(pw.saturating_sub(1));
+    let x1 = ((norm_rect[0].max(norm_rect[2]).clamp(0.0, 1.0) * pw as f32).ceil() as usize)
+        .clamp(x0 + 1, pw);
+    let y0 = ((norm_rect[1].min(norm_rect[3]).clamp(0.0, 1.0) * ph as f32).floor() as usize)
+        .min(ph.saturating_sub(1));
+    let y1 = ((norm_rect[1].max(norm_rect[3]).clamp(0.0, 1.0) * ph as f32).ceil() as usize)
+        .clamp(y0 + 1, ph);
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    let mut cropped = Vec::with_capacity(cw * ch * 4);
+    for y in y0..y1 {
+        let start = (y * pw + x0) * 4;
+        let end = start + cw * 4;
+        cropped.extend_from_slice(&rgba[start..end]);
+    }
+    Ok((cw, ch, cropped))
+}
+
+pub fn encode_rgba_to_png(w: usize, h: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let img = image::RgbaImage::from_raw(w as u32, h as u32, rgba.to_vec())
+        .ok_or_else(|| "Görsel tamponu geçersiz.".to_string())?;
+    let mut out = Vec::new();
+    let mut cur = Cursor::new(&mut out);
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut cur, image::ImageFormat::Png)
+        .map_err(|e| format!("PNG kaydedilemedi: {}", e))?;
+    Ok(out)
 }

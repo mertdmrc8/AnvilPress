@@ -502,3 +502,109 @@ fn test_continuous_scroll_updates_page_and_edit_image_replace_remove() {
     app.ws.undo().unwrap();
     app.ws.redo().unwrap();
 }
+
+/// Gerçek gömülü PDF görsel algılama, kalite kayıpsız taşıma/döndürme/ayna, şeffaf değiştirme,
+/// beyaz kutusuz gerçek kaldırma + gerçek 241.8 MB katalog sayfa 2 görsel algılama testi!
+#[test]
+fn test_real_pdf_image_inspect_transform_replace_remove_and_catalog_page2() {
+    use crate::pdf_engine::{
+        inspect_page_images_from_slice, remove_page_image_from_slice,
+        replace_page_image_from_slice, transform_page_image_from_slice,
+    };
+
+    let mut ws = PdfWorkspace::default();
+    let pdf = create_sample_pdf(&["Görsel Test Sayfası"]).unwrap();
+    ws.open_bytes(pdf, None).unwrap();
+
+    let mut img = image::RgbaImage::new(40, 20);
+    for px in img.pixels_mut() {
+        *px = image::Rgba([220, 40, 80, 255]);
+    }
+    let mut png1 = Vec::new();
+    let mut c1 = std::io::Cursor::new(&mut png1);
+    image::DynamicImage::ImageRgba8(img)
+        .write_to(&mut c1, image::ImageFormat::Png)
+        .unwrap();
+
+    ws.add_image_overlay(0, [0.10, 0.15, 0.50, 0.35], &png1)
+        .unwrap();
+    let raw1 = ws.bytes.as_ref().unwrap().as_slice();
+    let found1 = inspect_page_images_from_slice(raw1, 0).unwrap();
+    assert_eq!(found1.len(), 1, "Gömülü görsel algılanmalıydı!");
+    assert_eq!(found1[0].pixel_size, (40, 20));
+    assert!((found1[0].norm_rect[0] - 0.10).abs() < 0.02);
+    assert!((found1[0].norm_rect[2] - 0.50).abs() < 0.02);
+
+    // Kalite kayıpsız taşı + 90° döndür + yatay/dikey ayna
+    let moved_bytes = transform_page_image_from_slice(
+        raw1,
+        0,
+        &found1[0],
+        [0.40, 0.50, 0.70, 0.85],
+        90,
+        true,
+        false,
+    )
+    .unwrap();
+    let found_moved = inspect_page_images_from_slice(&moved_bytes, 0).unwrap();
+    assert_eq!(found_moved.len(), 1, "Taşıma sonrası tek görsel kalmalıydı!");
+    assert!((found_moved[0].norm_rect[0] - 0.40).abs() < 0.02);
+    assert!((found_moved[0].norm_rect[1] - 0.50).abs() < 0.02);
+
+    // Şeffaf PNG ile değiştir
+    let mut img2 = image::RgbaImage::new(32, 32);
+    for (x, y, px) in img2.enumerate_pixels_mut() {
+        let a = if x < 16 && y < 16 { 0 } else { 255 };
+        *px = image::Rgba([30, 140, 230, a]);
+    }
+    let mut png2 = Vec::new();
+    let mut c2 = std::io::Cursor::new(&mut png2);
+    image::DynamicImage::ImageRgba8(img2)
+        .write_to(&mut c2, image::ImageFormat::Png)
+        .unwrap();
+
+    let replaced_bytes = replace_page_image_from_slice(
+        &moved_bytes,
+        0,
+        Some(&found_moved[0]),
+        [0.25, 0.25, 0.65, 0.65],
+        &png2,
+        0,
+        false,
+        false,
+    )
+    .unwrap();
+    let found_rep = inspect_page_images_from_slice(&replaced_bytes, 0).unwrap();
+    assert_eq!(found_rep.len(), 1, "Değiştirme sonrası eski görsel silinmiş, yeni görsel yerini almış olmalıydı!");
+    assert_eq!(found_rep[0].pixel_size, (32, 32));
+
+    // Gerçek kaldırma (beyaz kutu yok — Do akıştan silinir!)
+    let removed_bytes = remove_page_image_from_slice(&replaced_bytes, 0, &found_rep[0]).unwrap();
+    let found_after_rm = inspect_page_images_from_slice(&removed_bytes, 0).unwrap();
+    assert_eq!(
+        found_after_rm.len(),
+        0,
+        "Gerçek kaldırma sonrası sayfada 0 görsel kalmalıydı!"
+    );
+
+    // Masaüstündeki gerçek 241.8 MB Luvensara kataloğunun 2. sayfasında (idx=1) görselleri algıla!
+    let desktop_pdf = PathBuf::from(
+        r"C:\Users\Bilgi_Islem_2\Desktop\Luvensara 26' 27' Sonbahar - Kış Katalog-duzenlendi.pdf",
+    );
+    if desktop_pdf.is_file() {
+        let raw = std::fs::read(&desktop_pdf).unwrap();
+        let t0 = Instant::now();
+        let imgs = inspect_page_images_from_slice(&raw, 1).unwrap();
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "[CATALOG PAGE 2 IMAGE DETECT] count={} | elapsed={:.0}ms | first={:?}",
+            imgs.len(),
+            ms,
+            imgs.first().map(|i| (i.pixel_size, &i.color_space, i.norm_rect))
+        );
+        assert!(
+            !imgs.is_empty(),
+            "241.8 MB katalog sayfa 2'de en az 1 gömülü görsel algılanmalıydı!"
+        );
+    }
+}
