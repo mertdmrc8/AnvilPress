@@ -1932,6 +1932,16 @@ impl AnvilPressApp {
         self.lock_page_view(page_idx);
     }
 
+    pub fn navigate_search_hit(&mut self, delta: isize) {
+        let count = self.search_hits.len();
+        if count == 0 {
+            return;
+        }
+        self.search_idx = ((self.search_idx as isize + delta).rem_euclid(count as isize)) as usize;
+        let pg = self.search_hits[self.search_idx].page_index;
+        self.jump_to_page(pg);
+    }
+
     pub fn perform_undo(&mut self) -> Result<(), String> {
         self.ws.selected_page = self.current_page;
         self.ws.undo()?;
@@ -3229,6 +3239,19 @@ impl AnvilPressApp {
                 }
                 if ctx.input(|i| i.key_pressed(Key::End)) && total > 0 {
                     self.jump_to_page(total - 1);
+                }
+                if self.search_open
+                    && !self.search_hits.is_empty()
+                    && self.tool_mode != ToolMode::PlaceImage
+                    && !(self.tool_mode == ToolMode::EditImage && self.selected_image.is_some())
+                {
+                    if ctx.input(|i| i.key_pressed(Key::Enter)) {
+                        self.navigate_search_hit(if shift { -1 } else { 1 });
+                    } else if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+                        self.navigate_search_hit(1);
+                    } else if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+                        self.navigate_search_hit(-1);
+                    }
                 }
             }
             if self.tool_mode == ToolMode::PlaceImage && ctx.input(|i| i.key_pressed(Key::Enter)) {
@@ -5631,9 +5654,24 @@ impl AnvilPressApp {
                     if r.changed() {
                         self.search_pending_since = Some(Instant::now());
                     }
-                    if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        self.search_pending_since = None;
-                        self.dispatch_search_now();
+                    let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter));
+                    let shift_held = ui.input(|i| i.modifiers.shift);
+                    if (r.lost_focus() || r.has_focus()) && enter_pressed {
+                        if self.search_pending_since.is_some()
+                            || (self.search_hits.is_empty() && !self.search_busy)
+                        {
+                            self.search_pending_since = None;
+                            self.dispatch_search_now();
+                        } else if !self.search_hits.is_empty() {
+                            self.navigate_search_hit(if shift_held { -1 } else { 1 });
+                        }
+                        r.request_focus();
+                    } else if r.has_focus() && !self.search_hits.is_empty() {
+                        if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                            self.navigate_search_hit(1);
+                        } else if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                            self.navigate_search_hit(-1);
+                        }
                     }
 
                     // Türkçe duyarlı & Tam sözcük hızlı geçiş yongaları (P03)
@@ -5693,23 +5731,23 @@ impl AnvilPressApp {
                             .color(pal.text_muted),
                     );
                     if count > 0 {
-                        let prev_btn = ui.small_button("‹");
+                        let prev_btn = ui
+                            .small_button("‹")
+                            .on_hover_text("Önceki eşleşme (Shift+Enter / ↑)");
                         if prev_btn.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if prev_btn.clicked() {
-                            self.search_idx = (self.search_idx + count - 1) % count;
-                            let pg = self.search_hits[self.search_idx].page_index;
-                            self.jump_to_page(pg);
+                            self.navigate_search_hit(-1);
                         }
-                        let next_btn = ui.small_button("›");
+                        let next_btn = ui
+                            .small_button("›")
+                            .on_hover_text("Sonraki eşleşme (Enter / ↓)");
                         if next_btn.hovered() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
                         if next_btn.clicked() {
-                            self.search_idx = (self.search_idx + 1) % count;
-                            let pg = self.search_hits[self.search_idx].page_index;
-                            self.jump_to_page(pg);
+                            self.navigate_search_hit(1);
                         }
                         if let Some(hit) = self.search_hits.get(self.search_idx) {
                             let occ_suffix = if hit.line_occurrences > 1 {
@@ -5990,10 +6028,35 @@ impl AnvilPressApp {
                     let mut row_best_ratio = 0.0_f32;
                     for (idx, page_r, page_resp) in allocated {
                         if scroll_target == Some(idx) {
-                            ui.scroll_to_rect(
-                                page_r.expand2(Vec2::new(0.0, 8.0)),
-                                Some(egui::Align::TOP),
-                            );
+                            let hit_scroll_rect = if self.search_open {
+                                self.search_hits
+                                    .get(self.search_idx)
+                                    .filter(|h| h.page_index == idx)
+                                    .and_then(|h| h.norm_rect)
+                                    .map(|nr| {
+                                        Rect::from_min_max(
+                                            Pos2::new(
+                                                page_r.min.x + nr[0] * page_r.width(),
+                                                page_r.min.y + nr[1] * page_r.height(),
+                                            ),
+                                            Pos2::new(
+                                                page_r.min.x + nr[2] * page_r.width(),
+                                                page_r.min.y + nr[3] * page_r.height(),
+                                            ),
+                                        )
+                                        .expand2(Vec2::new(40.0, 64.0))
+                                    })
+                            } else {
+                                None
+                            };
+                            if let Some(hr) = hit_scroll_rect {
+                                ui.scroll_to_rect(hr, Some(egui::Align::Center));
+                            } else {
+                                ui.scroll_to_rect(
+                                    page_r.expand2(Vec2::new(0.0, 8.0)),
+                                    Some(egui::Align::TOP),
+                                );
+                            }
                         }
                         let ov_top = page_r.min.y.max(viewport_clip.min.y);
                         let ov_bot = page_r.max.y.min(viewport_clip.max.y);
@@ -6058,6 +6121,55 @@ impl AnvilPressApp {
                                     Stroke::new(1.0_f32, pal.border),
                                     egui::StrokeKind::Inside,
                                 );
+                            }
+
+                            // Arama eşleşmeleri için sayfa içi görsel sarı / kehribar vurgulama kutuları (P03 • v1.9.0)
+                            if self.search_open && !self.search_hits.is_empty() {
+                                let clip_r = ui.clip_rect().intersect(page_r);
+                                if clip_r.is_positive() {
+                                    let hp = ui.painter().with_clip_rect(clip_r);
+                                    let mut active_rect: Option<Rect> = None;
+                                    for (hi, hit) in self.search_hits.iter().enumerate() {
+                                        if hit.page_index != idx {
+                                            continue;
+                                        }
+                                        let Some(nr) = hit.norm_rect else {
+                                            continue;
+                                        };
+                                        let hr = Rect::from_min_max(
+                                            Pos2::new(
+                                                page_r.min.x + nr[0] * page_r.width(),
+                                                page_r.min.y + nr[1] * page_r.height(),
+                                            ),
+                                            Pos2::new(
+                                                page_r.min.x + nr[2] * page_r.width(),
+                                                page_r.min.y + nr[3] * page_r.height(),
+                                            ),
+                                        );
+                                        if hi == self.search_idx {
+                                            active_rect = Some(hr);
+                                        } else {
+                                            hp.rect_filled(
+                                                hr,
+                                                CornerRadius::same(2),
+                                                Color32::from_rgba_unmultiplied(253, 224, 71, 105),
+                                            );
+                                        }
+                                    }
+                                    if let Some(ahr) = active_rect {
+                                        hp.rect_filled(
+                                            ahr,
+                                            CornerRadius::same(2),
+                                            Color32::from_rgba_unmultiplied(245, 158, 11, 150),
+                                        );
+                                        hp.rect_stroke(
+                                            ahr,
+                                            CornerRadius::same(2),
+                                            Stroke::new(1.8_f32, Color32::from_rgb(217, 119, 6)),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                    }
+                                }
                             }
 
                             // İşaretlenmiş bekleyen kalıcı karartma kutuları önizlemesi

@@ -148,6 +148,8 @@ pub struct SearchHit {
     pub snippet: String,
     pub occurrence_in_line: usize,
     pub line_occurrences: usize,
+    /// Sayfa içi normalleştirilmiş (`0.0..=1.0`, sol-üst köşe kaynaklı `[x0, y0, x1, y1]`) eşleşme kutusu.
+    pub norm_rect: Option<[f32; 4]>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1751,6 +1753,7 @@ pub fn search_text_in_pages_with_options(
                         snippet: snippet.clone(),
                         occurrence_in_line: occ,
                         line_occurrences: match_count,
+                        norm_rect: None,
                     });
                 }
             }
@@ -1765,19 +1768,619 @@ pub fn search_text_in_pages_with_options(
     }
 }
 
+struct PageSearchMatchRect {
+    norm_rect: [f32; 4],
+    norm_line: String,
+}
+
+fn normalize_chars_with_map(raw: &[char], turkish_exact: bool) -> (Vec<char>, Vec<usize>) {
+    let mut norm = Vec::with_capacity(raw.len());
+    let mut map = Vec::with_capacity(raw.len());
+    let mut i = 0usize;
+    while i < raw.len() {
+        let ch = raw[i];
+        if turkish_exact {
+            match ch {
+                'İ' => {
+                    norm.push('i');
+                    map.push(i);
+                    if raw.get(i + 1) == Some(&'\u{0307}') {
+                        i += 2;
+                        continue;
+                    }
+                }
+                'I' => {
+                    if raw.get(i + 1) == Some(&'\u{0307}') {
+                        norm.push('i');
+                        map.push(i);
+                        i += 2;
+                        continue;
+                    } else {
+                        norm.push('ı');
+                        map.push(i);
+                    }
+                }
+                'ı' => {
+                    norm.push('ı');
+                    map.push(i);
+                }
+                'i' => {
+                    norm.push('i');
+                    map.push(i);
+                    if raw.get(i + 1) == Some(&'\u{0307}') {
+                        i += 2;
+                        continue;
+                    }
+                }
+                'Ş' | 'ş' => {
+                    norm.push('ş');
+                    map.push(i);
+                }
+                'Ğ' | 'ğ' => {
+                    norm.push('ğ');
+                    map.push(i);
+                }
+                'Ç' | 'ç' => {
+                    norm.push('ç');
+                    map.push(i);
+                }
+                'Ö' | 'ö' => {
+                    norm.push('ö');
+                    map.push(i);
+                }
+                'Ü' | 'ü' => {
+                    norm.push('ü');
+                    map.push(i);
+                }
+                '\u{0307}' => {}
+                _ => {
+                    for lc in ch.to_lowercase() {
+                        if lc != '\u{0307}' {
+                            norm.push(lc);
+                            map.push(i);
+                        }
+                    }
+                }
+            }
+        } else {
+            match ch {
+                'İ' | 'I' | 'ı' => {
+                    norm.push('i');
+                    map.push(i);
+                }
+                'Ş' | 'ş' => {
+                    norm.push('s');
+                    map.push(i);
+                }
+                'Ğ' | 'ğ' => {
+                    norm.push('g');
+                    map.push(i);
+                }
+                'Ç' | 'ç' => {
+                    norm.push('c');
+                    map.push(i);
+                }
+                'Ö' | 'ö' => {
+                    norm.push('o');
+                    map.push(i);
+                }
+                'Ü' | 'ü' => {
+                    norm.push('u');
+                    map.push(i);
+                }
+                '\u{0307}' => {}
+                _ => {
+                    for lc in ch.to_lowercase() {
+                        if lc != '\u{0307}' {
+                            norm.push(lc);
+                            map.push(i);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (norm, map)
+}
+
+#[inline]
+fn estimate_char_width_em(ch: char) -> f32 {
+    match ch {
+        ' ' | '\t' => 0.28,
+        '.' | ',' | ':' | ';' | '!' | '|' | '\'' | '`' | 'i' | 'l' | 'ı' | 'I' | 'İ' | 'j'
+        | 't' | 'f' | 'r' => 0.33,
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '1' => 0.38,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' | '—' => 0.74,
+        c if c.is_uppercase() => 0.64,
+        c if c.is_ascii_digit() => 0.56,
+        _ => 0.52,
+    }
+}
+
+fn search_text_span_bbox(
+    total_mat: [f32; 6],
+    font_size: f32,
+    x0_local: f32,
+    x1_local: f32,
+) -> [f32; 4] {
+    let fs = font_size.abs().max(0.5);
+    let y0_local = -0.22 * fs;
+    let y1_local = 0.88 * fs;
+    let corners = [
+        mat_apply(total_mat, x0_local, y0_local),
+        mat_apply(total_mat, x1_local, y0_local),
+        mat_apply(total_mat, x0_local, y1_local),
+        mat_apply(total_mat, x1_local, y1_local),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+    }
+    [min_x, min_y, max_x.max(min_x + 1.0), max_y.max(min_y + 1.0)]
+}
+
+fn decode_text_bytes_for_search(bytes: &[u8], font_enc: Option<&lopdf::Encoding<'_>>) -> String {
+    if let Some(enc) = font_enc {
+        if let Ok(decoded) = Document::decode_text(enc, bytes) {
+            return decoded;
+        }
+    }
+    decode_content_text_bytes(bytes)
+}
+
+fn decode_text_op_for_search(
+    op: &Operation,
+    font_enc: Option<&lopdf::Encoding<'_>>,
+    font_size: f32,
+    horiz_scale: f32,
+) -> (Vec<(char, f32, f32)>, f32) {
+    let fs = font_size.abs().max(0.5);
+    let hs = horiz_scale.clamp(0.1, 10.0);
+    let mut chars_out: Vec<(char, f32, f32)> = Vec::new();
+    let mut cursor_x = 0.0_f32;
+
+    let push_str = |s: &str, out: &mut Vec<(char, f32, f32)>, cx: &mut f32| {
+        for ch in s.chars() {
+            let cw = estimate_char_width_em(ch) * fs * hs;
+            out.push((ch, *cx, *cx + cw));
+            *cx += cw;
+        }
+    };
+
+    match op.operator.as_str() {
+        "Tj" | "'" => {
+            if let Some(bytes) = op.operands.first().and_then(|o| o.as_str().ok()) {
+                let txt = decode_text_bytes_for_search(bytes, font_enc);
+                push_str(&txt, &mut chars_out, &mut cursor_x);
+            }
+        }
+        "\"" => {
+            if let Some(bytes) = op.operands.get(2).and_then(|o| o.as_str().ok()) {
+                let txt = decode_text_bytes_for_search(bytes, font_enc);
+                push_str(&txt, &mut chars_out, &mut cursor_x);
+            }
+        }
+        "TJ" => {
+            if let Some(Object::Array(arr)) = op.operands.first() {
+                for item in arr {
+                    match item {
+                        Object::String(bytes, _) => {
+                            let txt = decode_text_bytes_for_search(bytes, font_enc);
+                            push_str(&txt, &mut chars_out, &mut cursor_x);
+                        }
+                        Object::Real(n) => {
+                            let delta = -(*n as f32 / 1000.0) * fs * hs;
+                            if delta >= fs * 0.22 * hs
+                                && chars_out
+                                    .last()
+                                    .map(|(c, _, _)| !c.is_whitespace())
+                                    .unwrap_or(false)
+                            {
+                                chars_out.push((' ', cursor_x, cursor_x + delta));
+                            }
+                            cursor_x += delta;
+                        }
+                        Object::Integer(n) => {
+                            let delta = -(*n as f32 / 1000.0) * fs * hs;
+                            if delta >= fs * 0.22 * hs
+                                && chars_out
+                                    .last()
+                                    .map(|(c, _, _)| !c.is_whitespace())
+                                    .unwrap_or(false)
+                            {
+                                chars_out.push((' ', cursor_x, cursor_x + delta));
+                            }
+                            cursor_x += delta;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    (chars_out, cursor_x)
+}
+
+fn extract_page_search_hit_rects(
+    doc: &Document,
+    pid: ObjectId,
+    q_chars: &[char],
+    opts: SearchOptions,
+) -> Vec<PageSearchMatchRect> {
+    if q_chars.is_empty() {
+        return Vec::new();
+    }
+    let content_bytes = doc.get_page_content(pid);
+    let Ok(decoded) = Content::decode(&content_bytes) else {
+        return Vec::new();
+    };
+
+    let page_box = get_page_box(doc, pid);
+    let rot = ((get_page_rotation(doc, pid) % 360) + 360) % 360;
+
+    let mut font_encodings: HashMap<Vec<u8>, lopdf::Encoding<'_>> = HashMap::new();
+    if let Ok(fonts) = doc.get_page_fonts(pid) {
+        for (name, dict) in fonts {
+            if let Ok(enc) = dict.get_font_encoding(doc) {
+                font_encodings.insert(name, enc);
+            }
+        }
+    }
+
+    let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut state_stack: Vec<([f32; 6], f32, f32, f32, Option<Vec<u8>>)> = Vec::new();
+    let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let mut font_size: f32 = 12.0;
+    let mut leading: f32 = 14.4;
+    let mut horiz_scale: f32 = 1.0;
+    let mut cur_font: Option<Vec<u8>> = None;
+
+    let mut lines: Vec<(Vec<char>, Vec<[f32; 4]>)> = Vec::new();
+    let mut cur_chars: Vec<char> = Vec::new();
+    let mut cur_boxes: Vec<[f32; 4]> = Vec::new();
+    let mut last_baseline: Option<(f32, f32, f32, f32, f32)> = None; // (end_x, base_y, dir_x, dir_y, eff_fs)
+
+    let flush_line = |cc: &mut Vec<char>,
+                      cb: &mut Vec<[f32; 4]>,
+                      lb: &mut Option<(f32, f32, f32, f32, f32)>,
+                      out: &mut Vec<(Vec<char>, Vec<[f32; 4]>)>| {
+        if !cc.is_empty() {
+            out.push((std::mem::take(cc), std::mem::take(cb)));
+        }
+        *lb = None;
+    };
+
+    for op in &decoded.operations {
+        match op.operator.as_str() {
+            "q" => {
+                state_stack.push((ctm, font_size, leading, horiz_scale, cur_font.clone()));
+            }
+            "Q" => {
+                if let Some((prev_ctm, prev_fs, prev_tl, prev_hs, prev_font)) = state_stack.pop() {
+                    ctm = prev_ctm;
+                    font_size = prev_fs;
+                    leading = prev_tl;
+                    horiz_scale = prev_hs;
+                    cur_font = prev_font;
+                }
+            }
+            "cm" => {
+                if op.operands.len() >= 6 {
+                    if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                        obj_to_f32(&op.operands[0]),
+                        obj_to_f32(&op.operands[1]),
+                        obj_to_f32(&op.operands[2]),
+                        obj_to_f32(&op.operands[3]),
+                        obj_to_f32(&op.operands[4]),
+                        obj_to_f32(&op.operands[5]),
+                    ) {
+                        ctm = mat_mul(ctm, [a, b, c, d, e, f]);
+                    }
+                }
+            }
+            "BT" => {
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                tlm = tm;
+            }
+            "ET" => {
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+            }
+            "Tf" => {
+                if let Some(fname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    cur_font = Some(fname.to_vec());
+                }
+                if let Some(sz) = op.operands.get(1).and_then(obj_to_f32) {
+                    if sz.abs() > 0.05 {
+                        font_size = sz.abs();
+                        if leading <= 0.1 {
+                            leading = font_size * 1.2;
+                        }
+                    }
+                }
+            }
+            "TL" => {
+                if let Some(tl) = op.operands.first().and_then(obj_to_f32) {
+                    leading = tl;
+                }
+            }
+            "Tz" => {
+                if let Some(tz) = op.operands.first().and_then(obj_to_f32) {
+                    if tz.abs() > 1.0 {
+                        horiz_scale = (tz.abs() / 100.0).clamp(0.1, 10.0);
+                    }
+                }
+            }
+            "Tm" => {
+                if op.operands.len() >= 6 {
+                    if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                        obj_to_f32(&op.operands[0]),
+                        obj_to_f32(&op.operands[1]),
+                        obj_to_f32(&op.operands[2]),
+                        obj_to_f32(&op.operands[3]),
+                        obj_to_f32(&op.operands[4]),
+                        obj_to_f32(&op.operands[5]),
+                    ) {
+                        tm = [a, b, c, d, e, f];
+                        tlm = tm;
+                    }
+                }
+            }
+            "Td" => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
+                    {
+                        if ty.abs() > 0.05 {
+                            flush_line(
+                                &mut cur_chars,
+                                &mut cur_boxes,
+                                &mut last_baseline,
+                                &mut lines,
+                            );
+                        }
+                        tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "TD" => {
+                if op.operands.len() >= 2 {
+                    if let (Some(tx), Some(ty)) =
+                        (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
+                    {
+                        if ty.abs() > 0.05 {
+                            flush_line(
+                                &mut cur_chars,
+                                &mut cur_boxes,
+                                &mut last_baseline,
+                                &mut lines,
+                            );
+                        }
+                        leading = -ty;
+                        tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                        tm = tlm;
+                    }
+                }
+            }
+            "T*" => {
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                tm = tlm;
+            }
+            "Tj" | "TJ" | "'" | "\"" => {
+                let is_newline_op = op.operator == "'" || op.operator == "\"";
+                if is_newline_op {
+                    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                    tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                    tm = tlm;
+                }
+                let total_mat = mat_mul(ctm, tm);
+                let font_enc = cur_font.as_ref().and_then(|f| font_encodings.get(f));
+                let (op_chars, adv_x) =
+                    decode_text_op_for_search(op, font_enc, font_size, horiz_scale);
+
+                if !op_chars.is_empty() {
+                    let (orig_x, orig_y) = mat_apply(total_mat, 0.0, 0.0);
+                    let (end_x, end_y) = mat_apply(total_mat, adv_x, 0.0);
+                    let scale_x = total_mat[0].hypot(total_mat[1]).max(0.01);
+                    let scale_y = total_mat[2].hypot(total_mat[3]).max(0.01);
+                    let eff_fs = (font_size.abs().max(0.5) * scale_y).max(2.0);
+                    let dir_x = total_mat[0] / scale_x;
+                    let dir_y = total_mat[1] / scale_x;
+
+                    if let Some((prev_ex, prev_by, prev_dx, prev_dy, prev_efs)) = last_baseline {
+                        let same_dir = (dir_x * prev_dx + dir_y * prev_dy) > 0.96;
+                        let dx = orig_x - prev_ex;
+                        let dy = orig_y - prev_by;
+                        let perp = (-dir_y * dx + dir_x * dy).abs();
+                        let along = dir_x * dx + dir_y * dy;
+                        let tol = prev_efs.max(eff_fs) * 0.45;
+                        if !same_dir || perp > tol || along < -tol {
+                            flush_line(
+                                &mut cur_chars,
+                                &mut cur_boxes,
+                                &mut last_baseline,
+                                &mut lines,
+                            );
+                        } else if along > eff_fs * 0.20
+                            && cur_chars
+                                .last()
+                                .map(|c| !c.is_whitespace())
+                                .unwrap_or(false)
+                        {
+                            let gap_box = [
+                                prev_ex.min(orig_x),
+                                prev_by.min(orig_y),
+                                prev_ex.max(orig_x),
+                                prev_by.max(orig_y) + eff_fs * 0.8,
+                            ];
+                            cur_chars.push(' ');
+                            cur_boxes.push(gap_box);
+                        }
+                    }
+
+                    for (ch, lx0, lx1) in op_chars {
+                        let cb = search_text_span_bbox(total_mat, font_size, lx0, lx1);
+                        cur_chars.push(ch);
+                        cur_boxes.push(cb);
+                    }
+                    last_baseline = Some((end_x, end_y, dir_x, dir_y, eff_fs));
+                }
+
+                tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, adv_x, 0.0]);
+            }
+            _ => {}
+        }
+    }
+    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+
+    let q_len = q_chars.len();
+    let mut out = Vec::new();
+
+    for (raw_chars, char_boxes) in lines {
+        if raw_chars.len() != char_boxes.len() || raw_chars.is_empty() {
+            continue;
+        }
+        let (norm_chars, norm_to_raw) = normalize_chars_with_map(&raw_chars, opts.turkish_exact);
+        if norm_chars.len() < q_len {
+            continue;
+        }
+        let norm_line: String = norm_chars.iter().collect();
+        let mut pos = 0usize;
+        while pos + q_len <= norm_chars.len() {
+            if norm_chars[pos..pos + q_len] == q_chars[..] {
+                let word_ok = if opts.whole_word {
+                    let left_ok = pos == 0 || !is_search_word_char(norm_chars[pos - 1]);
+                    let right_ok = pos + q_len == norm_chars.len()
+                        || !is_search_word_char(norm_chars[pos + q_len]);
+                    left_ok && right_ok
+                } else {
+                    true
+                };
+                if word_ok {
+                    let mut pdf_box = [
+                        f32::INFINITY,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NEG_INFINITY,
+                    ];
+                    for &raw_idx in &norm_to_raw[pos..pos + q_len] {
+                        if let Some(&b) = char_boxes.get(raw_idx) {
+                            pdf_box[0] = pdf_box[0].min(b[0]);
+                            pdf_box[1] = pdf_box[1].min(b[1]);
+                            pdf_box[2] = pdf_box[2].max(b[2]);
+                            pdf_box[3] = pdf_box[3].max(b[3]);
+                        }
+                    }
+                    if pdf_box.iter().all(|v| v.is_finite()) {
+                        let nr = pdf_box_to_norm_rect(page_box, rot, pdf_box);
+                        if nr.iter().all(|v| v.is_finite())
+                            && (nr[2] - nr[0]) > 1e-4
+                            && (nr[3] - nr[1]) > 1e-4
+                        {
+                            out.push(PageSearchMatchRect {
+                                norm_rect: nr,
+                                norm_line: norm_line.clone(),
+                            });
+                        }
+                    }
+                    pos += q_len;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+    }
+
+    out
+}
+
 pub fn search_text_in_bytes_with_options(
     raw: &[u8],
     page_count: usize,
     query: &str,
     opts: SearchOptions,
 ) -> SearchResults {
-    if query.trim().is_empty() {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
         return SearchResults::default();
     }
-    let Ok(texts) = extract_all_pages_text_from_slice(raw, page_count) else {
+    let Ok(doc) = load_lopdf_from_slice(raw) else {
         return SearchResults::default();
     };
-    search_text_in_pages_with_options(&texts, query, opts)
+    let mut texts = Vec::with_capacity(page_count);
+    for idx in 0..page_count {
+        texts.push(doc.extract_text(&[(idx + 1) as u32]).unwrap_or_default());
+    }
+    let mut results = search_text_in_pages_with_options(&texts, trimmed, opts);
+    if results.hits.is_empty() {
+        return results;
+    }
+
+    let Ok(page_ids) = ordered_page_ids(&doc) else {
+        return results;
+    };
+    let norm_q = if opts.turkish_exact {
+        lowercase_turkish_exact(trimmed)
+    } else {
+        fold_turkish(trimmed)
+    };
+    let q_chars: Vec<char> = norm_q.chars().collect();
+    if q_chars.is_empty() {
+        return results;
+    }
+
+    let mut hits_by_page: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (hi, hit) in results.hits.iter().enumerate() {
+        hits_by_page.entry(hit.page_index).or_default().push(hi);
+    }
+
+    for (page_idx, hit_indices) in hits_by_page {
+        let Some(&pid) = page_ids.get(page_idx) else {
+            continue;
+        };
+        let page_rects = extract_page_search_hit_rects(&doc, pid, &q_chars, opts);
+        if page_rects.is_empty() {
+            continue;
+        }
+        if page_rects.len() == hit_indices.len() {
+            for (&hi, pr) in hit_indices.iter().zip(page_rects.iter()) {
+                results.hits[hi].norm_rect = Some(pr.norm_rect);
+            }
+        } else {
+            let mut cursor = 0usize;
+            for &hi in &hit_indices {
+                let norm_snip = if opts.turkish_exact {
+                    lowercase_turkish_exact(results.hits[hi].snippet.trim())
+                } else {
+                    fold_turkish(results.hits[hi].snippet.trim())
+                };
+                let snip_prefix: String = norm_snip.chars().take(24).collect();
+                let found = (cursor..page_rects.len()).find(|&k| {
+                    let nl = page_rects[k].norm_line.trim();
+                    (!norm_snip.is_empty() && (nl.contains(&norm_snip) || norm_snip.contains(nl)))
+                        || (!snip_prefix.is_empty() && nl.contains(&snip_prefix))
+                });
+                if let Some(k) = found {
+                    results.hits[hi].norm_rect = Some(page_rects[k].norm_rect);
+                    cursor = k + 1;
+                }
+            }
+        }
+    }
+
+    results
 }
 
 pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<SearchHit> {

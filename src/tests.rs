@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.8.0");
+    assert_eq!(sys.app_version, "1.9.0");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.8.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.9.0"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -2282,5 +2282,309 @@ end";
         app.perform_redo().unwrap();
         assert_eq!(app.ws.page_count(), 49);
         assert_eq!(app.current_page, 47);
+    }
+}
+
+/// v1.9.0 — Sayfa Üzeri Görsel Sarı Arama Vurgulama Kutuları (P03 • Sayfa 32):
+/// 1) Çok satırlı PDF'te aynı satırda 2 + farklı satırda 1 kez geçen `"3.555"` için 3 isabetin
+///    tamamının `norm_rect: Some([x0, y0, x1, y1])` (0.0..=1.0 içinde, ayrı X ve ayrı Y aralıklarıyla)
+///    üretildiğini doğrular.
+/// 2) Döndürülmüş (`90°`, `180°`, `270°`) sayfalarda vurgulama kutularının hizasını doğrular.
+/// 3) `AnvilPressApp` hem Tek Sayfa hem Çift Sayfa (FacingPages) görünümünde aktif arama eşleşmeleriyle
+///    ve klavye/ileri-geri geçişiyle paniksiz ve yasaklı marka dizgesi olmadan çizilir.
+#[test]
+fn test_v190_visual_pdf_search_highlight_boxes() {
+    use crate::app::{AnvilPressApp, ViewLayout};
+    use crate::pdf_engine::{
+        search_text_in_bytes_with_options, SearchOptions,
+    };
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let build_pdf_with_rotation = |rotate_deg: i64, extra_second_page: bool| -> Vec<u8> {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0.into()]),
+            Operation::new("TL", vec![18.0.into()]),
+            Operation::new("Td", vec![50.0.into(), 760.0.into()]),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal(b"Satir 1: 3.555 TL ve 3.555 TL toplam".to_vec())],
+            ),
+            Operation::new(
+                "'",
+                vec![Object::string_literal(b"Satir 2: Ara baslik metni".to_vec())],
+            ),
+            Operation::new(
+                "'",
+                vec![Object::string_literal(b"Satir 3: Son tutar 3.555 TL".to_vec())],
+            ),
+            Operation::new("ET", vec![]),
+        ];
+        let content_bytes = Content { operations: ops }.encode().unwrap();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let mut p1_dict = dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        };
+        if rotate_deg != 0 {
+            p1_dict.set("Rotate", Object::Integer(rotate_deg));
+        }
+        let p1_id = doc.add_object(p1_dict);
+
+        let mut kids: Vec<Object> = vec![p1_id.into()];
+        if extra_second_page {
+            let ops2 = vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0.into()]),
+                Operation::new("Td", vec![60.0.into(), 720.0.into()]),
+                Operation::new(
+                    "Tj",
+                    vec![Object::string_literal(b"Ikinci sayfa 3.555 kaydi".to_vec())],
+                ),
+                Operation::new("ET", vec![]),
+            ];
+            let c2 = doc.add_object(Stream::new(
+                dictionary! {},
+                Content { operations: ops2 }.encode().unwrap(),
+            ));
+            let p2_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+                "Contents" => c2,
+                "Resources" => res_id,
+            });
+            kids.push(p2_id.into());
+        }
+        let page_count = kids.len() as i64;
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => page_count,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    };
+
+    // 1) Normal (0°) çok satırlı PDF: 3 adet "3.555" eşleşmesi -> 3'ü de geçerli norm_rect!
+    let raw = build_pdf_with_rotation(0, false);
+    let res = search_text_in_bytes_with_options(&raw, 1, "3.555", SearchOptions::default());
+    assert_eq!(res.total_occurrences, 3, "3 adet '3.555' eşleşmesi bulunmalı");
+    assert_eq!(res.hits.len(), 3);
+
+    let rects: Vec<[f32; 4]> = res
+        .hits
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let nr = h
+                .norm_rect
+                .unwrap_or_else(|| panic!("Eşleşme #{} için norm_rect Some olmalı!", i));
+            for (ci, &v) in nr.iter().enumerate() {
+                assert!(
+                    v.is_finite() && (0.0..=1.0).contains(&v),
+                    "Eşleşme #{} coord[{}]={} [0..=1] aralığında olmalı",
+                    i,
+                    ci,
+                    v
+                );
+            }
+            assert!(nr[2] > nr[0], "Eşleşme #{} x1 > x0 olmalı: {:?}", i, nr);
+            assert!(nr[3] > nr[1], "Eşleşme #{} y1 > y0 olmalı: {:?}", i, nr);
+            nr
+        })
+        .collect();
+
+    // Aynı satırdaki 1. ve 2. eşleşmenin X aralıkları belirgin biçimde ayrık, Y aralıkları aynı olmalı
+    assert!(
+        rects[0][2] < rects[1][0],
+        "Aynı satırdaki iki eşleşme ayrık X aralıklarına sahip olmalı: r0={:?}, r1={:?}",
+        rects[0],
+        rects[1]
+    );
+    assert!(
+        (rects[0][1] - rects[1][1]).abs() < 0.005,
+        "Aynı satırdaki iki eşleşme aynı Y bandında olmalı: r0={:?}, r1={:?}",
+        rects[0],
+        rects[1]
+    );
+    // 3. satırdaki 3. eşleşme, 1. satırdaki eşleşmelerden aşağıda (daha büyük Y) olmalı
+    assert!(
+        rects[2][1] > rects[0][3],
+        "Farklı satırdaki eşleşme ayrık Y aralığında olmalı: r0={:?}, r2={:?}",
+        rects[0],
+        rects[2]
+    );
+
+    // 2) Döndürülmüş sayfalar (90°, 180°, 270°): tüm kutular geçerli [0..=1] ve yönelime uygun olmalı
+    for rot in [90_i64, 180, 270] {
+        let r_pdf = build_pdf_with_rotation(rot, false);
+        let r_res = search_text_in_bytes_with_options(&r_pdf, 1, "3.555", SearchOptions::default());
+        assert_eq!(r_res.hits.len(), 3, "Rotate={} için 3 eşleşme bulunmalı", rot);
+        let r0 = r_res.hits[0].norm_rect.expect("rot hit 0 norm_rect");
+        let r1 = r_res.hits[1].norm_rect.expect("rot hit 1 norm_rect");
+        let r2 = r_res.hits[2].norm_rect.expect("rot hit 2 norm_rect");
+        for nr in [r0, r1, r2] {
+            assert!(nr.iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v)));
+            assert!(nr[2] > nr[0] && nr[3] > nr[1]);
+        }
+        // 90° ve 270° döndürülmüş sayfalarda aynı satır dikey eksene, farklı satır yatay eksene döner!
+        if rot == 90 || rot == 270 {
+            assert!(
+                (r0[0] - r1[0]).abs() < 0.005 && (r0[1] - r1[1]).abs() > 0.02,
+                "Rotate={} aynı satır eşleşmeleri dikey eksende ayrılmalı: r0={:?}, r1={:?}",
+                rot,
+                r0,
+                r1
+            );
+            assert!(
+                (r2[0] - r0[0]).abs() > 0.02,
+                "Rotate={} farklı satır eşleşmeleri yatay eksende ayrılmalı: r0={:?}, r2={:?}",
+                rot,
+                r0,
+                r2
+            );
+        } else {
+            // 180°: 1. satırdaki ikinci eşleşme sola (daha küçük X), 3. satır yukarı (daha küçük Y) gider
+            assert!(r1[2] < r0[0], "Rotate=180 r1 solda olmalı: r0={:?}, r1={:?}", r0, r1);
+            assert!(r2[3] < r0[1], "Rotate=180 r2 yukarıda olmalı: r0={:?}, r2={:?}", r0, r2);
+        }
+    }
+
+    // 3) Headless AnvilPressApp: Tek Sayfa + Çift Sayfa (FacingPages) + Next/Prev + yasaklı dizge kontrolü
+    let raw_2p = build_pdf_with_rotation(0, true);
+    let res_2p = search_text_in_bytes_with_options(&raw_2p, 2, "3.555", SearchOptions::default());
+    assert_eq!(res_2p.hits.len(), 4);
+    assert!(res_2p.hits.iter().all(|h| h.norm_rect.is_some()));
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(raw_2p, None).unwrap();
+    app.search_open = true;
+    app.search_query = "3.555".to_string();
+    app.search_total_occurrences = res_2p.total_occurrences;
+    app.search_matching_lines = res_2p.matching_lines;
+    app.search_hits = res_2p.hits;
+    app.search_idx = 0;
+
+    // Tek Sayfa görünümünde çiz + Next/Prev geçişlerini test et
+    app.view_layout = ViewLayout::SingleContinuous;
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    app.navigate_search_hit(1);
+    assert_eq!(app.search_idx, 1);
+    assert_eq!(app.current_page, 0);
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+
+    // 4. eşleşmeye (Sayfa 2, idx=1) atla
+    app.navigate_search_hit(2);
+    assert_eq!(app.search_idx, 3);
+    assert_eq!(app.current_page, 1);
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+
+    // Önceki eşleşmeye geri dön
+    app.navigate_search_hit(-1);
+    assert_eq!(app.search_idx, 2);
+    assert_eq!(app.current_page, 0);
+
+    // Çift Sayfa (Two-Page Spread / FacingPages) görünümünde paniksiz çiz
+    app.view_layout = ViewLayout::FacingPages;
+    run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    app.navigate_search_hit(1);
+    assert_eq!(app.search_idx, 3);
+    assert_eq!(app.current_page, 1);
+    let out = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1340.0, 820.0))),
+            ..Default::default()
+        },
+        |c| app.render_frame(c),
+    );
+    let _ = ctx.tessellate(out.shapes.clone(), out.pixels_per_point);
+
+    // Hem sarı hem kehribar arama vurgusu + yasaklı marka dizgesi kontrolü
+    let yellow_fill = Color32::from_rgba_unmultiplied(253, 224, 71, 105);
+    let active_fill = Color32::from_rgba_unmultiplied(245, 158, 11, 150);
+    let mut saw_yellow = false;
+    let mut saw_active = false;
+    let mut rendered_text = String::new();
+    fn scan_shape(
+        shape: &egui::epaint::Shape,
+        yellow_fill: Color32,
+        active_fill: Color32,
+        saw_yellow: &mut bool,
+        saw_active: &mut bool,
+        rendered_text: &mut String,
+    ) {
+        match shape {
+            egui::epaint::Shape::Rect(rs) => {
+                if rs.fill == yellow_fill {
+                    *saw_yellow = true;
+                }
+                if rs.fill == active_fill {
+                    *saw_active = true;
+                }
+            }
+            egui::epaint::Shape::Text(ts) => {
+                rendered_text.push_str(ts.galley.text());
+                rendered_text.push('\n');
+            }
+            egui::epaint::Shape::Vec(list) => {
+                for s in list {
+                    scan_shape(s, yellow_fill, active_fill, saw_yellow, saw_active, rendered_text);
+                }
+            }
+            _ => {}
+        }
+    }
+    for clipped in &out.shapes {
+        scan_shape(
+            &clipped.shape,
+            yellow_fill,
+            active_fill,
+            &mut saw_yellow,
+            &mut saw_active,
+            &mut rendered_text,
+        );
+    }
+    assert!(
+        saw_yellow,
+        "Sayfa tuvalinde pasif eşleşmeler için sarı vurgu kutusu çizilmeli!"
+    );
+    assert!(
+        saw_active,
+        "Sayfa tuvalinde aktif eşleşme için kehribar-turuncu vurgu kutusu çizilmeli!"
+    );
+
+    let forbidden = ["Anvil Office Suite", "MS Word", "MS Excel", "MS Office", "Tugbay"];
+    for bad in forbidden {
+        assert!(
+            !rendered_text.contains(bad),
+            "Yasaklı marka dizgesi kullanıcı arayüzünde görünmemeli: {}",
+            bad
+        );
     }
 }
