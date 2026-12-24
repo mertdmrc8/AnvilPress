@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.9.2");
+    assert_eq!(sys.app_version, "1.9.3");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.9.2"));
+    assert!(md_with_sys.contains("AnvilPress v1.9.3"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -3574,5 +3574,714 @@ fn test_v192_round6_security_converter_merge_compress_and_csv() {
         let p_a = dir.path().join("Bolum.pdf");
         let p_b = dir.path().join("bolum.PDF");
         assert!(split_pdf_at_page_to_files(&two_p, 2, &p_a, &p_b).is_err());
+    }
+}
+
+/// v1.9.3 — Round-7 Audit 18 Düzeltme Kapsamlı Regresyon Testi
+#[test]
+fn round7_audit_18_fixes_regression() {
+    use crate::pdf_engine::{
+        apply_true_redaction_to_slice_ex, embed_signature_or_stamp_in_slice,
+        extract_embedded_images_from_slice, extract_form_fields_from_slice,
+        extract_outlines_from_slice, fill_form_in_slice, read_pdf_bookmarks_from_slice,
+        render_stamp_png, resolve_base_colorspace_stride, update_or_scrub_pdf_metadata_in_slice,
+        write_pdf_bookmarks_to_slice, PdfBookmarkItem, RedactionRect, StampPlacement,
+    };
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── [P0 #1] `win_chrome::open_url` çok baytlı UTF-8 panik koruması ───
+    for bad in [
+        "şşşşşşşş",
+        "ğğğğ://ornek.com",
+        "😀😀😀😀",
+        "a😀😀😀😀",
+        "aaaşşşşşş",
+        "file:///C:/şğüöç.txt",
+        "http://ornek\n.com",
+    ] {
+        assert!(
+            crate::win_chrome::open_url(bad).is_err(),
+            "Geçersiz/UTF-8 URL paniklemeden Err dönmeli: {:?}",
+            bad
+        );
+    }
+
+    // ─── [P0 #2] True Redaction gömülü Image XObject piksel sıfırlama + paylaşım güvenliği ───
+    {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        // 40x40 saf kırmızı (255, 0, 0) gömülü görsel (iki sayfa arasında paylaşılıyor!)
+        let (iw, ih) = (40u32, 40u32);
+        let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+        for _ in 0..(iw * ih) {
+            rgb.extend_from_slice(&[255, 0, 0]);
+        }
+        let mut img_st = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => iw as i64,
+                "Height" => ih as i64,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            rgb,
+        );
+        let _ = img_st.compress();
+        let shared_img_id = doc.add_object(img_st);
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! { "Im1" => Object::Reference(shared_img_id) },
+        });
+        let draw_ops = Content {
+            operations: vec![
+                Operation::new("q", vec![]),
+                Operation::new(
+                    "cm",
+                    vec![
+                        200.0_f32.into(),
+                        0.0_f32.into(),
+                        0.0_f32.into(),
+                        200.0_f32.into(),
+                        100.0_f32.into(),
+                        400.0_f32.into(),
+                    ],
+                ),
+                Operation::new("Do", vec![Object::Name(b"Im1".to_vec())]),
+                Operation::new("Q", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let c1 = doc.add_object(Stream::new(dictionary! {}, draw_ops.clone()));
+        let c2 = doc.add_object(Stream::new(dictionary! {}, draw_ops));
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => res_id,
+            "Contents" => c1,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => res_id,
+            "Contents" => c2,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        // Sayfa 1'de görselin sol yarısını ([100..200, 400..600] -> norm x: 100/600..200/600, y: 200/800..400/800) karart
+        let red_rect = RedactionRect {
+            page_index: 0,
+            norm_rect: [100.0 / 600.0, 200.0 / 800.0, 200.0 / 600.0, 400.0 / 800.0],
+        };
+        let (redacted_bytes, _rep) =
+            apply_true_redaction_to_slice_ex(&raw, &[red_rect], &[], false, false, false).unwrap();
+
+        let ext_dir = dir.path().join("redacted_imgs");
+        let extracted = extract_embedded_images_from_slice(&redacted_bytes, &ext_dir).unwrap();
+        assert_eq!(extracted.len(), 2, "Sayfa 1 klonlanmış, Sayfa 2 orijinal görsel ayrı olmalı!");
+        let p1_img = image::open(&extracted[0].file_path).unwrap().to_rgb8();
+        let p2_img = image::open(&extracted[1].file_path).unwrap().to_rgb8();
+        // Sayfa 1 sol taraf (px=5, py=20) kalıcı siyah (0,0,0), sağ taraf (px=35, py=20) kırmızı korunmalı
+        assert_eq!(
+            p1_img.get_pixel(5, 20).0,
+            [0, 0, 0],
+            "Karartılan gömülü görsel pikselleri kalıcı sıfırlanmalı!"
+        );
+        assert_eq!(
+            p1_img.get_pixel(35, 20).0,
+            [255, 0, 0],
+            "Karartılmayan görsel pikselleri korunmalı!"
+        );
+        // Paylaşılan Sayfa 2 görseli bozulmamalı
+        assert_eq!(
+            p2_img.get_pixel(5, 20).0,
+            [255, 0, 0],
+            "Diğer sayfadaki paylaşılan görsel bozulmamalı!"
+        );
+    }
+
+    // ─── [P0 #3] Çapraz-op bölünmüş metin + Tc/Tw + AcroForm /V + XMP /Metadata temizliği ───
+    {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let content_ops = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0_f32.into()]),
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 700.into()]),
+                // Bölünmüş TC Kimlik (2 ayrı Tj operatörü)
+                Operation::new("Tj", vec![Object::string_literal("TC: 12345")]),
+                Operation::new("Tj", vec![Object::string_literal("678901")]),
+                // Tc/Tw ile geniş aralıklı manuel karartma metni
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 600.into()]),
+                Operation::new("Tc", vec![15.0_f32.into()]),
+                Operation::new("Tw", vec![30.0_f32.into()]),
+                Operation::new("Tj", vec![Object::string_literal("A B C D E")]),
+                Operation::new("ET", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_ops));
+        let widget_rect_id = doc.add_object(Object::Array(vec![
+            50.into(),
+            500.into(),
+            200.into(),
+            530.into(),
+        ]));
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("SecretField"),
+            "V" => Object::string_literal("GIZLI_FORM_DEGERI"),
+            "Rect" => Object::Reference(widget_rect_id),
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content_id,
+            "Annots" => vec![Object::Reference(widget_id)],
+            "PieceInfo" => dictionary! { "App" => dictionary! { "Private" => Object::string_literal("LEAK") } },
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let xmp_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+            b"<x:xmpmeta><dc:creator>GIZLI_YAZAR_XMP</dc:creator></x:xmpmeta>".to_vec(),
+        ));
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("GIZLI_BASLIK"),
+            "Author" => Object::string_literal("GIZLI_YAZAR"),
+            "Producer" => Object::string_literal("GIZLI_URETICI"),
+        });
+        let acro_id = doc.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(widget_id)],
+        });
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "Metadata" => Object::Reference(xmp_id),
+            "AcroForm" => Object::Reference(acro_id),
+            "PieceInfo" => dictionary! { "Vendor" => Object::string_literal("LEAK") },
+        });
+        doc.trailer.set("Root", cat_id);
+        doc.trailer.set("Info", info_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        // Manuel karartma:
+        // 1) Tc/Tw yüzünden x~230'a uzanan "A B C D E" sağ ucuna kutu koy ([200..260, 590..620])
+        // 2) Widget (/Rect [50, 500, 200, 530]) üzerine kutu koy
+        let rects = vec![
+            RedactionRect {
+                page_index: 0,
+                norm_rect: [200.0 / 600.0, (800.0 - 620.0) / 800.0, 260.0 / 600.0, (800.0 - 590.0) / 800.0],
+            },
+            RedactionRect {
+                page_index: 0,
+                norm_rect: [55.0 / 600.0, (800.0 - 525.0) / 800.0, 195.0 / 600.0, (800.0 - 505.0) / 800.0],
+            },
+        ];
+        let (out, rep) =
+            apply_true_redaction_to_slice_ex(&raw, &rects, &[], true, false, true).unwrap();
+        assert!(rep.text_ops_removed >= 3);
+
+        let out_str = String::from_utf8_lossy(&out);
+        assert!(
+            !out_str.contains("12345") && !out_str.contains("678901"),
+            "Çapraz-op bölünmüş TC Kimlik tamamen silinmeli!"
+        );
+        assert!(
+            !out_str.contains("A B C D E"),
+            "Tc/Tw ile genişleyen metin kutusu yakalanıp silinmeli!"
+        );
+        assert!(
+            !out_str.contains("GIZLI_FORM_DEGERI"),
+            "Karartılan AcroForm widget'ı /AcroForm /Fields'tan temizlenip prune edilmeli!"
+        );
+        assert!(
+            !out_str.contains("GIZLI_YAZAR_XMP") && !out_str.contains("GIZLI_BASLIK"),
+            "scrub_metadata==true iken tüm /Info, XMP /Metadata ve /PieceInfo temizlenmeli!"
+        );
+        let out_doc = Document::load_mem(&out).unwrap();
+        assert!(out_doc.trailer.get(b"Info").is_err());
+        let root_id = out_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let cat = out_doc.get_object(root_id).unwrap().as_dict().unwrap();
+        assert!(!cat.has(b"Metadata") && !cat.has(b"PieceInfo") && !cat.has(b"AcroForm"));
+    }
+
+    // ─── [P0 #4 & P1 #8] AcroForm flatten `/Ch` & `/Sig` koruması + `/Rotate 90` `/AP /N` ───
+    {
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        // `/Sig` widget için hazır `/AP /N` Form XObject
+        let sig_ap_bytes = Content {
+            operations: vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 10.0_f32.into()]),
+                Operation::new("Td", vec![2.0_f32.into(), 4.0_f32.into()]),
+                Operation::new("Tj", vec![Object::string_literal("IMZA_GORUNUMU")]),
+                Operation::new("ET", vec![]),
+            ],
+        }
+        .encode()
+        .unwrap();
+        let sig_ap_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "FormType" => 1,
+                "BBox" => vec![0.into(), 0.into(), 120.into(), 30.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            },
+            sig_ap_bytes,
+        ));
+        let tx_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("AdSoyad"),
+            "V" => Object::string_literal(""),
+            "Rect" => vec![50.into(), 600.into(), 80.into(), 720.into()],
+        });
+        // `/AP /N` olmayan `/Ch` açılır liste
+        let ch_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Ch",
+            "T" => Object::string_literal("Sehir"),
+            "V" => Object::string_literal("Ankara"),
+            "Rect" => vec![100.into(), 400.into(), 260.into(), 424.into()],
+        });
+        let sig_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Sig",
+            "T" => Object::string_literal("OnayImza"),
+            "Rect" => vec![100.into(), 300.into(), 220.into(), 330.into()],
+            "AP" => dictionary! { "N" => Object::Reference(sig_ap_id) },
+        });
+        let c_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Rotate" => 90,
+            "Contents" => c_id,
+            "Annots" => vec![
+                Object::Reference(tx_id),
+                Object::Reference(ch_id),
+                Object::Reference(sig_id),
+            ],
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let acro_id = doc.add_object(dictionary! {
+            "Fields" => vec![
+                Object::Reference(tx_id),
+                Object::Reference(ch_id),
+                Object::Reference(sig_id),
+            ],
+        });
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => Object::Reference(acro_id),
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        let mut fields = extract_form_fields_from_slice(&raw).unwrap();
+        assert_eq!(fields.len(), 1);
+        fields[0].value = "Ali Veli".to_string();
+
+        // Non-flattened: `/Rotate 90` üzerinde `/AP /N` `Tm` ile dikey dönüş matrisi içermeli
+        let filled_editable = fill_form_in_slice(&raw, &fields, false).unwrap();
+        let ed_doc = Document::load_mem(&filled_editable).unwrap();
+        let tx_dict = ed_doc.get_object(tx_id).unwrap().as_dict().unwrap();
+        let ap_dict = tx_dict.get(b"AP").unwrap().as_dict().unwrap();
+        let ap_n_id = ap_dict.get(b"N").unwrap().as_reference().unwrap();
+        let ap_n_stream = ed_doc.get_object(ap_n_id).unwrap().as_stream().unwrap();
+        let ap_ops = Content::decode(&ap_n_stream.decompressed_content().unwrap())
+            .unwrap()
+            .operations;
+        assert!(
+            ap_ops.iter().any(|op| op.operator == "Tm"),
+            "Döndürülmüş sayfadaki /AP /N akışı dik yönlendirme için Tm matrisi kullanmalı!"
+        );
+
+        // Flattened: `/Ch` ("Ankara") ve `/Sig` (`IMZA_GORUNUMU` Form XObject) korunmalı!
+        let flattened = fill_form_in_slice(&raw, &fields, true).unwrap();
+        let flat_doc = Document::load_mem(&flattened).unwrap();
+        let flat_text = flat_doc.extract_text(&[1]).unwrap_or_default();
+        assert!(
+            flat_text.contains("Ankara"),
+            "AcroForm düzleştirmede /Ch açılır liste metni korunmalı, gelen: {:?}",
+            flat_text
+        );
+        let has_sig_ap = flat_doc.objects.values().any(|obj| {
+            obj.as_stream()
+                .ok()
+                .and_then(|s| s.decompressed_content().ok())
+                .map(|b| String::from_utf8_lossy(&b).contains("IMZA_GORUNUMU"))
+                .unwrap_or(false)
+        });
+        assert!(
+            has_sig_ap,
+            "AcroForm düzleştirmede /Sig widget /AP /N görünümü XObject olarak korunmalı!"
+        );
+    }
+
+    // ─── [P1 #6 & #7] Yapışkan Not & İmza Zaman Damgası `/Rotate` + non-zero `/CropBox` ───
+    {
+        for rot in [90, 180, 270] {
+            let sample = create_sample_pdf(&["Dondurulmus"]).unwrap();
+            let mut ws = PdfWorkspace::default();
+            ws.open_bytes(sample, None).unwrap();
+            ws.rotate_pages(&[0], rot).unwrap();
+            ws.add_sticky_note(0, [0.22, 0.35], "Döndürülmüş Not").unwrap();
+            let notes = ws.list_page_notes(0);
+            assert_eq!(notes.len(), 1);
+            assert!(
+                (notes[0].norm_pos[0] - 0.22).abs() < 0.05
+                    && (notes[0].norm_pos[1] - 0.35).abs() < 0.05,
+                "/Rotate {} üzerinde yapışkan not konumu hizalı olmalı: {:?}",
+                rot,
+                notes[0].norm_pos
+            );
+        }
+
+        // Non-zero `/CropBox [100, 100, 500, 700]` + `/Rotate 90` üzerinde zaman damgası CropBox içinde olmalı
+        let sample = create_sample_pdf(&["Damga"]).unwrap();
+        let mut doc = Document::load_mem(&sample).unwrap();
+        let pid = *doc.get_pages().values().next().unwrap();
+        {
+            let pdict = doc.get_object_mut(pid).unwrap().as_dict_mut().unwrap();
+            pdict.set(
+                "CropBox",
+                vec![100.into(), 100.into(), 500.into(), 700.into()],
+            );
+            pdict.set("Rotate", 90);
+        }
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+        let stamp_png = render_stamp_png("ONAY", [22, 163, 74], "").unwrap();
+        let stamped = embed_signature_or_stamp_in_slice(
+            &raw,
+            0,
+            &stamp_png,
+            StampPlacement::BottomRight,
+            0.25,
+            Some("Imzalandi: 2026"),
+        )
+        .unwrap();
+        let st_doc = Document::load_mem(&stamped).unwrap();
+        let st_pid = *st_doc.get_pages().values().next().unwrap();
+        let ops = Content::decode(&st_doc.get_page_content(st_pid))
+            .unwrap()
+            .operations;
+        let tm_op = ops
+            .iter()
+            .rev()
+            .find(|op| op.operator == "Tm")
+            .expect("Zaman damgası Tm matrisi içermeli");
+        let tx = match tm_op.operands[4] {
+            Object::Real(f) => f as f32,
+            Object::Integer(i) => i as f32,
+            _ => 0.0,
+        };
+        let ty = match tm_op.operands[5] {
+            Object::Real(f) => f as f32,
+            Object::Integer(i) => i as f32,
+            _ => 0.0,
+        };
+        assert!(
+            (100.0..=500.0).contains(&tx) && (100.0..=700.0).contains(&ty),
+            "Zaman damgası CropBox [100..500, 100..700] içinde olmalı, gelen: ({}, {})",
+            tx,
+            ty
+        );
+    }
+
+    // ─── [P1 #9] `delete_pages` /Outlines yeniden eşleme, /AcroForm, /StructTreeRoot & /PageLabels temizliği ───
+    {
+        let raw3 = create_sample_pdf(&["Sayfa1", "SilinecekGizliMetin", "Sayfa3"]).unwrap();
+        let with_bm = write_pdf_bookmarks_to_slice(
+            &raw3,
+            &[
+                PdfBookmarkItem { title: "BM1".into(), page_index: 0, level: 0 },
+                PdfBookmarkItem { title: "BM2_Sil".into(), page_index: 1, level: 0 },
+                PdfBookmarkItem { title: "BM3".into(), page_index: 2, level: 0 },
+            ],
+        )
+        .unwrap();
+        let mut doc = Document::load_mem(&with_bm).unwrap();
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let st_id = doc.add_object(dictionary! { "Type" => "StructTreeRoot" });
+        let pl_id = doc.add_object(dictionary! { "Nums" => vec![0.into(), dictionary! { "S" => "D" }.into()] });
+        {
+            let cat = doc.get_object_mut(root_id).unwrap().as_dict_mut().unwrap();
+            cat.set("StructTreeRoot", Object::Reference(st_id));
+            cat.set("PageLabels", Object::Reference(pl_id));
+        }
+        let mut raw_prep = Vec::new();
+        doc.save_to(&mut raw_prep).unwrap();
+
+        let mut ws = PdfWorkspace::default();
+        ws.open_bytes(raw_prep, None).unwrap();
+        ws.selected_page = 2;
+        ws.delete_pages(&[1]).unwrap();
+        assert_eq!(ws.page_count(), 2);
+        assert!(ws.selected_page < ws.page_count());
+
+        let after_bytes = ws.bytes.as_ref().unwrap().as_slice();
+        let bms = read_pdf_bookmarks_from_slice(after_bytes).unwrap();
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].title, "BM1");
+        assert_eq!(bms[0].page_index, 0);
+        assert_eq!(bms[1].title, "BM3");
+        assert_eq!(bms[1].page_index, 1);
+
+        let after_doc = Document::load_mem(after_bytes).unwrap();
+        let r_id = after_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let cat = after_doc.get_object(r_id).unwrap().as_dict().unwrap();
+        assert!(!cat.has(b"StructTreeRoot") && !cat.has(b"PageLabels"));
+    }
+
+    // ─── [P1 #12] Metadata editörü eski XMP `/Catalog /Metadata` akışını temizler ───
+    {
+        let raw = create_sample_pdf(&["Meta"]).unwrap();
+        let mut doc = Document::load_mem(&raw).unwrap();
+        let xmp_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+            b"<x:xmpmeta><dc:title>ESKI_XMP_BASLIK</dc:title></x:xmpmeta>".to_vec(),
+        ));
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Metadata", Object::Reference(xmp_id));
+        let mut with_xmp = Vec::new();
+        doc.save_to(&mut with_xmp).unwrap();
+
+        let updated = update_or_scrub_pdf_metadata_in_slice(
+            &with_xmp,
+            "Yeni Baslik",
+            "Yeni Yazar",
+            "",
+            "",
+            false,
+        )
+        .unwrap();
+        let upd_doc = Document::load_mem(&updated).unwrap();
+        let r_id = upd_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        assert!(
+            !upd_doc.get_object(r_id).unwrap().as_dict().unwrap().has(b"Metadata"),
+            "Metadata güncellemesi eski XMP /Metadata akışını kaldırmalı!"
+        );
+        assert!(!String::from_utf8_lossy(&updated).contains("ESKI_XMP_BASLIK"));
+    }
+
+    // ─── [P1 #14] `resolve_base_colorspace_stride` dizi renk uzayları ───
+    {
+        let doc = Document::with_version("1.4");
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"DeviceGray".to_vec())])),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"G".to_vec())])),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(
+                &doc,
+                &Object::Array(vec![Object::Name(b"Separation".to_vec()), Object::Name(b"All".to_vec())])
+            ),
+            Some(1)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"DeviceRGB".to_vec())])),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"RGB".to_vec())])),
+            Some(3)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"DeviceCMYK".to_vec())])),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(&doc, &Object::Array(vec![Object::Name(b"CMYK".to_vec())])),
+            Some(4)
+        );
+        assert_eq!(
+            resolve_base_colorspace_stride(
+                &doc,
+                &Object::Array(vec![Object::Name(b"DeviceN".to_vec())])
+            ),
+            None
+        );
+    }
+
+    // ─── [P2 #17] İsimli hedefler (`/Catalog /Dests` & `/Catalog /Names /Dests`) ───
+    {
+        let raw = create_sample_pdf(&["P1", "P2", "P3"]).unwrap();
+        let mut doc = Document::load_mem(&raw).unwrap();
+        let pids: Vec<_> = doc.get_pages().values().copied().collect();
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+
+        let dests_dict_id = doc.add_object(dictionary! {
+            "chap2" => vec![Object::Reference(pids[1]), Object::Name(b"Fit".to_vec())],
+        });
+        let dest_leaf_id = doc.add_object(dictionary! {
+            "Limits" => vec![Object::string_literal("sec3"), Object::string_literal("sec3")],
+            "Names" => vec![
+                Object::string_literal("sec3"),
+                dictionary! {
+                    "D" => vec![Object::Reference(pids[2]), Object::Name(b"Fit".to_vec())],
+                }
+                .into(),
+            ],
+        });
+        let names_dests_root = doc.add_object(dictionary! {
+            "Kids" => vec![Object::Reference(dest_leaf_id)],
+        });
+        let names_id = doc.add_object(dictionary! {
+            "Dests" => Object::Reference(names_dests_root),
+        });
+        let outlines_id = doc.new_object_id();
+        let item1_id = doc.new_object_id();
+        let item2_id = doc.new_object_id();
+        doc.objects.insert(
+            item1_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Named Dict Target"),
+                "Parent" => outlines_id,
+                "Next" => item2_id,
+                "Dest" => Object::Name(b"chap2".to_vec()),
+            }),
+        );
+        doc.objects.insert(
+            item2_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal("Name Tree Target"),
+                "Parent" => outlines_id,
+                "Prev" => item1_id,
+                "Dest" => Object::string_literal("sec3"),
+            }),
+        );
+        doc.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => item1_id,
+                "Last" => item2_id,
+                "Count" => 2,
+            }),
+        );
+        {
+            let cat = doc.get_object_mut(root_id).unwrap().as_dict_mut().unwrap();
+            cat.set("Dests", Object::Reference(dests_dict_id));
+            cat.set("Names", Object::Reference(names_id));
+            cat.set("Outlines", Object::Reference(outlines_id));
+        }
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+
+        let outlines = extract_outlines_from_slice(&out);
+        assert_eq!(outlines.len(), 2);
+        assert_eq!(outlines[0].page_index, 1);
+        assert_eq!(outlines[1].page_index, 2);
+        let bms = read_pdf_bookmarks_from_slice(&out).unwrap();
+        assert_eq!(bms.len(), 2);
+        assert_eq!(bms[0].page_index, 1);
+        assert_eq!(bms[1].page_index, 2);
+    }
+
+    // ─── [P1 #10, #11, #13] App dirty-open guard, redaction clear, save_to sync & compare release ───
+    {
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        let sample = create_sample_pdf(&["S1", "S2"]).unwrap();
+        app.ws.open_bytes(sample.clone(), None).unwrap();
+        app.redaction_state.rects.push(RedactionRect {
+            page_index: 0,
+            norm_rect: [0.1, 0.1, 0.4, 0.3],
+        });
+        let saved_red = dir.path().join("red_saved.pdf");
+        app.apply_true_redaction_and_save(saved_red.clone()).unwrap();
+        assert!(!app.ws.dirty);
+        assert_eq!(app.ws.source_path.as_deref(), Some(saved_red.as_path()));
+
+        // Değişiklik varken başka PDF açma isteği onay diyaloğunu açmalı (sessizce ezmemeli!)
+        app.ws.dirty = true;
+        let other_pdf = dir.path().join("other.pdf");
+        std::fs::write(&other_pdf, &sample).unwrap();
+        app.request_open_pdf_async(other_pdf.clone());
+        assert!(app.confirm_close_open);
+        assert_eq!(
+            app.pending_dirty_action,
+            Some(crate::app::PendingDirtyAction::OpenPdfPath(other_pdf))
+        );
+
+        // CompareState::close_and_release tüm PDF tamponlarını serbest bırakıp req_id'yi artırmalı
+        app.compare_state.open = true;
+        app.compare_state.bytes_a = Some(Arc::new(sample.clone()));
+        app.compare_state.bytes_b = Some(Arc::new(sample));
+        app.compare_state.rendering_page = true;
+        let prev_req = app.compare_state.req_id;
+        app.compare_state.close_and_release();
+        assert!(!app.compare_state.open);
+        assert!(!app.compare_state.rendering_page);
+        assert!(app.compare_state.bytes_a.is_none());
+        assert!(app.compare_state.bytes_b.is_none());
+        assert_ne!(app.compare_state.req_id, prev_req);
     }
 }

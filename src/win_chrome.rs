@@ -767,9 +767,10 @@ mod imp {
 
     pub fn open_url(url: &str) -> Result<(), String> {
         let trimmed = url.trim();
-        let valid_scheme = (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
-            || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"));
-        if !valid_scheme || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        let b = trimmed.as_bytes();
+        let valid_scheme = (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+            || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"));
+        if !valid_scheme || b.iter().any(|&c| c < 0x20 || c == 0x7F) {
             return Err("Yalnızca geçerli http:// veya https:// bağlantıları açılabilir.".to_string());
         }
         let op = to_wide("open");
@@ -850,9 +851,10 @@ mod imp {
     pub fn open_file_default(_: &Path) {}
     pub fn open_url(url: &str) -> Result<(), String> {
         let trimmed = url.trim();
-        let valid_scheme = (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
-            || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"));
-        if !valid_scheme || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        let b = trimmed.as_bytes();
+        let valid_scheme = (b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"https://"))
+            || (b.len() >= 7 && b[..7].eq_ignore_ascii_case(b"http://"));
+        if !valid_scheme || b.iter().any(|&c| c < 0x20 || c == 0x7F) {
             return Err("Yalnızca geçerli http:// veya https:// bağlantıları açılabilir.".to_string());
         }
         Ok(())

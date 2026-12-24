@@ -22,12 +22,13 @@ use crate::pdf_engine::{
     apply_image_transforms_bytes, apply_page_or_bates_numbering_to_slice,
     apply_true_redaction_to_slice_ex, apply_watermark_and_headers_to_slice,
     auto_generate_bookmarks_from_slice, compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf,
-    default_stamps_dir, embed_signature_or_stamp_in_slice, encode_rgba_to_png,
-    extract_embedded_images_from_slice, extract_form_fields_from_slice,
+    default_stamps_dir, downscale_for_gpu_preview, embed_signature_or_stamp_in_slice,
+    encode_rgba_to_png, extract_embedded_images_from_slice, extract_form_fields_from_slice,
     extract_image_preview_rgba, extract_outlines_from_slice,
     extract_pages_from_slice_with_options, extract_single_page_text_from_slice,
     fill_form_in_slice, inspect_page_images_from_slice, inspect_pdf_metadata_from_slice,
-    load_stamp_library_from_dir, parse_pdf_metadata_only, read_metadata_from_slice,
+    load_image_from_memory_safe, load_stamp_library_from_dir, parse_pdf_metadata_only,
+    read_metadata_from_slice,
     read_pdf_bookmarks_from_slice, remove_page_image_from_slice, replace_page_image_from_slice,
     run_windows_ocr_on_bytes, search_text_in_bytes_with_options, split_pdf_at_page_to_files,
     transform_page_image_from_slice, update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic,
@@ -489,6 +490,13 @@ enum WorkerResp {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingDirtyAction {
+    CloseApp,
+    OpenPdfPath(PathBuf),
+    OpenPdfDialog,
+}
+
 #[derive(Default)]
 pub struct PdfCompareState {
     pub open: bool,
@@ -504,6 +512,21 @@ pub struct PdfCompareState {
     pub rendering_page: bool,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+impl PdfCompareState {
+    pub fn close_and_release(&mut self) {
+        self.req_id = self.req_id.wrapping_add(1);
+        self.open = false;
+        self.busy = false;
+        self.rendering_page = false;
+        self.bytes_a = None;
+        self.bytes_b = None;
+        self.tex_a = None;
+        self.tex_b = None;
+        self.report = None;
+        self.error = None;
+    }
 }
 
 #[derive(Default)]
@@ -1261,6 +1284,7 @@ pub struct AnvilPressApp {
     pub pending_drop_prompt: Option<Vec<PathBuf>>,
     pub confirm_close_open: bool,
     pub allow_close_confirmed: bool,
+    pub pending_dirty_action: Option<PendingDirtyAction>,
     pub compare_state: PdfCompareState,
     pub form_fill_state: FormFillState,
     pub redaction_state: RedactionState,
@@ -1381,6 +1405,7 @@ impl AnvilPressApp {
             pending_drop_prompt: None,
             confirm_close_open: false,
             allow_close_confirmed: false,
+            pending_dirty_action: None,
             compare_state: PdfCompareState::default(),
             form_fill_state: FormFillState::default(),
             redaction_state: RedactionState::default(),
@@ -1488,6 +1513,11 @@ impl AnvilPressApp {
         self.drag_cur_norm = None;
         self.live_pen_page = None;
         self.live_pen_points.clear();
+    }
+
+    pub fn clear_pending_redaction_state(&mut self) {
+        self.redaction_state.rects.clear();
+        self.redaction_state.last_report = None;
     }
 
     pub fn request_apply_watermark_header_async(
@@ -1734,13 +1764,8 @@ impl AnvilPressApp {
 
     pub fn apply_true_redaction_and_save(&mut self, dst: PathBuf) -> Result<RedactionReport, String> {
         let report = self.apply_true_redaction_in_memory()?;
-        let bytes = self
-            .ws
-            .bytes
-            .as_ref()
-            .ok_or_else(|| "Kaydedilecek PDF verisi bulunamadı.".to_string())?;
-        write_bytes_atomic(&dst, bytes.as_slice())?;
-        self.ws.dirty = false;
+        self.ws.save_to(&dst)?;
+        self.settings.push_recent(&dst);
         self.status_msg = Some((
             format!(
                 "Kalıcı karartılmış PDF kaydedildi ({} metin bloğu silindi, {} kutu): {}",
@@ -1878,13 +1903,8 @@ impl AnvilPressApp {
 
     pub fn save_bookmarks_to_file(&mut self, dst: PathBuf) -> Result<(), String> {
         self.apply_bookmarks_to_workspace()?;
-        let bytes = self
-            .ws
-            .bytes
-            .as_ref()
-            .ok_or_else(|| "Kaydedilecek PDF verisi bulunamadı.".to_string())?;
-        write_bytes_atomic(&dst, bytes.as_slice())?;
-        self.ws.dirty = false;
+        self.ws.save_to(&dst)?;
+        self.settings.push_recent(&dst);
         self.status_msg = Some((
             format!(
                 "Yer imleri PDF'e kaydedildi: {}",
@@ -1946,6 +1966,7 @@ impl AnvilPressApp {
         self.ws.selected_page = self.current_page;
         self.ws.undo()?;
         let restored = self.ws.selected_page;
+        self.clear_pending_redaction_state();
         self.invalidate_textures();
         self.lock_page_view(restored);
         self.status_msg = Some(("Son işlem geri alındı.".into(), false));
@@ -1956,6 +1977,7 @@ impl AnvilPressApp {
         self.ws.selected_page = self.current_page;
         self.ws.redo()?;
         let restored = self.ws.selected_page;
+        self.clear_pending_redaction_state();
         self.invalidate_textures();
         self.lock_page_view(restored);
         self.status_msg = Some(("İşlem yinelendi.".into(), false));
@@ -1969,15 +1991,17 @@ impl AnvilPressApp {
         is_signature: bool,
         rect: [f32; 4],
     ) {
-        match image::load_from_memory(&bytes) {
+        match load_image_from_memory_safe(&bytes) {
             Ok(img) => {
-                let rgba = img.to_rgba8();
-                let (iw, ih) = rgba.dimensions();
-                if iw == 0 || ih == 0 {
+                let (orig_w, orig_h) = (img.width(), img.height());
+                if orig_w == 0 || orig_h == 0 {
                     self.status_msg = Some(("Seçilen görsel geçersiz (0×0).".into(), true));
                     return;
                 }
-                let aspect = (iw as f32 / ih as f32).clamp(0.1, 10.0);
+                let aspect = (orig_w as f32 / orig_h as f32).clamp(0.1, 10.0);
+                let preview = downscale_for_gpu_preview(img, 2048);
+                let rgba = preview.to_rgba8();
+                let (iw, ih) = rgba.dimensions();
                 // Görselin gerçek en-boy oranını koruyarak ortalanmış başlangıç kutusu oluştur
                 let (pw, ph) = self
                     .ws
@@ -2034,11 +2058,13 @@ impl AnvilPressApp {
             self.pending_image_flip_h,
             self.pending_image_flip_v,
         ) {
-            if let Ok(img) = image::load_from_memory(&tbytes) {
-                let rgba = img.to_rgba8();
-                let (iw, ih) = rgba.dimensions();
-                if iw > 0 && ih > 0 {
-                    self.pending_image_aspect = (iw as f32 / ih as f32).clamp(0.1, 10.0);
+            if let Ok(img) = load_image_from_memory_safe(&tbytes) {
+                let (orig_w, orig_h) = (img.width(), img.height());
+                if orig_w > 0 && orig_h > 0 {
+                    self.pending_image_aspect = (orig_w as f32 / orig_h as f32).clamp(0.1, 10.0);
+                    let preview = downscale_for_gpu_preview(img, 2048);
+                    let rgba = preview.to_rgba8();
+                    let (iw, ih) = rgba.dimensions();
                     let tex = ctx.load_texture(
                         format!(
                             "ap_pending_img_{}_{}_{}_{}",
@@ -2120,8 +2146,9 @@ impl AnvilPressApp {
             return;
         }
         let base_rgba: Option<(usize, usize, Vec<u8>)> = if let Some(ref rep) = sel.replacement_bytes {
-            image::load_from_memory(rep).ok().map(|im| {
-                let r = im.to_rgba8();
+            load_image_from_memory_safe(rep).ok().map(|im| {
+                let preview = downscale_for_gpu_preview(im, 2048);
+                let r = preview.to_rgba8();
                 let (w, h) = r.dimensions();
                 (w as usize, h as usize, r.into_raw())
             })
@@ -2147,6 +2174,7 @@ impl AnvilPressApp {
             270 => dyn_img.rotate270(),
             _ => dyn_img,
         };
+        let dyn_img = downscale_for_gpu_preview(dyn_img, 2048);
         let rgba = dyn_img.to_rgba8();
         let (w, h) = rgba.dimensions();
         if w > 0 && h > 0 {
@@ -2215,6 +2243,15 @@ impl AnvilPressApp {
     }
 
     pub fn request_open_pdf_async(&mut self, path: PathBuf) {
+        if self.ws.dirty {
+            self.pending_dirty_action = Some(PendingDirtyAction::OpenPdfPath(path));
+            self.confirm_close_open = true;
+            return;
+        }
+        self.request_open_pdf_async_now(path);
+    }
+
+    pub fn request_open_pdf_async_now(&mut self, path: PathBuf) {
         self.io_generation = self.io_generation.wrapping_add(1);
         let name = path
             .file_name()
@@ -2290,6 +2327,15 @@ impl AnvilPressApp {
     }
 
     pub fn open_pdf_dialog(&mut self) {
+        if self.ws.dirty {
+            self.pending_dirty_action = Some(PendingDirtyAction::OpenPdfDialog);
+            self.confirm_close_open = true;
+            return;
+        }
+        self.open_pdf_dialog_now();
+    }
+
+    pub fn open_pdf_dialog_now(&mut self) {
         let mut dlg = rfd::FileDialog::new()
             .set_title("PDF Belgesi Aç")
             .add_filter("PDF Belgeleri (*.pdf)", &["pdf"]);
@@ -2297,7 +2343,7 @@ impl AnvilPressApp {
             dlg = dlg.set_directory(dir);
         }
         if let Some(p) = dlg.pick_file() {
-            self.request_open_pdf_async(p);
+            self.request_open_pdf_async_now(p);
         }
     }
 
@@ -2432,6 +2478,7 @@ impl AnvilPressApp {
                             self.search_matching_lines = 0;
                             self.jump_to_page(0);
                             self.clear_pending_overlays();
+                            self.clear_pending_redaction_state();
                             self.invalidate_textures();
                             self.settings.push_recent(&path);
                             let name = path
@@ -2475,6 +2522,7 @@ impl AnvilPressApp {
                                         self.current_page = 0;
                                     }
                                     self.clear_pending_overlays();
+                                    self.clear_pending_redaction_state();
                                     self.invalidate_textures();
                                     if let Some(fp) = first_path {
                                         self.settings.push_recent(&fp);
@@ -2908,6 +2956,8 @@ impl AnvilPressApp {
                                 TextureOptions::LINEAR,
                             );
                             self.compare_state.tex_a = Some((page_idx, tex));
+                        } else {
+                            self.compare_state.tex_a = None;
                         }
                     } else {
                         self.compare_state.tex_a = None;
@@ -2920,6 +2970,8 @@ impl AnvilPressApp {
                                 TextureOptions::LINEAR,
                             );
                             self.compare_state.tex_b = Some((page_idx, tex));
+                        } else {
+                            self.compare_state.tex_b = None;
                         }
                     } else {
                         self.compare_state.tex_b = None;
@@ -3079,6 +3131,7 @@ impl AnvilPressApp {
             && !self.allow_close_confirmed
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending_dirty_action = Some(PendingDirtyAction::CloseApp);
             self.confirm_close_open = true;
         }
     }
@@ -3139,7 +3192,8 @@ impl AnvilPressApp {
                 self.pending_drop_prompt = None;
                 self.print_state.open = false;
                 self.confirm_close_open = false;
-                self.compare_state.open = false;
+                self.pending_dirty_action = None;
+                self.compare_state.close_and_release();
                 self.form_fill_state.open = false;
                 self.redaction_state.open = false;
                 self.bookmarks_state.open = false;
@@ -4416,6 +4470,7 @@ impl AnvilPressApp {
                         self.ws.selected_page = self.current_page;
                         match self.ws.reorder_page(from, to) {
                             Ok(()) => {
+                                self.clear_pending_redaction_state();
                                 self.invalidate_textures();
                                 self.lock_page_view(to);
                                 self.status_msg = Some((
@@ -4431,6 +4486,7 @@ impl AnvilPressApp {
                         self.ws.selected_page = keep_page;
                         match self.ws.rotate_pages(&[idx], deg) {
                             Ok(()) => {
+                                self.clear_pending_redaction_state();
                                 self.invalidate_textures();
                                 self.lock_page_view(keep_page);
                                 self.status_msg =
@@ -4443,6 +4499,7 @@ impl AnvilPressApp {
                         self.ws.selected_page = self.current_page;
                         match self.ws.duplicate_page(idx) {
                             Ok(new_idx) => {
+                                self.clear_pending_redaction_state();
                                 self.invalidate_textures();
                                 self.lock_page_view(new_idx);
                                 self.status_msg =
@@ -4455,6 +4512,7 @@ impl AnvilPressApp {
                         self.ws.selected_page = self.current_page;
                         match self.ws.insert_blank_page(idx) {
                             Ok(new_idx) => {
+                                self.clear_pending_redaction_state();
                                 self.invalidate_textures();
                                 self.lock_page_view(new_idx);
                                 self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
@@ -4467,6 +4525,7 @@ impl AnvilPressApp {
                         self.ws.selected_page = pre_page;
                         match self.ws.delete_pages(&[idx]) {
                             Ok(()) => {
+                                self.clear_pending_redaction_state();
                                 self.invalidate_textures();
                                 let keep = pre_page.min(self.ws.page_count().saturating_sub(1));
                                 self.lock_page_view(keep);
@@ -4943,6 +5002,7 @@ impl AnvilPressApp {
                 self.ws.selected_page = self.current_page;
                 match self.ws.insert_blank_page(self.current_page) {
                     Ok(new_idx) => {
+                        self.clear_pending_redaction_state();
                         self.invalidate_textures();
                         self.lock_page_view(new_idx);
                         self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
@@ -4955,6 +5015,7 @@ impl AnvilPressApp {
                 self.ws.selected_page = target_idx;
                 match self.ws.duplicate_page(target_idx) {
                     Ok(new_idx) => {
+                        self.clear_pending_redaction_state();
                         self.invalidate_textures();
                         self.lock_page_view(new_idx);
                         self.status_msg =
@@ -4986,6 +5047,7 @@ impl AnvilPressApp {
                 self.ws.selected_page = pre_page;
                 match self.ws.delete_pages(&[pre_page]) {
                     Ok(()) => {
+                        self.clear_pending_redaction_state();
                         self.invalidate_textures();
                         let keep = pre_page.min(self.ws.page_count().saturating_sub(1));
                         self.lock_page_view(keep);
@@ -5331,7 +5393,7 @@ impl AnvilPressApp {
                                 {
                                     match std::fs::read(&p) {
                                         Ok(bytes) => {
-                                            if let Ok(im) = image::load_from_memory(&bytes) {
+                                            if let Ok(im) = load_image_from_memory_safe(&bytes) {
                                                 let (iw, ih) = (im.width().max(1), im.height().max(1));
                                                 if let Some(ref mut s) = self.selected_image {
                                                     s.replacement_bytes = Some(bytes);
@@ -5347,7 +5409,7 @@ impl AnvilPressApp {
                                                     false,
                                                 ));
                                             } else {
-                                                self.status_msg = Some(("Seçilen görsel okunamadı.".into(), true));
+                                                self.status_msg = Some(("Seçilen görsel okunamadı veya boyut sınırını aşıyor.".into(), true));
                                             }
                                         }
                                         Err(e) => self.status_msg = Some((e.to_string(), true)),
@@ -6300,6 +6362,7 @@ impl AnvilPressApp {
                                     Some("rot90") => {
                                         self.ws.selected_page = idx;
                                         if self.ws.rotate_pages(&[idx], 90).is_ok() {
+                                            self.clear_pending_redaction_state();
                                             self.invalidate_textures();
                                             self.lock_page_view(idx);
                                             self.status_msg = Some((
@@ -6311,6 +6374,7 @@ impl AnvilPressApp {
                                     Some("dup") => {
                                         self.ws.selected_page = idx;
                                         if let Ok(new_idx) = self.ws.duplicate_page(idx) {
+                                            self.clear_pending_redaction_state();
                                             self.invalidate_textures();
                                             self.lock_page_view(new_idx);
                                             self.status_msg = Some((
@@ -6844,6 +6908,7 @@ impl AnvilPressApp {
                                                     self.ws.selected_page = idx;
                                                     match self.ws.crop_page(idx, rect) {
                                                         Ok(()) => {
+                                                            self.clear_pending_redaction_state();
                                                             self.invalidate_textures();
                                                             self.lock_page_view(idx);
                                                             self.tool_mode = ToolMode::Browse;

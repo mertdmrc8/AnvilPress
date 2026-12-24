@@ -8,14 +8,14 @@ use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stro
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
-use crate::app::{AnvilPressApp, CommandModal, StampStudioTab, ToolMode};
+use crate::app::{AnvilPressApp, CommandModal, PendingDirtyAction, StampStudioTab, ToolMode};
 use crate::converter::ConversionKind;
 use crate::pdf_engine::{
-    add_stamp_png_to_library, default_stamps_dir, format_local_timestamp_tr,
-    format_page_or_bates_label, format_signed_timestamp_label, load_stamp_png_bytes,
-    parse_page_range, parse_page_range_ordered, remove_stamp_from_library, render_stamp_png,
-    CompressionPreset, FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind,
-    StampPlacement,
+    add_stamp_png_to_library, default_stamps_dir, downscale_for_gpu_preview,
+    format_local_timestamp_tr, format_page_or_bates_label, format_signed_timestamp_label,
+    load_image_from_memory_safe, load_stamp_png_bytes, parse_page_range,
+    parse_page_range_ordered, remove_stamp_from_library, render_stamp_png, CompressionPreset,
+    FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind, StampPlacement,
 };
 use crate::print::PrintRangeMode;
 use crate::theme::{
@@ -289,36 +289,54 @@ fn draw_drop_choice_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pr
 fn draw_confirm_close_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     let mut open = true;
     let mut close_now = false;
+    let pending = app
+        .pending_dirty_action
+        .clone()
+        .unwrap_or(PendingDirtyAction::CloseApp);
+    let is_close = matches!(pending, PendingDirtyAction::CloseApp);
+    let prompt_msg = if is_close {
+        "Bu PDF belgesinde kaydedilmemiş değişiklikler var. Kapatmadan önce kaydetmek ister misiniz?"
+    } else {
+        "Bu PDF belgesinde kaydedilmemiş değişiklikler var. Yeni belge açmadan önce kaydetmek ister misiniz?"
+    };
+    let save_lbl = if is_close {
+        "Kaydet ve Kapat"
+    } else {
+        "Kaydet ve Devam Et"
+    };
+    let discard_lbl = if is_close {
+        "Kaydetmeden Kapat"
+    } else {
+        "Kaydetmeden Devam Et"
+    };
+
+    let mut run_pending = false;
     egui::Window::new("Kaydedilmemiş Değişiklikler")
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_width(380.0);
+            ui.set_width(390.0);
             ui.add(
                 egui::Label::new(
-                    egui::RichText::new(
-                        "Bu PDF belgesinde kaydedilmemiş değişiklikler var. Kapatmadan önce kaydetmek ister misiniz?",
-                    )
-                    .font(regular_font(12.0))
-                    .color(pal.text_primary),
+                    egui::RichText::new(prompt_msg)
+                        .font(regular_font(12.0))
+                        .color(pal.text_primary),
                 )
                 .wrap(),
             );
             ui.add_space(12.0);
             ui.horizontal_wrapped(|ui| {
-                if fluent_primary_btn(ui, pal.accent, "Kaydet ve Kapat", 124.0).clicked() {
+                if fluent_primary_btn(ui, pal.accent, save_lbl, 134.0).clicked() {
                     app.save_pdf_smart();
                     if !app.ws.dirty {
-                        app.allow_close_confirmed = true;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        run_pending = true;
                         close_now = true;
                     }
                 }
-                if fluent_secondary_btn(ui, pal, "Kaydetmeden Kapat", 136.0).clicked() {
-                    app.allow_close_confirmed = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if fluent_secondary_btn(ui, pal, discard_lbl, 148.0).clicked() {
+                    run_pending = true;
                     close_now = true;
                 }
                 if fluent_secondary_btn(ui, pal, "Vazgeç", 76.0).clicked() {
@@ -328,6 +346,21 @@ fn draw_confirm_close_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &
         });
     if !open || close_now {
         app.confirm_close_open = false;
+        app.pending_dirty_action = None;
+    }
+    if run_pending {
+        match pending {
+            PendingDirtyAction::CloseApp => {
+                app.allow_close_confirmed = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            PendingDirtyAction::OpenPdfPath(path) => {
+                app.request_open_pdf_async_now(path);
+            }
+            PendingDirtyAction::OpenPdfDialog => {
+                app.open_pdf_dialog_now();
+            }
+        }
     }
 }
 
@@ -622,21 +655,24 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                                     // Önizleme dokusu yükle (önbellekli)
                                     if !app.stamp_studio.thumb_cache.contains_key(&entry.id) {
                                         if let Ok(bytes) = load_stamp_png_bytes(&stamps_dir, entry) {
-                                            if let Ok(img) = image::load_from_memory(&bytes) {
-                                                let rgba = img.to_rgba8();
+                                            if let Ok(img) = load_image_from_memory_safe(&bytes) {
+                                                let preview = downscale_for_gpu_preview(img, 2048);
+                                                let rgba = preview.to_rgba8();
                                                 let (w, h) = rgba.dimensions();
-                                                let ci = egui::ColorImage::from_rgba_unmultiplied(
-                                                    [w as usize, h as usize],
-                                                    &rgba,
-                                                );
-                                                let tex = ctx.load_texture(
-                                                    format!("ap_st_{}", entry.id),
-                                                    ci,
-                                                    egui::TextureOptions::LINEAR,
-                                                );
-                                                app.stamp_studio
-                                                    .thumb_cache
-                                                    .insert(entry.id.clone(), tex);
+                                                if w > 0 && h > 0 {
+                                                    let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                                        [w as usize, h as usize],
+                                                        &rgba,
+                                                    );
+                                                    let tex = ctx.load_texture(
+                                                        format!("ap_st_{}", entry.id),
+                                                        ci,
+                                                        egui::TextureOptions::LINEAR,
+                                                    );
+                                                    app.stamp_studio
+                                                        .thumb_cache
+                                                        .insert(entry.id.clone(), tex);
+                                                }
                                             }
                                         }
                                     }
@@ -1792,6 +1828,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                             app.ws.selected_page = keep_page;
                             match valid_range.and_then(|p| app.ws.rotate_pages(&p, *angle)) {
                                 Ok(()) => {
+                                    app.clear_pending_redaction_state();
                                     app.invalidate_textures();
                                     app.lock_page_view(keep_page);
                                     app.modal_error = None;
@@ -3429,19 +3466,29 @@ fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                                     egui::StrokeKind::Inside,
                                                 );
                                             } else {
+                                                let fallback_msg = if app.compare_state.rendering_page {
+                                                    "Sayfa hazırlanıyor..."
+                                                } else {
+                                                    "Önizleme oluşturulamadı"
+                                                };
                                                 ui.painter().text(
                                                     img_box.center(),
                                                     Align2::CENTER_CENTER,
-                                                    "Sayfa hazırlanıyor...",
+                                                    fallback_msg,
                                                     regular_font(10.5),
                                                     pal.text_muted,
                                                 );
                                             }
                                         } else {
+                                            let fallback_msg = if app.compare_state.rendering_page {
+                                                "Sayfa hazırlanıyor..."
+                                            } else {
+                                                "Önizleme oluşturulamadı"
+                                            };
                                             ui.painter().text(
                                                 img_box.center(),
                                                 Align2::CENTER_CENTER,
-                                                "Sayfa hazırlanıyor...",
+                                                fallback_msg,
                                                 regular_font(10.5),
                                                 pal.text_muted,
                                             );
@@ -3573,7 +3620,7 @@ fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         app.request_render_compare_page_async(pg);
     }
     if !open || close_now {
-        app.compare_state.open = false;
+        app.compare_state.close_and_release();
     }
 }
 
