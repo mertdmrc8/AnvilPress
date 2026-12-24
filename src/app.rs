@@ -26,7 +26,7 @@ use crate::pdf_engine::{
     remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
     search_text_in_bytes, split_pdf_at_page_to_files, transform_page_image_from_slice,
     update_metadata_in_slice, write_bytes_atomic, CompressionPreset, HeaderFooterPos, OutlineItem,
-    PageImageInfo, PdfMetadata, PdfWorkspace, RenderEngine, SearchHit, ShapeKind,
+    PageImageInfo, PdfFontChoice, PdfMetadata, PdfWorkspace, RenderEngine, SearchHit, ShapeKind,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -133,6 +133,7 @@ pub enum CommandModal {
         norm_rect: [f32; 4],
         text: String,
         font_size: f32,
+        font: PdfFontChoice,
         fill_white: bool,
     },
     StickyNote {
@@ -1674,8 +1675,12 @@ impl AnvilPressApp {
     ) -> Option<TextureHandle> {
         let bucket = ((max_px + 32) / 64 * 64).clamp(640, 2400);
         let key = (self.ws.revision, page_idx, bucket);
-        if let Some(t) = self.page_textures.get(&key) {
-            return Some(t.clone());
+        if let Some(t) = self.page_textures.get(&key).cloned() {
+            if let Some(pos) = self.page_tex_lru.iter().position(|k| *k == key) {
+                self.page_tex_lru.remove(pos);
+            }
+            self.page_tex_lru.push_back(key);
+            return Some(t);
         }
         // Yakın çözünürlükte önbellekteki mevcut bir kopyayı geçici olarak göster (sıfır yanıp sönme!)
         let fallback = self
@@ -1703,8 +1708,12 @@ impl AnvilPressApp {
 
     fn get_or_request_thumb_texture(&mut self, page_idx: usize) -> Option<TextureHandle> {
         let key = (self.ws.revision, page_idx);
-        if let Some(t) = self.thumb_textures.get(&key) {
-            return Some(t.clone());
+        if let Some(t) = self.thumb_textures.get(&key).cloned() {
+            if let Some(pos) = self.thumb_tex_lru.iter().position(|k| *k == key) {
+                self.thumb_tex_lru.remove(pos);
+            }
+            self.thumb_tex_lru.push_back(key);
+            return Some(t);
         }
         if !self.in_flight_thumbs.contains(&key) && !self.failed_pages.contains(&key) {
             if let Some(ref bytes) = self.ws.bytes {
@@ -1770,7 +1779,7 @@ impl AnvilPressApp {
                                 self.ws.commit_edited_bytes(bytes)
                             } else {
                                 self.ws.open_bytes(bytes, None).map(|()| {
-                                    self.ws.dirty = true;
+                                    self.ws.mark_unsaved_new();
                                 })
                             };
                             match r {
@@ -1813,7 +1822,19 @@ impl AnvilPressApp {
                                 img,
                                 TextureOptions::LINEAR,
                             );
+                            // Aynı sayfanın eski yakınlaştırma kovalarını hemen boşalt (VRAM şişmesini önle!)
+                            let stale: Vec<_> = self
+                                .page_textures
+                                .keys()
+                                .copied()
+                                .filter(|&(r, p, b)| r == rev && p == page_idx && b != bucket)
+                                .collect();
+                            for sk in stale {
+                                self.page_textures.remove(&sk);
+                                self.page_tex_lru.retain(|k| *k != sk);
+                            }
                             self.page_textures.insert(key, tex);
+                            self.page_tex_lru.retain(|k| *k != key);
                             self.page_tex_lru.push_back(key);
                             while self.page_tex_lru.len() > MAX_PAGE_TEXTURES {
                                 if let Some(old) = self.page_tex_lru.pop_front() {
@@ -1856,6 +1877,7 @@ impl AnvilPressApp {
                                 TextureOptions::LINEAR,
                             );
                             self.thumb_textures.insert(key, tex);
+                            self.thumb_tex_lru.retain(|k| *k != key);
                             self.thumb_tex_lru.push_back(key);
                             while self.thumb_tex_lru.len() > MAX_THUMB_TEXTURES {
                                 if let Some(old) = self.thumb_tex_lru.pop_front() {
@@ -1878,10 +1900,10 @@ impl AnvilPressApp {
                     }
                 }
                 WorkerResp::CompressDone { rev, result } => {
-                    self.busy_label = None;
                     if rev != self.ws.revision {
                         continue;
                     }
+                    self.busy_label = None;
                     match result {
                         Ok((out, before, after)) => {
                             if let Err(e) = self.ws.commit_edited_bytes(out) {
@@ -1906,10 +1928,10 @@ impl AnvilPressApp {
                     }
                 }
                 WorkerResp::OcrDone { rev, result } => {
-                    self.busy_label = None;
                     if rev != self.ws.revision {
                         continue;
                     }
+                    self.busy_label = None;
                     match result {
                         Ok((Some(out), n)) => {
                             if let Err(e) = self.ws.commit_edited_bytes(out) {
@@ -1982,10 +2004,10 @@ impl AnvilPressApp {
                     }
                 }
                 WorkerResp::ImageOpDone { rev, label, result } => {
-                    self.busy_label = None;
                     if rev != self.ws.revision {
                         continue;
                     }
+                    self.busy_label = None;
                     match result {
                         Ok(new_bytes) => {
                             if let Err(e) = self.ws.commit_edited_bytes(new_bytes) {
@@ -2010,10 +2032,10 @@ impl AnvilPressApp {
                     self.outlines_loaded_rev = Some(rev);
                 }
                 WorkerResp::MetadataLoaded { rev, result } => {
-                    self.busy_label = None;
                     if rev != self.ws.revision {
                         continue;
                     }
+                    self.busy_label = None;
                     match result {
                         Ok(m) => {
                             self.command_modal = Some(CommandModal::DocProperties {
@@ -2036,10 +2058,10 @@ impl AnvilPressApp {
                     page_idx,
                     result,
                 } => {
-                    self.busy_label = None;
                     if rev != self.ws.revision {
                         continue;
                     }
+                    self.busy_label = None;
                     match result {
                         Ok(txt) => {
                             if txt.is_empty() {
@@ -2236,6 +2258,20 @@ impl AnvilPressApp {
         let shift = ctx.input(|i| i.modifiers.shift);
         let typing = ctx.wants_keyboard_input();
 
+        if modal_open {
+            if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                self.command_modal = None;
+                self.signature_modal_open = false;
+                self.convert_modal_open = false;
+                self.settings_modal_open = false;
+                self.viewing_note = None;
+                self.pending_drop_prompt = None;
+                self.print_state.open = false;
+                self.confirm_close_open = false;
+            }
+            return;
+        }
+
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             if self.selected_image.is_some() {
                 self.selected_image = None;
@@ -2247,10 +2283,6 @@ impl AnvilPressApp {
             } else if self.status_msg.is_some() {
                 self.status_msg = None;
             }
-        }
-
-        if modal_open {
-            return;
         }
 
         if ctrl && ctx.input(|i| i.key_pressed(Key::O)) {
@@ -4191,6 +4223,9 @@ impl AnvilPressApp {
                             if do_reset {
                                 if let Some(ref mut s) = self.selected_image {
                                     s.edit_rect = s.info.norm_rect;
+                                    let ow = (s.info.norm_rect[2] - s.info.norm_rect[0]).abs().max(0.01);
+                                    let oh = (s.info.norm_rect[3] - s.info.norm_rect[1]).abs().max(0.01);
+                                    s.aspect_ratio = ow / oh;
                                     s.rot_cw = 0;
                                     s.flip_h = false;
                                     s.flip_v = false;
@@ -5440,6 +5475,7 @@ impl AnvilPressApp {
                                                             norm_rect: rect,
                                                             text: String::new(),
                                                             font_size: 12.0,
+                                                            font: PdfFontChoice::Helvetica,
                                                             fill_white: true,
                                                         });
                                                 }
@@ -5474,6 +5510,7 @@ impl AnvilPressApp {
                                                     ],
                                                     text: String::new(),
                                                     font_size: 13.0,
+                                                    font: PdfFontChoice::Helvetica,
                                                     fill_white: false,
                                                 });
                                             } else {

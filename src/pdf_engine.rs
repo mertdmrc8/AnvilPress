@@ -720,6 +720,13 @@ impl PdfWorkspace {
         self.merge_pdf_byte_list(&docs_bytes, insert_after)
     }
 
+    /// Yeni birleştirilmiş (henüz diske kaydedilmemiş) belgeyi kirli işaretler ve
+    /// geri alma sonrası yanlışlıkla temiz sayılmasını önler.
+    pub fn mark_unsaved_new(&mut self) {
+        self.dirty = true;
+        self.clean_undo_len = None;
+    }
+
     pub fn merge_pdf_byte_list(
         &mut self,
         others: &[Vec<u8>],
@@ -737,7 +744,7 @@ impl PdfWorkspace {
             }
             let out = save_doc_to_bytes(&mut base)?;
             self.open_bytes(out, None)?;
-            self.dirty = true;
+            self.mark_unsaved_new();
             return Ok(total_added);
         }
 
@@ -875,12 +882,34 @@ impl PdfWorkspace {
 
     /// Metin kutusu ekler veya mevcut bir alanı beyaz kutuyla örtüp yerine yeni metin yazar
     /// (döndürülmüş sayfalarda da dik ve okunaklı yazar!).
+    #[allow(dead_code)]
     pub fn add_text_overlay(
         &mut self,
         page_idx: usize,
         norm_rect: [f32; 4],
         text: &str,
         font_size: f32,
+        rgb: [f32; 3],
+        fill_white_bg: bool,
+    ) -> Result<(), String> {
+        self.add_text_overlay_with_font(
+            page_idx,
+            norm_rect,
+            text,
+            font_size,
+            PdfFontChoice::Helvetica,
+            rgb,
+            fill_white_bg,
+        )
+    }
+
+    pub fn add_text_overlay_with_font(
+        &mut self,
+        page_idx: usize,
+        norm_rect: [f32; 4],
+        text: &str,
+        font_size: f32,
+        font: PdfFontChoice,
         rgb: [f32; 3],
         fill_white_bg: bool,
     ) -> Result<(), String> {
@@ -895,7 +924,7 @@ impl PdfWorkspace {
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
         let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
-        let font_res = ensure_helvetica_font(&mut doc, pid)?;
+        let font_res = ensure_pdf_font(&mut doc, pid, font.pdf_base_font())?;
 
         let mut ops: Vec<Operation> = Vec::new();
         ops.push(Operation::new("q", vec![]));
@@ -1364,13 +1393,19 @@ impl PdfWorkspace {
         append_page_operations(&mut doc, pid, ops)?;
 
         let out = save_doc_to_bytes(&mut doc)?;
+        let prev_large_notes = if self.byte_len() > 32 * 1024 * 1024 {
+            Some(self.notes_cache.clone())
+        } else {
+            None
+        };
         self.commit_edited_bytes(out)?;
-        if self.byte_len() > 32 * 1024 * 1024 {
-            self.notes_cache_rev = self.revision;
-            self.notes_cache.entry(page_idx).or_default().push(PageNote {
+        if let Some(mut preserved) = prev_large_notes {
+            preserved.entry(page_idx).or_default().push(PageNote {
                 norm_pos: [norm_pt[0].clamp(0.0, 0.96), norm_pt[1].clamp(0.0, 0.96)],
                 content: trimmed.to_string(),
             });
+            self.notes_cache = preserved;
+            self.notes_cache_rev = self.revision;
         }
         Ok(())
     }
@@ -1904,11 +1939,18 @@ fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
             'ü' => out.push(0xFC),
             'Ü' => out.push(0xDC),
             '€' => out.push(0x80),
-            '—' | '–' => out.push(0x96),
+            '…' => out.push(0x85),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
             '“' => out.push(0x93),
             '”' => out.push(0x94),
             '•' => out.push(0x95),
-            c if (c as u32) <= 0xFF => out.push(c as u8),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
+            '™' => out.push(0x99),
+            c if (c as u32) <= 0x7F || ((c as u32) >= 0xA0 && (c as u32) <= 0xFF) => {
+                out.push(c as u8);
+            }
             _ => out.push(b'?'),
         }
     }
@@ -1972,6 +2014,9 @@ pub fn split_pdf_at_page_to_files(
     out_part1: &Path,
     out_part2: &Path,
 ) -> Result<(usize, usize), String> {
+    if out_part1 == out_part2 {
+        return Err("1. ve 2. bölüm dosya yolları aynı olamaz.".to_string());
+    }
     let (p1_count, total) = {
         let mut doc1 = load_lopdf_from_slice(raw)?;
         let total = ordered_page_ids(&doc1)?.len();
@@ -1990,15 +2035,20 @@ pub fn split_pdf_at_page_to_files(
         (part1_indices.len(), total)
     };
 
-    let p2_count = {
+    let p2_res: Result<usize, String> = (|| {
         let mut doc2 = load_lopdf_from_slice(raw)?;
         let part2_indices: Vec<usize> = ((split_from_page_1based - 1)..total).collect();
         let bytes2 = extract_from_loaded_doc(&mut doc2, &part2_indices)?;
         write_bytes_atomic(out_part2, &bytes2)?;
-        part2_indices.len()
-    };
-
-    Ok((p1_count, p2_count))
+        Ok(part2_indices.len())
+    })();
+    match p2_res {
+        Ok(p2_count) => Ok((p1_count, p2_count)),
+        Err(e) => {
+            let _ = std::fs::remove_file(out_part1);
+            Err(e)
+        }
+    }
 }
 
 fn save_doc_to_bytes(doc: &mut Document) -> Result<Vec<u8>, String> {
@@ -2210,9 +2260,16 @@ fn resolve_inherited_attr(doc: &Document, mut obj_id: ObjectId, key: &[u8]) -> O
     None
 }
 
+fn deref_obj<'a>(doc: &'a Document, obj: &'a Object) -> &'a Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
+        _ => obj,
+    }
+}
+
 fn get_page_rotation(doc: &Document, pid: ObjectId) -> i32 {
     resolve_inherited_attr(doc, pid, b"Rotate")
-        .and_then(|o| o.as_i64().ok())
+        .and_then(|o| deref_obj(doc, &o).as_i64().ok())
         .map(|v| v as i32)
         .unwrap_or(0)
 }
@@ -2231,10 +2288,24 @@ fn parse_rect_array(obj: &Object) -> Option<[f32; 4]> {
     Some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
 
+fn parse_rect_array_doc(doc: &Document, obj: &Object) -> Option<[f32; 4]> {
+    let arr = deref_obj(doc, obj).as_array().ok()?;
+    if arr.len() < 4 {
+        return None;
+    }
+    let to_f = |o: &Object| match deref_obj(doc, o) {
+        Object::Real(f) => Some(*f as f32),
+        Object::Integer(i) => Some(*i as f32),
+        _ => None,
+    };
+    let (a, b, c, d) = (to_f(&arr[0])?, to_f(&arr[1])?, to_f(&arr[2])?, to_f(&arr[3])?);
+    Some([a.min(c), b.min(d), a.max(c), b.max(d)])
+}
+
 fn get_page_box(doc: &Document, pid: ObjectId) -> [f32; 4] {
     for key in [b"CropBox".as_slice(), b"MediaBox".as_slice()] {
         if let Some(obj) = resolve_inherited_attr(doc, pid, key) {
-            if let Some(r) = parse_rect_array(&obj) {
+            if let Some(r) = parse_rect_array_doc(doc, &obj) {
                 return r;
             }
         }
@@ -2299,11 +2370,72 @@ fn upright_image_matrix(pdf_box: [f32; 4], w: f32, h: f32, rot: i32) -> [f32; 6]
     }
 }
 
+/// PDF Standard-14 uyumlu yazı tipi seçenekleri (tüm PDF okuyucularda %100 uyumlu + canlı önizlemeli).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PdfFontChoice {
+    #[default]
+    Helvetica,
+    HelveticaBold,
+    TimesRoman,
+    TimesBold,
+    Courier,
+    CourierBold,
+}
+
+impl PdfFontChoice {
+    pub const ALL: &'static [PdfFontChoice] = &[
+        PdfFontChoice::Helvetica,
+        PdfFontChoice::HelveticaBold,
+        PdfFontChoice::TimesRoman,
+        PdfFontChoice::TimesBold,
+        PdfFontChoice::Courier,
+        PdfFontChoice::CourierBold,
+    ];
+
+    pub fn pdf_base_font(self) -> &'static str {
+        match self {
+            Self::Helvetica => "Helvetica",
+            Self::HelveticaBold => "Helvetica-Bold",
+            Self::TimesRoman => "Times-Roman",
+            Self::TimesBold => "Times-Bold",
+            Self::Courier => "Courier",
+            Self::CourierBold => "Courier-Bold",
+        }
+    }
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Helvetica => "Helvetica (Modern Sans)",
+            Self::HelveticaBold => "Helvetica Kalın",
+            Self::TimesRoman => "Times Roman (Klasik Serif)",
+            Self::TimesBold => "Times Roman Kalın",
+            Self::Courier => "Courier (Sabit Genişlik)",
+            Self::CourierBold => "Courier Kalın",
+        }
+    }
+
+    pub fn preview_font(self, size: f32) -> egui::FontId {
+        let fam = match self {
+            Self::Helvetica => "pdf_sans",
+            Self::HelveticaBold => "pdf_sans_b",
+            Self::TimesRoman => "pdf_serif",
+            Self::TimesBold => "pdf_serif_b",
+            Self::Courier => "pdf_mono",
+            Self::CourierBold => "pdf_mono_b",
+        };
+        egui::FontId::new(size.round().clamp(8.0, 48.0), egui::FontFamily::Name(fam.into()))
+    }
+}
+
 fn ensure_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
+    ensure_pdf_font(doc, pid, "Helvetica")
+}
+
+fn ensure_pdf_font(doc: &mut Document, pid: ObjectId, base_font: &str) -> Result<String, String> {
     let font_id = doc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
+        "BaseFont" => base_font,
         "Encoding" => "WinAnsiEncoding",
     });
     let name = format!("AnvilF{}", font_id.0);
@@ -2979,7 +3111,10 @@ pub fn transform_page_image_from_slice(
         .get(page_idx)
         .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
 
-    let _ = remove_image_draw_in_doc(&mut doc, pid, info)?;
+    let removed = remove_image_draw_in_doc(&mut doc, pid, info)?;
+    if !removed {
+        return Err("Seçili görsel içerik akışında taşınmak üzere bulunamadı.".to_string());
+    }
 
     let pdf_box = norm_rect_to_pdf_box(&doc, pid, new_norm_rect)?;
     let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
@@ -3110,8 +3245,8 @@ pub fn replace_page_image_from_slice(
     )?;
     let cm = upright_image_matrix(pdf_box, w, h, rot);
     let mut ops = vec![Operation::new("q", vec![])];
-    if !had_real_removal && info.is_none() {
-        // Manuel çizilen (XObject içermeyen) alanda yalnızca alt bölgeyi temizle
+    if !had_real_removal {
+        // Eski XObject akıştan çıkarılamadıysa (ör. gömülü Form/manuel alan) alt bölgeyi temizle
         ops.push(Operation::new("rg", vec![1.0.into(), 1.0.into(), 1.0.into()]));
         ops.push(Operation::new(
             "re",
@@ -3444,9 +3579,6 @@ pub fn add_watermark_to_slice(
     let safe_txt = encode_winansi_turkish_safe(trimmed);
     let sz = font_size.clamp(14.0, 120.0);
     let alpha = opacity.clamp(0.06, 0.85);
-    let rad = angle_deg.to_radians();
-    let cos_a = rad.cos();
-    let sin_a = rad.sin();
 
     let gs_id = doc.add_object(dictionary! {
         "Type" => "ExtGState",
@@ -3457,7 +3589,7 @@ pub fn add_watermark_to_slice(
 
     for &idx in pages {
         let Some(&pid) = page_ids.get(idx) else { continue };
-        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let font_name = ensure_pdf_font(&mut doc, pid, "Helvetica-Bold")?;
         register_page_resource(
             &mut doc,
             pid,
@@ -3466,6 +3598,10 @@ pub fn add_watermark_to_slice(
             Object::Reference(gs_id),
         )?;
         let bx = get_page_box(&doc, pid);
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+        let eff_rad = (angle_deg + rot as f32).to_radians();
+        let cos_a = eff_rad.cos();
+        let sin_a = eff_rad.sin();
         let cx = (bx[0] + bx[2]) * 0.5;
         let cy = (bx[1] + bx[3]) * 0.5;
         let est_w = safe_txt.len() as f32 * sz * 0.54;
@@ -3534,28 +3670,30 @@ pub fn add_page_numbers_to_slice(
             .replace("{total}", &total.to_string());
         let safe = encode_winansi_turkish_safe(&label);
         let bx = get_page_box(&doc, pid);
-        let pw = (bx[2] - bx[0]).max(1.0);
-        let margin_x = 32.0_f32;
-        let margin_y = 22.0_f32;
-        let est_w = safe.len() as f32 * sz * 0.52;
-
-        let x = match pos {
-            HeaderFooterPos::TopLeft | HeaderFooterPos::BottomLeft => bx[0] + margin_x,
-            HeaderFooterPos::TopCenter | HeaderFooterPos::BottomCenter => {
-                bx[0] + ((pw - est_w) * 0.5).max(8.0)
-            }
-            HeaderFooterPos::TopRight | HeaderFooterPos::BottomRight => {
-                (bx[2] - margin_x - est_w).max(bx[0] + 8.0)
-            }
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+        let (vis_w, vis_h) = if rot == 90 || rot == 270 {
+            ((bx[3] - bx[1]).max(1.0), (bx[2] - bx[0]).max(1.0))
+        } else {
+            ((bx[2] - bx[0]).max(1.0), (bx[3] - bx[1]).max(1.0))
         };
-        let y = match pos {
-            HeaderFooterPos::TopLeft | HeaderFooterPos::TopCenter | HeaderFooterPos::TopRight => {
-                bx[3] - margin_y - sz * 0.7
-            }
+        let est_w = safe.len() as f32 * sz * 0.52;
+        let mx = (32.0 / vis_w).clamp(0.02, 0.12);
+        let my = (22.0 / vis_h).clamp(0.015, 0.08);
+        let nw = (est_w / vis_w).clamp(0.05, 0.85);
+        let nh = ((sz * 1.4) / vis_h).clamp(0.02, 0.12);
+        let nx0 = match pos {
+            HeaderFooterPos::TopLeft | HeaderFooterPos::BottomLeft => mx,
+            HeaderFooterPos::TopCenter | HeaderFooterPos::BottomCenter => ((1.0 - nw) * 0.5).max(0.02),
+            HeaderFooterPos::TopRight | HeaderFooterPos::BottomRight => (1.0 - mx - nw).max(0.02),
+        };
+        let ny0 = match pos {
+            HeaderFooterPos::TopLeft | HeaderFooterPos::TopCenter | HeaderFooterPos::TopRight => my,
             HeaderFooterPos::BottomLeft
             | HeaderFooterPos::BottomCenter
-            | HeaderFooterPos::BottomRight => bx[1] + margin_y,
+            | HeaderFooterPos::BottomRight => (1.0 - my - nh).max(0.02),
         };
+        let pdf_box = norm_rect_to_pdf_box(&doc, pid, [nx0, ny0, (nx0 + nw).min(0.98), (ny0 + nh).min(0.98)])?;
+        let (tx, ty, a, b, c, d) = upright_text_matrix(pdf_box, sz, rot);
 
         let ops = vec![
             Operation::new("q", vec![]),
@@ -3564,14 +3702,7 @@ pub fn add_page_numbers_to_slice(
             Operation::new("Tf", vec![Object::Name(font_name.into_bytes()), sz.into()]),
             Operation::new(
                 "Tm",
-                vec![
-                    1.0.into(),
-                    0.0.into(),
-                    0.0.into(),
-                    1.0.into(),
-                    x.into(),
-                    y.into(),
-                ],
+                vec![a.into(), b.into(), c.into(), d.into(), tx.into(), ty.into()],
             ),
             Operation::new("Tj", vec![Object::string_literal(safe)]),
             Operation::new("ET", vec![]),

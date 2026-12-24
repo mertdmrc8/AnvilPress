@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 pub enum ThemeMode {
     Dark,
     DarkGray,
+    #[serde(alias = "Light")]
     Colorful,
     White,
     Midnight,

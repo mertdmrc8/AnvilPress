@@ -1089,6 +1089,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     norm_rect,
                     text,
                     font_size,
+                    font,
                     fill_white,
                 } => {
                     ui.label("Metin:");
@@ -1099,21 +1100,79 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     );
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
+                        ui.label("Yazı Tipi:");
+                        egui::ComboBox::from_id_salt("ap_textbox_font_combo")
+                            .width(210.0)
+                            .selected_text(
+                                egui::RichText::new(font.label_tr()).font(font.preview_font(12.5)),
+                            )
+                            .show_ui(ui, |ui| {
+                                for &choice in crate::pdf_engine::PdfFontChoice::ALL {
+                                    ui.selectable_value(
+                                        font,
+                                        choice,
+                                        egui::RichText::new(format!("{}  (AaBb)", choice.label_tr()))
+                                            .font(choice.preview_font(13.0)),
+                                    );
+                                }
+                            });
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
                         ui.label("Punto:");
                         ui.add(egui::DragValue::new(font_size).range(8.0..=72.0).speed(0.5));
                         ui.checkbox(fill_white, "Arka planı beyaz ört");
                     });
+                    // Canlı yazı tipi önizleme kutusu
+                    ui.add_space(6.0);
+                    let sample = if text.trim().is_empty() {
+                        "AaBbÇçĞğİıÖöŞşÜü — Örnek PDF Metni 0123"
+                    } else {
+                        text.trim()
+                    };
+                    egui::Frame::new()
+                        .fill(if *fill_white { Color32::WHITE } else { pal.input_bg })
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(346.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Canlı Önizleme — {} ({:.0} pt)",
+                                    font.label_tr(),
+                                    *font_size
+                                ))
+                                .font(regular_font(9.8))
+                                .color(if *fill_white {
+                                    Color32::from_rgb(90, 98, 112)
+                                } else {
+                                    pal.text_muted
+                                }),
+                            );
+                            ui.add_space(2.0);
+                            ui.label(
+                                egui::RichText::new(sample)
+                                    .font(font.preview_font(font_size.clamp(10.0, 24.0)))
+                                    .color(if *fill_white {
+                                        Color32::from_rgb(18, 24, 38)
+                                    } else {
+                                        pal.text_primary
+                                    }),
+                            );
+                        });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
                         if fluent_primary_btn(ui, pal.accent, "Uygula", 96.0).clicked() {
-                            match app.ws.add_text_overlay(
+                            match app.ws.add_text_overlay_with_font(
                                 *page_idx,
                                 *norm_rect,
                                 text,
                                 *font_size,
+                                *font,
                                 [0.06, 0.09, 0.16],
                                 *fill_white,
                             ) {
@@ -1355,6 +1414,29 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                             }
                         }
                     });
+                    ui.add_space(6.0);
+                    let wm_preview = if text.trim().is_empty() { "TASLAK" } else { text.trim() };
+                    let wm_col = Color32::from_rgba_unmultiplied(
+                        (color[0] * 255.0) as u8,
+                        (color[1] * 255.0) as u8,
+                        (color[2] * 255.0) as u8,
+                        ((*opacity * 255.0).clamp(40.0, 230.0)) as u8,
+                    );
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(340.0);
+                            ui.centered_and_justified(|ui| {
+                                ui.label(
+                                    egui::RichText::new(wm_preview)
+                                        .font(crate::pdf_engine::PdfFontChoice::HelveticaBold.preview_font((*font_size * 0.45).clamp(14.0, 28.0)))
+                                        .color(wm_col),
+                                );
+                            });
+                        });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {

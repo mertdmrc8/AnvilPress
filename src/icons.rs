@@ -78,7 +78,7 @@ fn fluent_glyph(icon: Icon) -> Option<&'static str> {
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     let c = Pos2::new(rect.center().x.round(), rect.center().y.round());
     let s = rect.width().min(rect.height());
-    if crate::fonts::has_fluent_icons() {
+    if crate::fonts::has_fluent_icons(painter.ctx()) {
         if let Some(glyph) = fluent_glyph(icon) {
             let glyph_px = (s * 0.86).round().clamp(11.0, 24.0);
             painter.text(
