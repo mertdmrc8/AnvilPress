@@ -24,17 +24,18 @@ use crate::pdf_engine::{
     auto_generate_bookmarks_from_slice, compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf,
     default_stamps_dir, embed_signature_or_stamp_in_slice, encode_rgba_to_png,
     extract_embedded_images_from_slice, extract_form_fields_from_slice,
-    extract_image_preview_rgba, extract_outlines_from_slice, extract_pages_from_slice,
-    extract_single_page_text_from_slice, fill_form_in_slice, inspect_page_images_from_slice,
-    inspect_pdf_metadata_from_slice, load_stamp_library_from_dir, parse_pdf_metadata_only,
-    read_metadata_from_slice, read_pdf_bookmarks_from_slice, remove_page_image_from_slice,
-    replace_page_image_from_slice, run_windows_ocr_on_bytes, search_text_in_bytes,
-    split_pdf_at_page_to_files, transform_page_image_from_slice,
-    update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice,
-    CompressionPreset, ExtractedImageInfo, OutlineItem, PageImageInfo, PageNumberConfig,
-    PdfBookmarkItem, PdfDiffReport, PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfWorkspace,
-    RedactionRect, RedactionReport, RenderEngine, SearchHit, ShapeKind, StampLibraryEntry,
-    StampPlacement, WatermarkHeaderConfig,
+    extract_image_preview_rgba, extract_outlines_from_slice,
+    extract_pages_from_slice_with_options, extract_single_page_text_from_slice,
+    fill_form_in_slice, inspect_page_images_from_slice, inspect_pdf_metadata_from_slice,
+    load_stamp_library_from_dir, parse_pdf_metadata_only, read_metadata_from_slice,
+    read_pdf_bookmarks_from_slice, remove_page_image_from_slice, replace_page_image_from_slice,
+    run_windows_ocr_on_bytes, search_text_in_bytes_with_options, split_pdf_at_page_to_files,
+    transform_page_image_from_slice, update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic,
+    write_pdf_bookmarks_to_slice, CompressionPreset, ExtractedImageInfo, OutlineItem,
+    PageImageInfo, PageNumberConfig, PdfBookmarkItem, PdfDiffReport, PdfFontChoice, PdfFormField,
+    PdfMetadataInfo, PdfWorkspace, RedactionRect, RedactionReport, RenderEngine, SearchHit,
+    SearchOptions, SearchResults, ShapeKind, StampLibraryEntry, StampPlacement,
+    WatermarkHeaderConfig,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -126,6 +127,11 @@ pub enum CommandModal {
     },
     Extract {
         range: String,
+        preserve_order: bool,
+        deduplicate: bool,
+        copy_bookmarks: bool,
+        last_saved_path: Option<PathBuf>,
+        last_saved_count: usize,
     },
     Split {
         split_from_page: usize,
@@ -250,6 +256,8 @@ enum WorkerReq {
         bytes: Arc<Vec<u8>>,
         page_count: usize,
         query: String,
+        turkish_exact: bool,
+        whole_word: bool,
     },
     Compress {
         rev: u64,
@@ -344,6 +352,7 @@ enum WorkerReq {
     ExtractPages {
         bytes: Arc<Vec<u8>>,
         pages: Vec<usize>,
+        copy_bookmarks: bool,
         target: PathBuf,
     },
     ComparePdfs {
@@ -400,7 +409,9 @@ enum WorkerResp {
     SearchDone {
         rev: u64,
         query: String,
-        hits: Vec<SearchHit>,
+        turkish_exact: bool,
+        whole_word: bool,
+        results: SearchResults,
     },
     CompressDone {
         rev: u64,
@@ -412,6 +423,11 @@ enum WorkerResp {
     },
     ConvertDone {
         target: PathBuf,
+        result: Result<(), String>,
+    },
+    ExtractDone {
+        target: PathBuf,
+        page_count: usize,
         result: Result<(), String>,
     },
     PageImagesInspected {
@@ -764,9 +780,25 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                         bytes,
                         page_count,
                         query,
+                        turkish_exact,
+                        whole_word,
                     } => {
-                        let hits = search_text_in_bytes(bytes.as_slice(), page_count, &query);
-                        WorkerResp::SearchDone { rev, query, hits }
+                        let results = search_text_in_bytes_with_options(
+                            bytes.as_slice(),
+                            page_count,
+                            &query,
+                            SearchOptions {
+                                turkish_exact,
+                                whole_word,
+                            },
+                        );
+                        WorkerResp::SearchDone {
+                            rev,
+                            query,
+                            turkish_exact,
+                            whole_word,
+                            results,
+                        }
                     }
                     WorkerReq::Compress { rev, bytes, preset } => {
                         let res = compress_pdf_bytes(bytes.as_slice(), preset);
@@ -1081,12 +1113,19 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                     WorkerReq::ExtractPages {
                         bytes,
                         pages,
+                        copy_bookmarks,
                         target,
                     } => {
-                        let res = extract_pages_from_slice(bytes.as_slice(), &pages)
-                            .and_then(|out| write_bytes_atomic(&target, &out));
-                        WorkerResp::ConvertDone {
+                        let page_count = pages.len();
+                        let res = extract_pages_from_slice_with_options(
+                            bytes.as_slice(),
+                            &pages,
+                            copy_bookmarks,
+                        )
+                        .and_then(|out| write_bytes_atomic(&target, &out));
+                        WorkerResp::ExtractDone {
                             target,
+                            page_count,
                             result: res,
                         }
                     }
@@ -1190,6 +1229,8 @@ pub struct AnvilPressApp {
     pub drag_cur_norm: Option<[f32; 2]>,
     pub pending_scroll_to_page: Option<usize>,
     scroll_settle_frames: u8,
+    last_canvas_scroll_y: f32,
+    user_scroll_grace_frames: u8,
 
     pub pending_image_bytes: Option<Vec<u8>>,
     pub pending_image_is_signature: bool,
@@ -1231,11 +1272,16 @@ pub struct AnvilPressApp {
     pub search_open: bool,
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
+    pub search_total_occurrences: usize,
+    pub search_matching_lines: usize,
+    pub search_turkish_exact: bool,
+    pub search_whole_word: bool,
     pub search_idx: usize,
     pub search_pending_since: Option<Instant>,
     pub search_busy: bool,
 
     pub status_msg: Option<(String, bool)>,
+    pub last_extracted_pdf: Option<PathBuf>,
     pub busy_label: Option<String>,
     pub ram_mb: f64,
     last_ram_poll: Instant,
@@ -1307,6 +1353,8 @@ impl AnvilPressApp {
             drag_cur_norm: None,
             pending_scroll_to_page: None,
             scroll_settle_frames: 0,
+            last_canvas_scroll_y: 0.0,
+            user_scroll_grace_frames: 0,
             pending_image_bytes: None,
             pending_image_is_signature: false,
             pending_image_rect: [0.25, 0.25, 0.75, 0.55],
@@ -1343,10 +1391,15 @@ impl AnvilPressApp {
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
+            search_total_occurrences: 0,
+            search_matching_lines: 0,
+            search_turkish_exact: true,
+            search_whole_word: false,
             search_idx: 0,
             search_pending_since: None,
             search_busy: false,
             status_msg: None,
+            last_extracted_pdf: None,
             busy_label: None,
             ram_mb: read_rss_mb(),
             last_ram_poll: Instant::now(),
@@ -1539,12 +1592,18 @@ impl AnvilPressApp {
         });
     }
 
-    pub fn request_extract_pages_async(&mut self, pages: Vec<usize>, target: PathBuf) {
+    pub fn request_extract_pages_async(
+        &mut self,
+        pages: Vec<usize>,
+        copy_bookmarks: bool,
+        target: PathBuf,
+    ) {
         let Some(ref bytes) = self.ws.bytes else { return };
         self.busy_label = Some(format!("{} sayfa PDF olarak çıkarılıyor...", pages.len()));
         let _ = self.worker_tx.send(WorkerReq::ExtractPages {
             bytes: Arc::clone(bytes),
             pages,
+            copy_bookmarks,
             target,
         });
     }
@@ -1657,6 +1716,7 @@ impl AnvilPressApp {
             self.redaction_state.redact_iban,
             self.redaction_state.scrub_metadata,
         )?;
+        self.ws.selected_page = self.current_page;
         self.ws.commit_edited_bytes(out)?;
         self.redaction_state.rects.clear();
         self.redaction_state.last_report = Some(report.clone());
@@ -1731,6 +1791,7 @@ impl AnvilPressApp {
             scale,
             timestamp_text,
         )?;
+        self.ws.selected_page = self.current_page;
         self.ws.commit_edited_bytes(out)?;
         self.invalidate_textures();
         self.status_msg = Some((
@@ -1790,6 +1851,7 @@ impl AnvilPressApp {
             .as_ref()
             .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
         let out = write_pdf_bookmarks_to_slice(raw.as_slice(), &self.bookmarks_state.items)?;
+        self.ws.selected_page = self.current_page;
         self.ws.commit_edited_bytes(out)?;
         self.invalidate_textures();
         self.outlines = self
@@ -1851,15 +1913,43 @@ impl AnvilPressApp {
         }
     }
 
-    pub fn jump_to_page(&mut self, page_idx: usize) {
+    pub fn lock_page_view(&mut self, page_idx: usize) {
         let total = self.ws.page_count();
         if total == 0 {
             return;
         }
         let target = page_idx.min(total - 1);
         self.current_page = target;
+        self.ws.selected_page = target;
+        self.page_jump_buf = (target + 1).to_string();
+        self.page_jump_synced_page = target;
         self.pending_scroll_to_page = Some(target);
-        self.scroll_settle_frames = 2;
+        self.scroll_settle_frames = 4;
+        self.user_scroll_grace_frames = 0;
+    }
+
+    pub fn jump_to_page(&mut self, page_idx: usize) {
+        self.lock_page_view(page_idx);
+    }
+
+    pub fn perform_undo(&mut self) -> Result<(), String> {
+        self.ws.selected_page = self.current_page;
+        self.ws.undo()?;
+        let restored = self.ws.selected_page;
+        self.invalidate_textures();
+        self.lock_page_view(restored);
+        self.status_msg = Some(("Son işlem geri alındı.".into(), false));
+        Ok(())
+    }
+
+    pub fn perform_redo(&mut self) -> Result<(), String> {
+        self.ws.selected_page = self.current_page;
+        self.ws.redo()?;
+        let restored = self.ws.selected_page;
+        self.invalidate_textures();
+        self.lock_page_view(restored);
+        self.status_msg = Some(("İşlem yinelendi.".into(), false));
+        Ok(())
     }
 
     pub fn set_pending_image_bytes(
@@ -2325,6 +2415,10 @@ impl AnvilPressApp {
                         Ok((arc, sizes)) => {
                             let count = sizes.len();
                             self.ws.set_loaded_document(arc, sizes, Some(path.clone()));
+                            self.last_extracted_pdf = None;
+                            self.search_hits.clear();
+                            self.search_total_occurrences = 0;
+                            self.search_matching_lines = 0;
                             self.jump_to_page(0);
                             self.clear_pending_overlays();
                             self.invalidate_textures();
@@ -2357,6 +2451,7 @@ impl AnvilPressApp {
                         Ok(bytes) => {
                             let was_open = self.ws.is_open();
                             let r = if was_open {
+                                self.ws.selected_page = self.current_page;
                                 self.ws.commit_edited_bytes(bytes)
                             } else {
                                 self.ws.open_bytes(bytes, None).map(|()| {
@@ -2468,12 +2563,24 @@ impl AnvilPressApp {
                         }
                     }
                 }
-                WorkerResp::SearchDone { rev, query, hits } => {
+                WorkerResp::SearchDone {
+                    rev,
+                    query,
+                    turkish_exact,
+                    whole_word,
+                    results,
+                } => {
                     self.search_busy = false;
-                    if rev != self.ws.revision || query != self.search_query {
+                    if rev != self.ws.revision
+                        || query != self.search_query
+                        || turkish_exact != self.search_turkish_exact
+                        || whole_word != self.search_whole_word
+                    {
                         continue;
                     }
-                    self.search_hits = hits;
+                    self.search_total_occurrences = results.total_occurrences;
+                    self.search_matching_lines = results.matching_lines;
+                    self.search_hits = results.hits;
                     self.search_idx = 0;
                     if let Some(first) = self.search_hits.first() {
                         let pg = first.page_index;
@@ -2487,10 +2594,13 @@ impl AnvilPressApp {
                     self.busy_label = None;
                     match result {
                         Ok((out, before, after)) => {
+                            let keep = self.current_page;
+                            self.ws.selected_page = keep;
                             if let Err(e) = self.ws.commit_edited_bytes(out) {
                                 self.status_msg = Some((e, true));
                             } else {
                                 self.invalidate_textures();
+                                self.lock_page_view(keep);
                                 let saved_pct =
                                     (100.0 - (after as f64 * 100.0 / before.max(1) as f64))
                                         .max(0.0);
@@ -2515,10 +2625,13 @@ impl AnvilPressApp {
                     self.busy_label = None;
                     match result {
                         Ok((Some(out), n)) => {
+                            let keep = self.current_page;
+                            self.ws.selected_page = keep;
                             if let Err(e) = self.ws.commit_edited_bytes(out) {
                                 self.status_msg = Some((e, true));
                             } else {
                                 self.invalidate_textures();
+                                self.lock_page_view(keep);
                                 self.status_msg = Some((
                                     format!("{} sayfaya aranabilir OCR metin katmanı eklendi.", n),
                                     false,
@@ -2545,6 +2658,39 @@ impl AnvilPressApp {
                             ));
                         }
                         Err(e) => self.status_msg = Some((e, true)),
+                    }
+                }
+                WorkerResp::ExtractDone {
+                    target,
+                    page_count,
+                    result,
+                } => {
+                    self.busy_label = None;
+                    match result {
+                        Ok(()) => {
+                            self.last_extracted_pdf = Some(target.clone());
+                            if let Some(CommandModal::Extract {
+                                last_saved_path,
+                                last_saved_count,
+                                ..
+                            }) = self.command_modal.as_mut()
+                            {
+                                *last_saved_path = Some(target.clone());
+                                *last_saved_count = page_count;
+                            }
+                            self.status_msg = Some((
+                                format!(
+                                    "{} sayfa çıkarıldı: {}",
+                                    page_count,
+                                    target.display()
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.modal_error = Some(e.clone());
+                            self.status_msg = Some((e, true));
+                        }
                     }
                 }
                 WorkerResp::PageImagesInspected {
@@ -2591,10 +2737,13 @@ impl AnvilPressApp {
                     self.busy_label = None;
                     match result {
                         Ok(new_bytes) => {
+                            let keep = self.current_page;
+                            self.ws.selected_page = keep;
                             if let Err(e) = self.ws.commit_edited_bytes(new_bytes) {
                                 self.status_msg = Some((e, true));
                             } else {
                                 self.invalidate_textures();
+                                self.lock_page_view(keep);
                                 self.status_msg = Some((label, false));
                                 if self.tool_mode == ToolMode::EditImage {
                                     self.request_inspect_page_images(self.current_page);
@@ -2824,6 +2973,8 @@ impl AnvilPressApp {
     fn dispatch_search_now(&mut self) {
         if self.search_query.trim().is_empty() {
             self.search_hits.clear();
+            self.search_total_occurrences = 0;
+            self.search_matching_lines = 0;
             self.search_idx = 0;
             self.search_busy = false;
             return;
@@ -2835,6 +2986,8 @@ impl AnvilPressApp {
                 bytes: Arc::clone(bytes),
                 page_count: self.ws.page_count(),
                 query: self.search_query.clone(),
+                turkish_exact: self.search_turkish_exact,
+                whole_word: self.search_whole_word,
             });
         }
     }
@@ -3050,11 +3203,8 @@ impl AnvilPressApp {
         // Metin kutusunda yazarken Ctrl+Z/Ctrl+Y/Enter/PageUp-Down belgeyi ETKİLEMEMELİ (H2)!
         if !typing {
             if ctrl && ctx.input(|i| i.key_pressed(Key::Z)) && !shift && self.ws.can_undo() {
-                if let Err(e) = self.ws.undo() {
+                if let Err(e) = self.perform_undo() {
                     self.status_msg = Some((e, true));
-                } else {
-                    self.invalidate_textures();
-                    self.status_msg = Some(("Son işlem geri alındı.".into(), false));
                 }
             }
             if ctrl
@@ -3062,11 +3212,8 @@ impl AnvilPressApp {
                     || (shift && ctx.input(|i| i.key_pressed(Key::Z))))
                 && self.ws.can_redo()
             {
-                if let Err(e) = self.ws.redo() {
+                if let Err(e) = self.perform_redo() {
                     self.status_msg = Some((e, true));
-                } else {
-                    self.invalidate_textures();
-                    self.status_msg = Some(("İşlem yinelendi.".into(), false));
                 }
             }
             if self.ws.is_open() {
@@ -3226,6 +3373,7 @@ impl AnvilPressApp {
 
         self.last_banner_rect = None;
         self.last_canvas_rect = None;
+        self.ws.selected_page = self.current_page;
 
         self.poll_worker(ctx);
         self.poll_updates(ctx);
@@ -3534,8 +3682,8 @@ impl AnvilPressApp {
                         if top_icon_btn(ui, Icon::Undo, top_icon, light_top, "Geri Al (Ctrl+Z)")
                             .clicked()
                         {
-                            if self.ws.undo().is_ok() {
-                                self.invalidate_textures();
+                            if let Err(e) = self.perform_undo() {
+                                self.status_msg = Some((e, true));
                             }
                         }
                     });
@@ -3543,8 +3691,8 @@ impl AnvilPressApp {
                         if top_icon_btn(ui, Icon::Redo, top_icon, light_top, "Yinele (Ctrl+Y)")
                             .clicked()
                         {
-                            if self.ws.redo().is_ok() {
-                                self.invalidate_textures();
+                            if let Err(e) = self.perform_redo() {
+                                self.status_msg = Some((e, true));
                             }
                         }
                     });
@@ -3737,6 +3885,7 @@ impl AnvilPressApp {
                         .clicked()
                     {
                         self.view_layout = ViewLayout::SingleContinuous;
+                        self.lock_page_view(self.current_page);
                     }
                     if ui
                         .selectable_label(spread, "Çift")
@@ -3744,6 +3893,7 @@ impl AnvilPressApp {
                         .clicked()
                     {
                         self.view_layout = ViewLayout::FacingPages;
+                        self.lock_page_view(self.current_page);
                     }
 
                     ui.add_space(8.0);
@@ -3848,8 +3998,10 @@ impl AnvilPressApp {
 
     fn draw_pages_panel(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::SidePanel::left("anvilpress_pages_panel")
-            .exact_width(172.0)
-            .resizable(false)
+            .default_width(210.0)
+            .min_width(170.0)
+            .max_width(420.0)
+            .resizable(true)
             .frame(
                 Frame::new()
                     .fill(pal.sidebar_bg)
@@ -3858,25 +4010,29 @@ impl AnvilPressApp {
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    if ui
+                    let r_pg = ui
                         .selectable_label(
                             self.left_tab == LeftTab::Pages,
                             egui::RichText::new(format!("Sayfalar ({})", self.ws.page_count()))
                                 .font(bold_font(11.0)),
                         )
-                        .on_hover_text("Sayfa küçük resimleri (sağ tık ile sayfa işlemleri)")
-                        .clicked()
-                    {
+                        .on_hover_text("Sayfa küçük resimleri (sağ tık ile sayfa işlemleri)");
+                    if r_pg.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r_pg.clicked() {
                         self.left_tab = LeftTab::Pages;
                     }
-                    if ui
+                    let r_bm = ui
                         .selectable_label(
                             self.left_tab == LeftTab::Bookmarks,
                             egui::RichText::new("İçindekiler").font(bold_font(11.0)),
                         )
-                        .on_hover_text("PDF içindeki bölüm başlıkları / yer imleri")
-                        .clicked()
-                    {
+                        .on_hover_text("PDF içindeki bölüm başlıkları / yer imleri");
+                    if r_bm.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r_bm.clicked() {
                         self.left_tab = LeftTab::Bookmarks;
                         if self.ws.is_open() {
                             self.ensure_outlines_loaded();
@@ -3896,8 +4052,9 @@ impl AnvilPressApp {
 
                 if self.left_tab == LeftTab::Bookmarks {
                     self.ensure_outlines_loaded();
+                    let btn_w = ui.available_width().max(140.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Yer İmlerini Düzenle", 156.0)
+                        if fluent_secondary_btn(ui, pal, "Yer İmlerini Düzenle", btn_w)
                             .on_hover_text(
                                 "Yer imi ekle, düzenle, sırala veya otomatik içindekiler üret",
                             )
@@ -3930,33 +4087,103 @@ impl AnvilPressApp {
                             .id_salt("ap_outlines_scroll")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                let row_w = ui.available_width().max(140.0);
+                                let page_col_w = 38.0_f32;
                                 for item in &items {
-                                    let indent = (item.depth as f32 * 10.0).min(40.0);
+                                    let indent = (item.depth as f32 * 10.0).min(36.0);
                                     let active = item.page_index == self.current_page;
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(indent);
-                                        let r = ui
-                                            .selectable_label(
-                                                active,
-                                                egui::RichText::new(format!(
-                                                    "{}  (s.{})",
-                                                    item.title,
-                                                    item.page_index + 1
-                                                ))
-                                                .font(if active {
-                                                    bold_font(10.8)
-                                                } else {
-                                                    regular_font(10.6)
-                                                }),
-                                            )
-                                            .on_hover_text(format!(
-                                                "Sayfa {} konumuna git",
-                                                item.page_index + 1
-                                            ));
-                                        if r.clicked() {
-                                            self.jump_to_page(item.page_index);
+                                    let title_w =
+                                        (row_w - indent - page_col_w - 18.0).max(60.0);
+                                    let fr = Frame::new()
+                                        .fill(if active {
+                                            pal.btn_active_bg
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .stroke(if active {
+                                            Stroke::new(1.0_f32, pal.accent_bright)
+                                        } else {
+                                            Stroke::NONE
+                                        })
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(5, 4))
+                                        .show(ui, |ui| {
+                                            ui.set_width((row_w - 4.0).max(130.0));
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+                                                if indent > 0.0 {
+                                                    ui.add_space(indent);
+                                                }
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(title_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::LEFT),
+                                                    |ui| {
+                                                        ui.set_width(title_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&item.title)
+                                                                    .font(if active {
+                                                                        bold_font(10.6)
+                                                                    } else {
+                                                                        regular_font(10.4)
+                                                                    })
+                                                                    .color(if active {
+                                                                        pal.accent_bright
+                                                                    } else {
+                                                                        pal.text_primary
+                                                                    }),
+                                                            )
+                                                            .wrap()
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(page_col_w, 0.0),
+                                                    egui::Layout::top_down(egui::Align::RIGHT),
+                                                    |ui| {
+                                                        ui.set_width(page_col_w);
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(format!(
+                                                                    "s.{}",
+                                                                    item.page_index + 1
+                                                                ))
+                                                                .font(bold_font(10.0))
+                                                                .color(if active {
+                                                                    pal.accent_bright
+                                                                } else {
+                                                                    pal.text_muted
+                                                                }),
+                                                            )
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    let r = fr.response.interact(Sense::click());
+                                    if r.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        if !active {
+                                            ui.painter().rect_stroke(
+                                                r.rect,
+                                                CornerRadius::same(5),
+                                                Stroke::new(1.0_f32, pal.border),
+                                                egui::StrokeKind::Inside,
+                                            );
                                         }
-                                    });
+                                    }
+                                    if r.on_hover_text(format!(
+                                        "{}\nSayfa {} konumuna git",
+                                        item.title,
+                                        item.page_index + 1
+                                    ))
+                                    .clicked()
+                                    {
+                                        self.jump_to_page(item.page_index);
+                                    }
+                                    ui.add_space(2.0);
                                 }
                             });
                     }
@@ -3977,6 +4204,8 @@ impl AnvilPressApp {
                     .id_salt("ap_thumbs_scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let card_w = (ui.available_width() - 6.0).clamp(138.0, 260.0);
+                        let thumb_w = (card_w - 14.0).clamp(118.0, 232.0);
                         for idx in 0..total {
                             let active = idx == self.current_page;
                             let (pw, ph) = self
@@ -3985,11 +4214,10 @@ impl AnvilPressApp {
                                 .get(idx)
                                 .copied()
                                 .unwrap_or((595.0, 842.0));
-                            let thumb_w = 132.0_f32;
-                            let thumb_h = (thumb_w * (ph / pw.max(1.0))).clamp(64.0, 176.0);
+                            let thumb_h = (thumb_w * (ph / pw.max(1.0))).clamp(64.0, 220.0);
 
                             let (card_r, resp) = ui.allocate_exact_size(
-                                Vec2::new(146.0, thumb_h + 26.0),
+                                Vec2::new(card_w, thumb_h + 26.0),
                                 Sense::click(),
                             );
                             // GÖRÜNÜR ALAN SANALLAŞTIRMASI (C2): yalnızca ekranda görünen sayfalar çizilir!
@@ -4115,7 +4343,7 @@ impl AnvilPressApp {
                                         action = Some(ThumbCtxAction::Rotate(idx, -90));
                                         ui.close_menu();
                                     }
-                                    if ui.button("Sayfayı Çoğalt").clicked() {
+                                    if ui.button(format!("{}. sayfayı çoğalt", idx + 1)).clicked() {
                                         action = Some(ThumbCtxAction::Duplicate(idx));
                                         ui.close_menu();
                                     }
@@ -4148,10 +4376,11 @@ impl AnvilPressApp {
 
                 match action {
                     Some(ThumbCtxAction::Reorder(from, to)) => {
+                        self.ws.selected_page = self.current_page;
                         match self.ws.reorder_page(from, to) {
                             Ok(()) => {
-                                self.jump_to_page(to);
                                 self.invalidate_textures();
+                                self.lock_page_view(to);
                                 self.status_msg = Some((
                                     format!("Sayfa {} → {} konumuna taşındı.", from + 1, to + 1),
                                     false,
@@ -4161,42 +4390,55 @@ impl AnvilPressApp {
                         }
                     }
                     Some(ThumbCtxAction::Rotate(idx, deg)) => {
+                        let keep_page = self.current_page;
+                        self.ws.selected_page = keep_page;
                         match self.ws.rotate_pages(&[idx], deg) {
                             Ok(()) => {
                                 self.invalidate_textures();
+                                self.lock_page_view(keep_page);
                                 self.status_msg =
                                     Some((format!("Sayfa {} döndürüldü.", idx + 1), false));
                             }
                             Err(e) => self.status_msg = Some((e, true)),
                         }
                     }
-                    Some(ThumbCtxAction::Duplicate(idx)) => match self.ws.duplicate_page(idx) {
-                        Ok(new_idx) => {
-                            self.jump_to_page(new_idx);
-                            self.invalidate_textures();
-                            self.status_msg =
-                                Some((format!("Sayfa {} çoğaltıldı.", idx + 1), false));
+                    Some(ThumbCtxAction::Duplicate(idx)) => {
+                        self.ws.selected_page = self.current_page;
+                        match self.ws.duplicate_page(idx) {
+                            Ok(new_idx) => {
+                                self.invalidate_textures();
+                                self.lock_page_view(new_idx);
+                                self.status_msg =
+                                    Some((format!("{}. sayfa çoğaltıldı.", idx + 1), false));
+                            }
+                            Err(e) => self.status_msg = Some((e, true)),
                         }
-                        Err(e) => self.status_msg = Some((e, true)),
-                    },
+                    }
                     Some(ThumbCtxAction::InsertBlank(idx)) => {
+                        self.ws.selected_page = self.current_page;
                         match self.ws.insert_blank_page(idx) {
                             Ok(new_idx) => {
-                                self.jump_to_page(new_idx);
                                 self.invalidate_textures();
+                                self.lock_page_view(new_idx);
                                 self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
                             }
                             Err(e) => self.status_msg = Some((e, true)),
                         }
                     }
-                    Some(ThumbCtxAction::Delete(idx)) => match self.ws.delete_pages(&[idx]) {
-                        Ok(()) => {
-                            self.invalidate_textures();
-                            self.status_msg =
-                                Some((format!("Sayfa {} silindi.", idx + 1), false));
+                    Some(ThumbCtxAction::Delete(idx)) => {
+                        let pre_page = self.current_page;
+                        self.ws.selected_page = pre_page;
+                        match self.ws.delete_pages(&[idx]) {
+                            Ok(()) => {
+                                self.invalidate_textures();
+                                let keep = pre_page.min(self.ws.page_count().saturating_sub(1));
+                                self.lock_page_view(keep);
+                                self.status_msg =
+                                    Some((format!("Sayfa {} silindi.", idx + 1), false));
+                            }
+                            Err(e) => self.status_msg = Some((e, true)),
                         }
-                        Err(e) => self.status_msg = Some((e, true)),
-                    },
+                    }
                     None => {}
                 }
             });
@@ -4545,15 +4787,21 @@ impl AnvilPressApp {
                                 .color(pal.text_muted),
                             );
                         } else {
+                            let dup_dyn_label = format!("{}. sayfayı çoğalt", self.current_page + 1);
                             for &(id, lbl, icon, _, needs_doc, is_danger, tip) in all_tools {
                                 if !self.settings.is_favorite(id) {
                                     continue;
                                 }
                                 let enabled = (!needs_doc || has_doc) && self.busy_label.is_none();
                                 let active = self.is_tool_active(id);
+                                let display_lbl = if id == "duplicate" && self.ws.is_open() {
+                                    dup_dyn_label.as_str()
+                                } else {
+                                    lbl
+                                };
                                 if tool_row_btn(
-                                    ui, ctx, pal, icon, lbl, tip, active, enabled, is_danger, true,
-                                    &mut toggle_fav, "fav", id,
+                                    ui, ctx, pal, icon, display_lbl, tip, active, enabled,
+                                    is_danger, true, &mut toggle_fav, "fav", id,
                                 ) {
                                     triggered = Some(id);
                                 }
@@ -4561,6 +4809,7 @@ impl AnvilPressApp {
                         }
                         ui.add_space(8.0);
 
+                        let dup_dyn_label = format!("{}. sayfayı çoğalt", self.current_page + 1);
                         for (group_key, group_title) in [
                             ("sayfa", "SAYFA İŞLEMLERİ"),
                             ("duzen", "DÜZENLEME"),
@@ -4579,9 +4828,14 @@ impl AnvilPressApp {
                                 let enabled = (!needs_doc || has_doc) && self.busy_label.is_none();
                                 let active = self.is_tool_active(id);
                                 let fav = self.settings.is_favorite(id);
+                                let display_lbl = if id == "duplicate" && self.ws.is_open() {
+                                    dup_dyn_label.as_str()
+                                } else {
+                                    lbl
+                                };
                                 if tool_row_btn(
-                                    ui, ctx, pal, icon, lbl, tip, active, enabled, is_danger, fav,
-                                    &mut toggle_fav, group_key, id,
+                                    ui, ctx, pal, icon, display_lbl, tip, active, enabled,
+                                    is_danger, fav, &mut toggle_fav, group_key, id,
                                 ) {
                                     triggered = Some(id);
                                 }
@@ -4602,11 +4856,8 @@ impl AnvilPressApp {
                         .inner
                         .on_hover_text("Son yapılan işlemi geri alır (Ctrl+Z)");
                     if ur.clicked() && can_u {
-                        if let Err(e) = self.ws.undo() {
+                        if let Err(e) = self.perform_undo() {
                             self.status_msg = Some((e, true));
-                        } else {
-                            self.invalidate_textures();
-                            self.status_msg = Some(("Son işlem geri alındı.".into(), false));
                         }
                     }
                     let rr = ui
@@ -4616,11 +4867,8 @@ impl AnvilPressApp {
                         .inner
                         .on_hover_text("Geri alınan işlemi yeniden uygular (Ctrl+Y)");
                     if rr.clicked() && can_r {
-                        if let Err(e) = self.ws.redo() {
+                        if let Err(e) = self.perform_redo() {
                             self.status_msg = Some((e, true));
-                        } else {
-                            self.invalidate_textures();
-                            self.status_msg = Some(("İşlem yinelendi.".into(), false));
                         }
                     }
                 });
@@ -4654,22 +4902,30 @@ impl AnvilPressApp {
     fn execute_tool_action(&mut self, ctx: &egui::Context, id: &str) {
         self.modal_error = None;
         match id {
-            "blank" => match self.ws.insert_blank_page(self.current_page) {
-                Ok(new_idx) => {
-                    self.jump_to_page(new_idx);
-                    self.invalidate_textures();
-                    self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
+            "blank" => {
+                self.ws.selected_page = self.current_page;
+                match self.ws.insert_blank_page(self.current_page) {
+                    Ok(new_idx) => {
+                        self.invalidate_textures();
+                        self.lock_page_view(new_idx);
+                        self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
+                    }
+                    Err(e) => self.status_msg = Some((e, true)),
                 }
-                Err(e) => self.status_msg = Some((e, true)),
-            },
-            "duplicate" => match self.ws.duplicate_page(self.current_page) {
-                Ok(new_idx) => {
-                    self.jump_to_page(new_idx);
-                    self.invalidate_textures();
-                    self.status_msg = Some(("Sayfa çoğaltıldı.".into(), false));
+            }
+            "duplicate" => {
+                let target_idx = self.current_page;
+                self.ws.selected_page = target_idx;
+                match self.ws.duplicate_page(target_idx) {
+                    Ok(new_idx) => {
+                        self.invalidate_textures();
+                        self.lock_page_view(new_idx);
+                        self.status_msg =
+                            Some((format!("{}. sayfa çoğaltıldı.", target_idx + 1), false));
+                    }
+                    Err(e) => self.status_msg = Some((e, true)),
                 }
-                Err(e) => self.status_msg = Some((e, true)),
-            },
+            }
             "insert" => {
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title("Araya Eklenecek PDF Seçin")
@@ -4688,13 +4944,19 @@ impl AnvilPressApp {
                     self.request_merge_pdfs_async(files, None);
                 }
             }
-            "delete" => match self.ws.delete_pages(&[self.current_page]) {
-                Ok(()) => {
-                    self.invalidate_textures();
-                    self.status_msg = Some(("Sayfa silindi.".into(), false));
+            "delete" => {
+                let pre_page = self.current_page;
+                self.ws.selected_page = pre_page;
+                match self.ws.delete_pages(&[pre_page]) {
+                    Ok(()) => {
+                        self.invalidate_textures();
+                        let keep = pre_page.min(self.ws.page_count().saturating_sub(1));
+                        self.lock_page_view(keep);
+                        self.status_msg = Some(("Sayfa silindi.".into(), false));
+                    }
+                    Err(e) => self.status_msg = Some((e, true)),
                 }
-                Err(e) => self.status_msg = Some((e, true)),
-            },
+            }
             "rotate" => {
                 self.command_modal = Some(CommandModal::Rotate {
                     range: format!("{}", self.current_page + 1),
@@ -4705,6 +4967,11 @@ impl AnvilPressApp {
             "extract" => {
                 self.command_modal = Some(CommandModal::Extract {
                     range: format!("{}", self.current_page + 1),
+                    preserve_order: true,
+                    deduplicate: false,
+                    copy_bookmarks: true,
+                    last_saved_path: None,
+                    last_saved_count: 0,
                 });
             }
             "split" => {
@@ -4836,6 +5103,13 @@ impl AnvilPressApp {
             )
         };
         let mut close_clicked = false;
+        let mut open_extracted: Option<PathBuf> = None;
+        let extracted_path = if !is_err {
+            self.last_extracted_pdf.clone()
+        } else {
+            None
+        };
+        let action_btn_w = if extracted_path.is_some() { 150.0 } else { 0.0 };
         let fr = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
@@ -4844,7 +5118,7 @@ impl AnvilPressApp {
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(180.0);
                 ui.set_width(inner_w);
-                let text_w = (inner_w - 30.0).max(120.0);
+                let text_w = (inner_w - 30.0 - action_btn_w).max(120.0);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.allocate_ui_with_layout(
@@ -4861,6 +5135,13 @@ impl AnvilPressApp {
                             );
                         },
                     );
+                    if let Some(ref ep) = extracted_path {
+                        if fluent_primary_btn(ui, pal.accent, "Çıkarılan PDF'i Aç", 142.0)
+                            .clicked()
+                        {
+                            open_extracted = Some(ep.clone());
+                        }
+                    }
                     let cb = ui.add(
                         egui::Button::new(egui::RichText::new("×").font(bold_font(13.0)).color(fg))
                             .fill(Color32::TRANSPARENT)
@@ -4876,8 +5157,13 @@ impl AnvilPressApp {
                 });
             });
         self.last_banner_rect = Some(fr.response.rect);
+        if let Some(path) = open_extracted {
+            self.last_extracted_pdf = None;
+            self.request_open_pdf_async(path);
+        }
         if close_clicked {
             self.status_msg = None;
+            self.last_extracted_pdf = None;
         }
     }
 
@@ -5339,7 +5625,7 @@ impl AnvilPressApp {
                     ui.label(egui::RichText::new("Ara:").font(bold_font(11.2)));
                     let r = ui.add(
                         egui::TextEdit::singleline(&mut self.search_query)
-                            .desired_width(210.0)
+                            .desired_width(196.0)
                             .hint_text("Belgede kelime ara..."),
                     );
                     if r.changed() {
@@ -5349,6 +5635,42 @@ impl AnvilPressApp {
                         self.search_pending_since = None;
                         self.dispatch_search_now();
                     }
+
+                    // Türkçe duyarlı & Tam sözcük hızlı geçiş yongaları (P03)
+                    let tr_chip = ui
+                        .selectable_label(
+                            self.search_turkish_exact,
+                            egui::RichText::new("Türkçe duyarlı").font(bold_font(10.4)),
+                        )
+                        .on_hover_text(
+                            "Türkçe harfleri ayırt eder (FİŞ araması OFİS ile eşleşmez; İ↔i, I↔ı büyük/küçük harf duyarlıdır)",
+                        );
+                    if tr_chip.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if tr_chip.clicked() {
+                        self.search_turkish_exact = !self.search_turkish_exact;
+                        self.search_pending_since = None;
+                        self.dispatch_search_now();
+                    }
+
+                    let ww_chip = ui
+                        .selectable_label(
+                            self.search_whole_word,
+                            egui::RichText::new("Tam sözcük").font(bold_font(10.4)),
+                        )
+                        .on_hover_text(
+                            "Yalnızca tam sözcük eşleşmelerini bulur (ör. fiş araması afiş içinde eşleşmez)",
+                        );
+                    if ww_chip.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if ww_chip.clicked() {
+                        self.search_whole_word = !self.search_whole_word;
+                        self.search_pending_since = None;
+                        self.dispatch_search_now();
+                    }
+
                     let count = self.search_hits.len();
                     let status = if self.search_busy {
                         "Aranıyor...".to_string()
@@ -5357,7 +5679,13 @@ impl AnvilPressApp {
                     } else if count == 0 {
                         "Eşleşme yok".to_string()
                     } else {
-                        format!("{} / {}", self.search_idx + 1, count)
+                        format!(
+                            "{} / {}  •  {} eşleşme ({} satır)",
+                            self.search_idx + 1,
+                            count,
+                            self.search_total_occurrences,
+                            self.search_matching_lines
+                        )
                     };
                     ui.label(
                         egui::RichText::new(status)
@@ -5365,21 +5693,35 @@ impl AnvilPressApp {
                             .color(pal.text_muted),
                     );
                     if count > 0 {
-                        if ui.small_button("‹").clicked() {
+                        let prev_btn = ui.small_button("‹");
+                        if prev_btn.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if prev_btn.clicked() {
                             self.search_idx = (self.search_idx + count - 1) % count;
                             let pg = self.search_hits[self.search_idx].page_index;
                             self.jump_to_page(pg);
                         }
-                        if ui.small_button("›").clicked() {
+                        let next_btn = ui.small_button("›");
+                        if next_btn.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if next_btn.clicked() {
                             self.search_idx = (self.search_idx + 1) % count;
                             let pg = self.search_hits[self.search_idx].page_index;
                             self.jump_to_page(pg);
                         }
                         if let Some(hit) = self.search_hits.get(self.search_idx) {
+                            let occ_suffix = if hit.line_occurrences > 1 {
+                                format!(" [{}/{}]", hit.occurrence_in_line, hit.line_occurrences)
+                            } else {
+                                String::new()
+                            };
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "S.{}: {}",
+                                    "S.{}{}: {}",
                                     hit.page_index + 1,
+                                    occ_suffix,
                                     hit.snippet
                                 ))
                                 .font(regular_font(10.5))
@@ -5387,9 +5729,15 @@ impl AnvilPressApp {
                             );
                         }
                     }
-                    if ui.small_button("×").clicked() {
+                    let close_btn = ui.small_button("×");
+                    if close_btn.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if close_btn.clicked() {
                         self.search_open = false;
                         self.search_hits.clear();
+                        self.search_total_occurrences = 0;
+                        self.search_matching_lines = 0;
                         self.search_pending_since = None;
                     }
                 });
@@ -5556,7 +5904,7 @@ impl AnvilPressApp {
         self.last_effective_scale = target_scale;
 
         let scroll_target = self.pending_scroll_to_page.take();
-        let mut best_visible_page: Option<(usize, f32)> = None;
+        let mut best_visible_row: Option<(Vec<usize>, f32, f32)> = None;
         let ppp = ctx.pixels_per_point();
 
         // Çift sayfa (kitap/katalog) düzeninde satır gruplarını kur: [0], [1,2], [3,4], ...
@@ -5582,7 +5930,7 @@ impl AnvilPressApp {
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_down(Key::Space));
 
-        egui::ScrollArea::both()
+        let scroll_out = egui::ScrollArea::both()
             .id_salt("ap_pdf_canvas_scroll")
             .auto_shrink([false, false])
             .drag_to_scroll(space_pan)
@@ -5638,6 +5986,8 @@ impl AnvilPressApp {
                         }
                     });
 
+                    let mut row_best_ov = 0.0_f32;
+                    let mut row_best_ratio = 0.0_f32;
                     for (idx, page_r, page_resp) in allocated {
                         if scroll_target == Some(idx) {
                             ui.scroll_to_rect(
@@ -5648,8 +5998,10 @@ impl AnvilPressApp {
                         let ov_top = page_r.min.y.max(viewport_clip.min.y);
                         let ov_bot = page_r.max.y.min(viewport_clip.max.y);
                         let ov = (ov_bot - ov_top).max(0.0);
-                        if ov > best_visible_page.map(|(_, b)| b).unwrap_or(0.0) {
-                            best_visible_page = Some((idx, ov));
+                        let ratio = ov / page_r.height().max(1.0);
+                        if ratio > row_best_ratio || ((ratio - row_best_ratio).abs() < 0.01 && ov > row_best_ov) {
+                            row_best_ratio = ratio;
+                            row_best_ov = ov;
                         }
 
                         // GÖRÜNÜR ALAN SANALLAŞTIRMASI: yalnızca ekranda veya komşu sayfalar çizilir!
@@ -5688,23 +6040,25 @@ impl AnvilPressApp {
                                     Color32::from_rgb(100, 116, 139),
                                 );
                             }
-                            ui.painter().rect_stroke(
-                                page_r,
-                                0.0,
-                                Stroke::new(
-                                    if idx == self.current_page {
-                                        1.3_f32
-                                    } else {
-                                        1.0_f32
-                                    },
-                                    if idx == self.current_page {
-                                        pal.accent_bright.gamma_multiply(0.75)
-                                    } else {
-                                        pal.border
-                                    },
-                                ),
-                                egui::StrokeKind::Inside,
-                            );
+                            let is_active_page = idx == self.current_page;
+                            if is_active_page {
+                                ui.painter().rect_stroke(
+                                    page_r,
+                                    0.0,
+                                    Stroke::new(
+                                        if spread_mode { 2.6_f32 } else { 1.8_f32 },
+                                        pal.accent_bright,
+                                    ),
+                                    egui::StrokeKind::Outside,
+                                );
+                            } else {
+                                ui.painter().rect_stroke(
+                                    page_r,
+                                    0.0,
+                                    Stroke::new(1.0_f32, pal.border),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
 
                             // İşaretlenmiş bekleyen kalıcı karartma kutuları önizlemesi
                             for (ri, rbox) in self.redaction_state.rects.iter().enumerate() {
@@ -5742,10 +6096,20 @@ impl AnvilPressApp {
                                 }
                             }
 
-                            // Tuval sağ tık bağlam menüsü (Gezinme modunda)
+                            // Tuval sağ tık bağlam menüsü + çift sayfa aktif seçim (Gezinme modunda)
                             if self.tool_mode == ToolMode::Browse {
-                                if space_pan && page_resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                if page_resp.hovered() {
+                                    if space_pan {
+                                        ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                                    } else if spread_mode && idx != self.current_page {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                }
+                                if page_resp.clicked() || page_resp.secondary_clicked() {
+                                    self.current_page = idx;
+                                    self.ws.selected_page = idx;
+                                    self.page_jump_buf = (idx + 1).to_string();
+                                    self.page_jump_synced_page = idx;
                                 }
                                 let mut ctx_act: Option<&'static str> = None;
                                 page_resp.context_menu(|ui| {
@@ -5769,7 +6133,7 @@ impl AnvilPressApp {
                                         ctx_act = Some("rot90");
                                         ui.close_menu();
                                     }
-                                    if ui.button("Sayfayı Çoğalt").clicked() {
+                                    if ui.button(format!("{}. sayfayı çoğalt", idx + 1)).clicked() {
                                         ctx_act = Some("dup");
                                         ui.close_menu();
                                     }
@@ -5804,8 +6168,10 @@ impl AnvilPressApp {
                                 });
                                 match ctx_act {
                                     Some("rot90") => {
+                                        self.ws.selected_page = idx;
                                         if self.ws.rotate_pages(&[idx], 90).is_ok() {
                                             self.invalidate_textures();
+                                            self.lock_page_view(idx);
                                             self.status_msg = Some((
                                                 format!("Sayfa {} 90° döndürüldü.", idx + 1),
                                                 false,
@@ -5813,11 +6179,14 @@ impl AnvilPressApp {
                                         }
                                     }
                                     Some("dup") => {
+                                        self.ws.selected_page = idx;
                                         if let Ok(new_idx) = self.ws.duplicate_page(idx) {
-                                            self.jump_to_page(new_idx);
                                             self.invalidate_textures();
-                                            self.status_msg =
-                                                Some(("Sayfa çoğaltıldı.".into(), false));
+                                            self.lock_page_view(new_idx);
+                                            self.status_msg = Some((
+                                                format!("{}. sayfa çoğaltıldı.", idx + 1),
+                                                false,
+                                            ));
                                         }
                                     }
                                     Some("edit_image") => {
@@ -6339,9 +6708,11 @@ impl AnvilPressApp {
                                             let rect = [a[0], a[1], b[0], b[1]];
                                             match self.tool_mode {
                                                 ToolMode::Crop => {
+                                                    self.ws.selected_page = idx;
                                                     match self.ws.crop_page(idx, rect) {
                                                         Ok(()) => {
                                                             self.invalidate_textures();
+                                                            self.lock_page_view(idx);
                                                             self.tool_mode = ToolMode::Browse;
                                                             self.status_msg = Some((
                                                                 "Sayfa kırpıldı.".into(),
@@ -6474,16 +6845,53 @@ impl AnvilPressApp {
                     }
                     }
 
+                    if row_best_ov > 0.0 {
+                        let better = match best_visible_row {
+                            None => true,
+                            Some((_, best_ratio, best_ov)) => {
+                                row_best_ratio > best_ratio + 0.01
+                                    || ((row_best_ratio - best_ratio).abs() <= 0.01
+                                        && row_best_ov > best_ov)
+                            }
+                        };
+                        if better {
+                            best_visible_row = Some((row.clone(), row_best_ratio, row_best_ov));
+                        }
+                    }
+
                     ui.add_space(16.0);
                 }
             });
+
+        let scroll_y = scroll_out.state.offset.y;
+        let offset_moved = (scroll_y - self.last_canvas_scroll_y).abs() > 1.5;
+        let user_scroll_input = ctx.input(|i| {
+            i.raw_scroll_delta.y.abs() > 0.1
+                || i.smooth_scroll_delta.y.abs() > 0.1
+                || i.pointer.any_down()
+        });
+        if user_scroll_input && scroll_target.is_none() && self.scroll_settle_frames == 0 {
+            self.user_scroll_grace_frames = 6;
+        }
+        self.last_canvas_scroll_y = scroll_y;
 
         if scroll_target.is_some() {
             // Programatik atlama karesi: kaydırma ofsetinin oturmasını bekle
         } else if self.scroll_settle_frames > 0 {
             self.scroll_settle_frames -= 1;
-        } else if let Some((vis_idx, _)) = best_visible_page {
-            self.current_page = vis_idx;
+        } else if offset_moved && (user_scroll_input || self.user_scroll_grace_frames > 0) {
+            if let Some((vis_row, _, _)) = best_visible_row {
+                // Çift sayfa görünümünde kullanıcı sağ sayfayı seçtiyse görünür çift değişmediği sürece sol sayfaya geri zorlama!
+                if !vis_row.contains(&self.current_page) {
+                    if let Some(&first_in_row) = vis_row.first() {
+                        self.current_page = first_in_row;
+                        self.ws.selected_page = first_in_row;
+                    }
+                }
+            }
+        }
+        if !user_scroll_input && self.user_scroll_grace_frames > 0 {
+            self.user_scroll_grace_frames -= 1;
         }
     }
 }
@@ -6739,7 +7147,11 @@ fn tool_row_btn(
     };
     let icon_r = Rect::from_min_size(Pos2::new(r.min.x + 8.0, r.center().y - 7.5), Vec2::splat(15.0));
     paint_icon(ui.painter(), icon_r, icon, fg);
-    ui.painter().text(
+    let label_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+        Pos2::new(icon_r.max.x + 6.0, r.min.y),
+        Pos2::new(star_r.min.x - 4.0, r.max.y),
+    ));
+    label_clip.text(
         Pos2::new(icon_r.max.x + 8.0, r.center().y),
         Align2::LEFT_CENTER,
         label,

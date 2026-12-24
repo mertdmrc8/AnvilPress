@@ -146,6 +146,30 @@ impl HeaderFooterPos {
 pub struct SearchHit {
     pub page_index: usize,
     pub snippet: String,
+    pub occurrence_in_line: usize,
+    pub line_occurrences: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub turkish_exact: bool,
+    pub whole_word: bool,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            turkish_exact: true,
+            whole_word: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    pub total_occurrences: usize,
+    pub matching_lines: usize,
 }
 
 /// Arka plan işçi iş parçacığı için yeniden kullanılabilir `HayroPdf` + `RenderCache` tutucusu.
@@ -271,14 +295,21 @@ pub fn parse_pdf_metadata_only(data: Vec<u8>) -> Result<(Arc<Vec<u8>>, Vec<(f32,
     Ok((arc, sizes))
 }
 
+#[derive(Clone)]
+struct HistorySnapshot {
+    bytes: Arc<Vec<u8>>,
+    selected_page: usize,
+}
+
 pub struct PdfWorkspace {
     pub bytes: Option<Arc<Vec<u8>>>,
     pub page_sizes: Vec<(f32, f32)>,
     pub source_path: Option<PathBuf>,
     pub dirty: bool,
     pub revision: u64,
-    undo_stack: Vec<Arc<Vec<u8>>>,
-    redo_stack: Vec<Arc<Vec<u8>>>,
+    pub selected_page: usize,
+    undo_stack: Vec<HistorySnapshot>,
+    redo_stack: Vec<HistorySnapshot>,
     clean_undo_len: Option<usize>,
     notes_cache: HashMap<usize, Vec<PageNote>>,
     notes_cache_rev: u64,
@@ -292,6 +323,7 @@ impl Default for PdfWorkspace {
             source_path: None,
             dirty: false,
             revision: 0,
+            selected_page: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             clean_undo_len: Some(0),
@@ -348,6 +380,7 @@ impl PdfWorkspace {
         self.page_sizes = sizes;
         self.source_path = source_path;
         self.dirty = false;
+        self.selected_page = 0;
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.clean_undo_len = Some(0);
@@ -361,10 +394,10 @@ impl PdfWorkspace {
             self.undo_stack.remove(0);
             self.clean_undo_len = self.clean_undo_len.and_then(|c| c.checked_sub(1));
         }
-        let mut total: usize = self.undo_stack.iter().map(|b| b.len()).sum();
+        let mut total: usize = self.undo_stack.iter().map(|s| s.bytes.len()).sum();
         while total > HISTORY_MAX_BYTES && self.undo_stack.len() > 1 {
             let dropped = self.undo_stack.remove(0);
-            total = total.saturating_sub(dropped.len());
+            total = total.saturating_sub(dropped.bytes.len());
             self.clean_undo_len = self.clean_undo_len.and_then(|c| c.checked_sub(1));
         }
     }
@@ -377,7 +410,10 @@ impl PdfWorkspace {
             }
         }
         if let Some(prev) = self.bytes.take() {
-            self.undo_stack.push(prev);
+            self.undo_stack.push(HistorySnapshot {
+                bytes: prev,
+                selected_page: self.selected_page,
+            });
             self.trim_history_budget();
         }
         self.redo_stack.clear();
@@ -390,8 +426,8 @@ impl PdfWorkspace {
         Ok(())
     }
 
-    fn restore_snapshot(&mut self, snap: Arc<Vec<u8>>) -> Result<(), String> {
-        let hpdf = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(Arc::clone(&snap))))
+    fn restore_snapshot(&mut self, snap: HistorySnapshot) -> Result<(), String> {
+        let hpdf = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(Arc::clone(&snap.bytes))))
             .map_err(|_| "Geçmiş durumu yüklenirken hata oluştu.".to_string())?
             .map_err(|e| format!("Geçmiş durumu geçersiz: {:?}", e))?;
         let sizes: Vec<(f32, f32)> = hpdf
@@ -399,7 +435,8 @@ impl PdfWorkspace {
             .iter()
             .map(|p| p.render_dimensions())
             .collect();
-        self.bytes = Some(snap);
+        self.selected_page = snap.selected_page.min(sizes.len().saturating_sub(1));
+        self.bytes = Some(snap.bytes);
         self.page_sizes = sizes;
         self.dirty = self.clean_undo_len != Some(self.undo_stack.len());
         self.notes_cache.clear();
@@ -413,7 +450,10 @@ impl PdfWorkspace {
             return Err("Geri alınacak işlem yok.".to_string());
         };
         if let Some(cur) = self.bytes.clone() {
-            self.redo_stack.push(cur);
+            self.redo_stack.push(HistorySnapshot {
+                bytes: cur,
+                selected_page: self.selected_page,
+            });
         }
         self.restore_snapshot(prev)
     }
@@ -423,7 +463,10 @@ impl PdfWorkspace {
             return Err("Yinelenecek işlem yok.".to_string());
         };
         if let Some(cur) = self.bytes.clone() {
-            self.undo_stack.push(cur);
+            self.undo_stack.push(HistorySnapshot {
+                bytes: cur,
+                selected_page: self.selected_page,
+            });
         }
         self.restore_snapshot(next)
     }
@@ -1634,15 +1677,33 @@ pub fn extract_all_pages_text_from_slice(
     Ok(out)
 }
 
-pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<SearchHit> {
-    let q = fold_turkish(query.trim());
-    if q.is_empty() {
-        return Vec::new();
+fn is_search_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+pub fn search_text_in_pages_with_options(
+    texts: &[String],
+    query: &str,
+    opts: SearchOptions,
+) -> SearchResults {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return SearchResults::default();
     }
-    let Ok(texts) = extract_all_pages_text_from_slice(raw, page_count) else {
-        return Vec::new();
+    let norm_q = if opts.turkish_exact {
+        lowercase_turkish_exact(trimmed)
+    } else {
+        fold_turkish(trimmed)
     };
+    let q_chars: Vec<char> = norm_q.chars().collect();
+    if q_chars.is_empty() {
+        return SearchResults::default();
+    }
+
     let mut hits = Vec::new();
+    let mut matching_lines = 0usize;
+    let q_len = q_chars.len();
+
     for (idx, txt) in texts.iter().enumerate() {
         if txt.trim().is_empty() {
             continue;
@@ -1652,16 +1713,75 @@ pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<S
             if l.is_empty() {
                 continue;
             }
-            if fold_turkish(l).contains(&q) {
+            let norm_l = if opts.turkish_exact {
+                lowercase_turkish_exact(l)
+            } else {
+                fold_turkish(l)
+            };
+            let line_chars: Vec<char> = norm_l.chars().collect();
+            if line_chars.len() < q_len {
+                continue;
+            }
+            let mut match_count = 0usize;
+            let mut pos = 0usize;
+            while pos + q_len <= line_chars.len() {
+                if line_chars[pos..pos + q_len] == q_chars[..] {
+                    let word_ok = if opts.whole_word {
+                        let left_ok = pos == 0 || !is_search_word_char(line_chars[pos - 1]);
+                        let right_ok = pos + q_len == line_chars.len()
+                            || !is_search_word_char(line_chars[pos + q_len]);
+                        left_ok && right_ok
+                    } else {
+                        true
+                    };
+                    if word_ok {
+                        match_count += 1;
+                        pos += q_len;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+            if match_count > 0 {
+                matching_lines += 1;
                 let snippet: String = l.chars().take(90).collect();
-                hits.push(SearchHit {
-                    page_index: idx,
-                    snippet,
-                });
+                for occ in 1..=match_count {
+                    hits.push(SearchHit {
+                        page_index: idx,
+                        snippet: snippet.clone(),
+                        occurrence_in_line: occ,
+                        line_occurrences: match_count,
+                    });
+                }
             }
         }
     }
-    hits
+
+    let total_occurrences = hits.len();
+    SearchResults {
+        hits,
+        total_occurrences,
+        matching_lines,
+    }
+}
+
+pub fn search_text_in_bytes_with_options(
+    raw: &[u8],
+    page_count: usize,
+    query: &str,
+    opts: SearchOptions,
+) -> SearchResults {
+    if query.trim().is_empty() {
+        return SearchResults::default();
+    }
+    let Ok(texts) = extract_all_pages_text_from_slice(raw, page_count) else {
+        return SearchResults::default();
+    };
+    search_text_in_pages_with_options(&texts, query, opts)
+}
+
+pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<SearchHit> {
+    search_text_in_bytes_with_options(raw, page_count, query, SearchOptions::default()).hits
 }
 
 pub fn run_windows_ocr_on_bytes(
@@ -1843,13 +1963,18 @@ pub fn create_sample_pdf(pages_text: &[&str]) -> Result<Vec<u8>, String> {
     save_doc_to_bytes(&mut doc)
 }
 
-pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> {
-    if total == 0 {
+pub fn parse_page_range_ordered(
+    input: &str,
+    max_pages: usize,
+    preserve_order: bool,
+    deduplicate: bool,
+) -> Result<Vec<usize>, String> {
+    if max_pages == 0 {
         return Err("Belgede sayfa yok.".to_string());
     }
-    let trimmed = spec.trim();
+    let trimmed = input.trim();
     if trimmed.is_empty() {
-        return Ok((0..total).collect());
+        return Ok((0..max_pages).collect());
     }
     let mut out = Vec::new();
     for part in trimmed.split([',', ';']) {
@@ -1866,8 +1991,11 @@ pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> 
                 .trim()
                 .parse()
                 .map_err(|_| format!("Geçersiz sayfa numarası: '{}'", b.trim()))?;
-            if start == 0 || end == 0 || start > end || end > total {
-                return Err(format!("Sayfa aralığı 1–{} arasında olmalıdır: '{}'", total, p));
+            if start == 0 || end == 0 || start > end || end > max_pages {
+                return Err(format!(
+                    "Sayfa aralığı 1–{} arasında olmalıdır: '{}'",
+                    max_pages, p
+                ));
             }
             for n in start..=end {
                 out.push(n - 1);
@@ -1876,18 +2004,77 @@ pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> 
             let n: usize = p
                 .parse()
                 .map_err(|_| format!("Geçersiz sayfa numarası: '{}'", p))?;
-            if n == 0 || n > total {
-                return Err(format!("Sayfa numarası 1–{} arasında olmalıdır: {}", total, n));
+            if n == 0 || n > max_pages {
+                return Err(format!(
+                    "Sayfa numarası 1–{} arasında olmalıdır: {}",
+                    max_pages, n
+                ));
             }
             out.push(n - 1);
         }
     }
-    out.sort_unstable();
-    out.dedup();
     if out.is_empty() {
         return Err("En az bir geçerli sayfa numarası girin.".to_string());
     }
+    if !preserve_order {
+        out.sort_unstable();
+        if deduplicate {
+            out.dedup();
+        }
+    } else if deduplicate {
+        let mut seen = std::collections::HashSet::with_capacity(out.len());
+        out.retain(|&p| seen.insert(p));
+    }
     Ok(out)
+}
+
+pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> {
+    parse_page_range_ordered(spec, total, false, true)
+}
+
+/// Türkçe büyük/küçük harf duyarlı ama diakritik koruyan normalizasyon (`İ↔i`, `I↔ı`, `Ş↔ş`, `Ç↔ç`, `Ğ↔ğ`, `Ö↔ö`, `Ü↔ü`).
+pub fn lowercase_turkish_exact(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            'İ' => {
+                out.push('i');
+                if chars.peek() == Some(&'\u{0307}') {
+                    chars.next();
+                }
+            }
+            'I' => {
+                if chars.peek() == Some(&'\u{0307}') {
+                    chars.next();
+                    out.push('i');
+                } else {
+                    out.push('ı');
+                }
+            }
+            'ı' => out.push('ı'),
+            'i' => {
+                out.push('i');
+                if chars.peek() == Some(&'\u{0307}') {
+                    chars.next();
+                }
+            }
+            'Ş' | 'ş' => out.push('ş'),
+            'Ğ' | 'ğ' => out.push('ğ'),
+            'Ç' | 'ç' => out.push('ç'),
+            'Ö' | 'ö' => out.push('ö'),
+            'Ü' | 'ü' => out.push('ü'),
+            '\u{0307}' => {}
+            _ => {
+                for lc in ch.to_lowercase() {
+                    if lc != '\u{0307}' {
+                        out.push(lc);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn fold_turkish(s: &str) -> String {
@@ -1913,18 +2100,106 @@ pub fn fold_turkish(s: &str) -> String {
     out
 }
 
-fn decode_pdf_text_string(bytes: &[u8]) -> String {
+/// ISO 32000-1 Annex D.2 (Table D.2) PDFDocEncoding 256-girişli kodlama tablosu.
+/// Tanımsız yuvalar (`0x7F`, `0x9F`, `0xAD`) `None` olarak işaretlenir.
+const PDF_DOC_ENCODING: [Option<char>; 256] = {
+    let mut t: [Option<char>; 256] = [None; 256];
+    // 0x00..=0x17: kontrol karakterleri
+    t[0x09] = Some('\t');
+    t[0x0A] = Some('\n');
+    t[0x0D] = Some('\r');
+    // 0x18..=0x1F: PDFDocEncoding diakritik işaretleri
+    t[0x18] = Some('\u{02D8}'); // breve
+    t[0x19] = Some('\u{02C7}'); // caron
+    t[0x1A] = Some('\u{02C6}'); // circumflex
+    t[0x1B] = Some('\u{02D9}'); // dotaccent
+    t[0x1C] = Some('\u{02DD}'); // hungarumlaut
+    t[0x1D] = Some('\u{02DB}'); // ogonek
+    t[0x1E] = Some('\u{02DA}'); // ring
+    t[0x1F] = Some('\u{02DC}'); // tilde
+    // 0x20..=0x7E: ASCII
+    let mut i = 0x20usize;
+    while i <= 0x7E {
+        t[i] = Some(i as u8 as char);
+        i += 1;
+    }
+    // 0x80..=0x9E: PDFDocEncoding özel tipografi & genişletilmiş Latin
+    t[0x80] = Some('\u{2022}'); // • bullet
+    t[0x81] = Some('\u{2020}'); // † dagger
+    t[0x82] = Some('\u{2021}'); // ‡ daggerdbl
+    t[0x83] = Some('\u{2026}'); // … ellipsis
+    t[0x84] = Some('\u{2014}'); // — emdash
+    t[0x85] = Some('\u{2013}'); // – endash
+    t[0x86] = Some('\u{0192}'); // ƒ florin
+    t[0x87] = Some('\u{2044}'); // ⁄ fraction
+    t[0x88] = Some('\u{2039}'); // ‹ guilsinglleft
+    t[0x89] = Some('\u{203A}'); // › guilsinglright
+    t[0x8A] = Some('\u{2212}'); // − minus
+    t[0x8B] = Some('\u{2030}'); // ‰ perthousand
+    t[0x8C] = Some('\u{201E}'); // „ quotedblbase
+    t[0x8D] = Some('\u{201C}'); // “ quotedblleft
+    t[0x8E] = Some('\u{201D}'); // ” quotedblright
+    t[0x8F] = Some('\u{2018}'); // ‘ quoteleft
+    t[0x90] = Some('\u{2019}'); // ’ quoteright
+    t[0x91] = Some('\u{201A}'); // ‚ quotesinglbase
+    t[0x92] = Some('\u{2122}'); // ™ trademark
+    t[0x93] = Some('\u{FB01}'); // ﬁ fi
+    t[0x94] = Some('\u{FB02}'); // ﬂ fl
+    t[0x95] = Some('\u{0141}'); // Ł Lslash
+    t[0x96] = Some('\u{0152}'); // Œ OE
+    t[0x97] = Some('\u{0160}'); // Š Scaron
+    t[0x98] = Some('\u{0178}'); // Ÿ Ydieresis
+    t[0x99] = Some('\u{017D}'); // Ž Zcaron
+    t[0x9A] = Some('\u{0131}'); // ı dotlessi
+    t[0x9B] = Some('\u{0142}'); // ł lslash
+    t[0x9C] = Some('\u{0153}'); // œ oe
+    t[0x9D] = Some('\u{0161}'); // š scaron
+    t[0x9E] = Some('\u{017E}'); // ž zcaron
+    // 0x9F: unassigned
+    // 0xA0: Euro sign in PDFDocEncoding
+    t[0xA0] = Some('\u{20AC}'); // € Euro
+    // 0xA1..=0xFF: ISO-8859-1 / Latin-1 (0xAD unassigned per ISO 32000-1 Table D.2)
+    let mut j = 0xA1usize;
+    while j <= 0xFF {
+        if j != 0xAD {
+            t[j] = Some(j as u8 as char);
+        }
+        j += 1;
+    }
+    t
+};
+
+/// ISO 32000-1 uyumlu PDF metin dizgesi çözücü (UTF-16BE / UTF-16LE / UTF-8 BOM / çok-baytlı UTF-8 / PDFDocEncoding).
+pub fn decode_pdf_text_string(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
         let u16s: Vec<u16> = bytes[2..]
             .chunks_exact(2)
             .map(|c| u16::from_be_bytes([c[0], c[1]]))
             .collect();
-        String::from_utf16_lossy(&u16s)
-    } else if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
-        String::from_utf8_lossy(&bytes[3..]).to_string()
-    } else {
-        String::from_utf8_lossy(bytes).to_string()
+        return String::from_utf16_lossy(&u16s);
     }
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return String::from_utf8_lossy(&bytes[3..]).to_string();
+    }
+    if bytes.iter().any(|&b| b >= 0x80) {
+        if let Ok(utf8_str) = std::str::from_utf8(bytes) {
+            return utf8_str.to_string();
+        }
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if let Some(ch) = PDF_DOC_ENCODING[b as usize] {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
@@ -1974,16 +2249,123 @@ fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
     Ok(doc)
 }
 
-fn extract_from_loaded_doc(doc: &mut Document, indices: &[usize]) -> Result<Vec<u8>, String> {
-    let page_ids = ordered_page_ids(doc)?;
-    let selected: Vec<ObjectId> = indices
+fn read_bookmarks_from_doc(doc: &Document, page_ids: &[ObjectId]) -> Vec<PdfBookmarkItem> {
+    let page_map: HashMap<ObjectId, usize> = page_ids
         .iter()
-        .filter_map(|&i| page_ids.get(i).copied())
+        .enumerate()
+        .map(|(i, &pid)| (pid, i))
         .collect();
-    if selected.is_empty() {
+    let Ok(cat_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let Ok(cat_dict) = doc.get_object(cat_id).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    let Ok(outlines_ref) = cat_dict.get(b"Outlines") else {
+        return Vec::new();
+    };
+    let Some(outlines_dict) = resolve_dict_from_obj(doc, outlines_ref) else {
+        return Vec::new();
+    };
+    let Ok(first_id) = outlines_dict.get(b"First").and_then(Object::as_reference) else {
+        return Vec::new();
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    walk_bookmarks_node(doc, first_id, 0, &page_map, &mut visited, &mut out);
+    out
+}
+
+fn clone_page_object_for_extract(
+    doc: &mut Document,
+    src_pid: ObjectId,
+    pages_root: ObjectId,
+) -> Result<ObjectId, String> {
+    let mut cloned_dict = doc
+        .get_object(src_pid)
+        .and_then(Object::as_dict)
+        .cloned()
+        .map_err(|_| "Kaynak sayfa okunamadı.".to_string())?;
+    for attr in [b"MediaBox".as_slice(), b"CropBox", b"Resources", b"Rotate"] {
+        if !cloned_dict.has(attr) {
+            if let Some(val) = resolve_inherited_attr(doc, src_pid, attr) {
+                cloned_dict.set(attr.to_vec(), val);
+            }
+        }
+    }
+    let content_bytes = doc.get_page_content(src_pid);
+    let mut content_stream = Stream::new(dictionary! {}, content_bytes);
+    let _ = content_stream.compress();
+    let new_content_id = doc.add_object(content_stream);
+    cloned_dict.set("Contents", Object::Reference(new_content_id));
+    cloned_dict.set("Parent", Object::Reference(pages_root));
+    cloned_dict.remove(b"Annots");
+    Ok(doc.add_object(Object::Dictionary(cloned_dict)))
+}
+
+fn extract_from_loaded_doc_with_options(
+    doc: &mut Document,
+    indices: &[usize],
+    copy_bookmarks: bool,
+) -> Result<Vec<u8>, String> {
+    let page_ids = ordered_page_ids(doc)?;
+    let valid_indices: Vec<usize> = indices
+        .iter()
+        .copied()
+        .filter(|&i| i < page_ids.len())
+        .collect();
+    if valid_indices.is_empty() {
         return Err("Çıkarılacak en az bir geçerli sayfa seçin.".to_string());
     }
+
+    // Sayfa ağacı değiştirilmeden önce ilgili yer imlerini topla ve yeni sayfa indekslerine eşle
+    let remapped_bookmarks: Vec<PdfBookmarkItem> = if copy_bookmarks {
+        let existing = read_bookmarks_from_doc(doc, &page_ids);
+        let mut orig_to_new: HashMap<usize, usize> = HashMap::new();
+        for (new_idx, &orig_idx) in valid_indices.iter().enumerate() {
+            orig_to_new.entry(orig_idx).or_insert(new_idx);
+        }
+        existing
+            .into_iter()
+            .filter_map(|bm| {
+                orig_to_new
+                    .get(&bm.page_index)
+                    .map(|&new_pg| PdfBookmarkItem {
+                        title: bm.title,
+                        page_index: new_pg,
+                        level: bm.level,
+                    })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let pages_root = get_pages_root_id(doc)?;
+    // Önce kullanılan orijinal sayfalarda miras alınan öznitelikleri somutlaştır
+    let unique_orig_pids: Vec<ObjectId> = {
+        let mut seen = std::collections::HashSet::new();
+        valid_indices
+            .iter()
+            .map(|&i| page_ids[i])
+            .filter(|pid| seen.insert(*pid))
+            .collect()
+    };
+    materialize_inherited_page_attrs(doc, &unique_orig_pids);
+
+    // Kullanıcının tam sırasını koru; tekrarlanan sayfa indekslerini bağımsız sayfa nesnesine klonla
+    let mut used_pids = std::collections::HashSet::with_capacity(valid_indices.len());
+    let mut selected: Vec<ObjectId> = Vec::with_capacity(valid_indices.len());
+    for &orig_idx in &valid_indices {
+        let src_pid = page_ids[orig_idx];
+        if used_pids.insert(src_pid) {
+            selected.push(src_pid);
+        } else {
+            let cloned_pid = clone_page_object_for_extract(doc, src_pid, pages_root)?;
+            selected.push(cloned_pid);
+        }
+    }
+
     rebuild_flat_page_tree(doc, pages_root, &selected)?;
     // Çıkarılan belgede eski tüm sayfalara referans tutan katalog ağaçlarını temizle ki `prune_objects`
     // kullanılmayan 200+ MB görselleri gerçekten atabilsin!
@@ -2002,13 +2384,46 @@ fn extract_from_loaded_doc(doc: &mut Document, indices: &[usize]) -> Result<Vec<
         }
     }
     doc.prune_objects();
+
+    if copy_bookmarks && !remapped_bookmarks.is_empty() {
+        write_bookmarks_into_doc(doc, &remapped_bookmarks)?;
+    }
     save_doc_to_bytes(doc)
 }
 
-/// Seçilen sayfa indekslerini bağımsız PDF baytları olarak çıkarır (arka plan işçisi için).
-pub fn extract_pages_from_slice(raw: &[u8], indices: &[usize]) -> Result<Vec<u8>, String> {
+fn extract_from_loaded_doc(doc: &mut Document, indices: &[usize]) -> Result<Vec<u8>, String> {
+    extract_from_loaded_doc_with_options(doc, indices, false)
+}
+
+/// Seçilen sayfa indekslerini (sıra ve tekrarları koruyarak, isteğe bağlı yer imleriyle) bağımsız PDF baytları olarak çıkarır.
+pub fn extract_pages_from_slice_with_options(
+    raw: &[u8],
+    indices: &[usize],
+    copy_bookmarks: bool,
+) -> Result<Vec<u8>, String> {
     let mut doc = load_lopdf_from_slice(raw)?;
-    extract_from_loaded_doc(&mut doc, indices)
+    extract_from_loaded_doc_with_options(&mut doc, indices, copy_bookmarks)
+}
+
+/// Kaynak PDF'ten belirtilen sayfa indekslerini tam sırada (ve isteğe bağlı ilgili yer imleriyle) hedef PDF'e çıkarır.
+#[allow(dead_code)]
+pub fn extract_pages_with_options(
+    src: &Path,
+    dst: &Path,
+    pages: &[usize],
+    copy_bookmarks: bool,
+) -> Result<usize, String> {
+    let raw = std::fs::read(src)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
+    let out = extract_pages_from_slice_with_options(&raw, pages, copy_bookmarks)?;
+    write_bytes_atomic(dst, &out)?;
+    Ok(pages.len())
+}
+
+/// Seçilen sayfa indekslerini bağımsız PDF baytları olarak çıkarır (arka plan işçisi için).
+#[allow(dead_code)]
+pub fn extract_pages_from_slice(raw: &[u8], indices: &[usize]) -> Result<Vec<u8>, String> {
+    extract_pages_from_slice_with_options(raw, indices, false)
 }
 
 /// PDF belgesini seçilen 1-tabanlı sayfadan itibaren (`1..split_from-1` ve `split_from..N`)
@@ -3409,7 +3824,8 @@ fn walk_outline_node(
         let Ok(dict) = doc.get_object(node_id).and_then(Object::as_dict) else {
             break;
         };
-        if let Ok(title_obj) = dict.get(b"Title") {
+        if let Ok(title_raw) = dict.get(b"Title") {
+            let title_obj = deref_obj(doc, title_raw);
             let title = title_obj
                 .as_str()
                 .ok()
@@ -3512,7 +3928,7 @@ pub fn read_metadata_from_slice(raw: &[u8]) -> Result<PdfMetadata, String> {
         info_dict
             .as_ref()
             .and_then(|d| d.get(key).ok())
-            .and_then(|o| o.as_str().ok())
+            .and_then(|o| deref_obj(&doc, o).as_str().ok())
             .map(decode_pdf_text_string)
             .unwrap_or_default()
     };
@@ -5831,13 +6247,11 @@ pub fn read_pdf_bookmarks(path: &Path) -> Result<Vec<PdfBookmarkItem>, String> {
     read_pdf_bookmarks_from_slice(&raw)
 }
 
-/// Verilen yer imlerini standart uyumlu `/Outlines` ağacı olarak PDF `/Catalog` köküne yazar.
-pub fn write_pdf_bookmarks_to_slice(
-    raw: &[u8],
+fn write_bookmarks_into_doc(
+    doc: &mut Document,
     items: &[PdfBookmarkItem],
-) -> Result<Vec<u8>, String> {
-    let mut doc = load_lopdf_from_slice(raw)?;
-    let page_ids = ordered_page_ids(&doc)?;
+) -> Result<(), String> {
+    let page_ids = ordered_page_ids(doc)?;
     if page_ids.is_empty() {
         return Err("Belgede sayfa bulunamadı.".to_string());
     }
@@ -5857,7 +6271,7 @@ pub fn write_pdf_bookmarks_to_slice(
             cat.remove(b"Outlines");
         }
         doc.prune_objects();
-        return save_doc_to_bytes(&mut doc);
+        return Ok(());
     }
 
     struct OutlineNode {
@@ -5957,7 +6371,7 @@ pub fn write_pdf_bookmarks_to_slice(
         }
     }
 
-    emit_siblings(&mut doc, &nodes, outlines_root_id, &root_children);
+    emit_siblings(doc, &nodes, outlines_root_id, &root_children);
 
     let first_root_id = nodes[*root_children.first().unwrap()].id;
     let last_root_id = nodes[*root_children.last().unwrap()].id;
@@ -5973,7 +6387,16 @@ pub fn write_pdf_bookmarks_to_slice(
     if let Ok(cat) = doc.get_object_mut(cat_id).and_then(Object::as_dict_mut) {
         cat.set("Outlines", Object::Reference(outlines_root_id));
     }
+    Ok(())
+}
 
+/// Verilen yer imlerini standart uyumlu `/Outlines` ağacı olarak PDF `/Catalog` köküne yazar.
+pub fn write_pdf_bookmarks_to_slice(
+    raw: &[u8],
+    items: &[PdfBookmarkItem],
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    write_bookmarks_into_doc(&mut doc, items)?;
     save_doc_to_bytes(&mut doc)
 }
 

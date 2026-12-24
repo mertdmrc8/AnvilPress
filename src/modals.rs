@@ -13,8 +13,9 @@ use crate::converter::ConversionKind;
 use crate::pdf_engine::{
     add_stamp_png_to_library, default_stamps_dir, format_local_timestamp_tr,
     format_page_or_bates_label, format_signed_timestamp_label, load_stamp_png_bytes,
-    parse_page_range, remove_stamp_from_library, render_stamp_png, CompressionPreset,
-    FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind, StampPlacement,
+    parse_page_range, parse_page_range_ordered, remove_stamp_from_library, render_stamp_png,
+    CompressionPreset, FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind,
+    StampPlacement,
 };
 use crate::print::{dispatch_print_job, PrintRangeMode};
 use crate::theme::{
@@ -1720,6 +1721,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         CommandModal::Watermark { .. } => 530.0,
         CommandModal::PageNumbers { .. } => 520.0,
         CommandModal::DocProperties { .. } => 496.0,
+        CommandModal::Extract { .. } => 456.0,
         _ => 390.0,
     };
 
@@ -1734,6 +1736,14 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                 CommandModal::Rotate { range, angle } => {
                     ui.label("Sayfa aralığı (boş bırakılırsa geçerli sayfa):");
                     ui.text_edit_singleline(range);
+                    let valid_range = if range.trim().is_empty() {
+                        Ok(vec![app.current_page])
+                    } else {
+                        parse_page_range(range, total)
+                    };
+                    if valid_range.is_ok() {
+                        app.modal_error = None;
+                    }
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.radio_value(angle, 90, "90° Saat Yönü");
@@ -1746,14 +1756,12 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                             close_now = true;
                         }
                         if fluent_primary_btn(ui, pal.accent, "Döndür", 96.0).clicked() {
-                            let pages = if range.trim().is_empty() {
-                                Ok(vec![app.current_page])
-                            } else {
-                                parse_page_range(range, total)
-                            };
-                            match pages.and_then(|p| app.ws.rotate_pages(&p, *angle)) {
+                            let keep_page = app.current_page;
+                            app.ws.selected_page = keep_page;
+                            match valid_range.and_then(|p| app.ws.rotate_pages(&p, *angle)) {
                                 Ok(()) => {
                                     app.invalidate_textures();
+                                    app.lock_page_view(keep_page);
                                     app.modal_error = None;
                                     app.status_msg = Some(("Sayfalar döndürüldü.".into(), false));
                                     close_now = true;
@@ -1763,36 +1771,153 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         }
                     });
                 }
-                CommandModal::Extract { range } => {
+                CommandModal::Extract {
+                    range,
+                    preserve_order,
+                    deduplicate,
+                    copy_bookmarks,
+                    last_saved_path,
+                    last_saved_count,
+                } => {
                     ui.label(format!("Çıkarılacak sayfa aralığı (1–{}):", total));
-                    ui.add(egui::TextEdit::singleline(range).hint_text("ör. 1-3, 5"));
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(range)
+                            .desired_width(ui.available_width())
+                            .hint_text("ör. 28-29, 1, 24, 28"),
+                    );
+                    if resp.changed() {
+                        *last_saved_path = None;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        let c1 = ui.checkbox(preserve_order, "Yazdığım sırayı koru");
+                        if c1.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let c2 = ui.checkbox(deduplicate, "Tekrarları kaldır");
+                        if c2.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let c3 = ui.checkbox(copy_bookmarks, "İlgili yer imlerini taşı");
+                        if c3.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                    });
+                    ui.add_space(6.0);
+
+                    let parsed =
+                        parse_page_range_ordered(range, total, *preserve_order, *deduplicate);
+                    match &parsed {
+                        Ok(pages) => {
+                            // Girdi geçerli hale geldiğinde eski doğrulama hatasını anında temizle!
+                            app.modal_error = None;
+                            let preview_list = if pages.len() <= 16 {
+                                pages
+                                    .iter()
+                                    .map(|&p| (p + 1).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            } else {
+                                let head = pages[..12]
+                                    .iter()
+                                    .map(|&p| (p + 1).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                let tail = pages[pages.len() - 3..]
+                                    .iter()
+                                    .map(|&p| (p + 1).to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("{}, …, {}", head, tail)
+                            };
+                            Frame::new()
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 6))
+                                .show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "Çıktı: {} sayfa → {}",
+                                                pages.len(),
+                                                preview_list
+                                            ))
+                                            .font(bold_font(11.0))
+                                            .color(pal.accent_bright),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        }
+                        Err(err) => {
+                            app.modal_error = Some(err.clone());
+                        }
+                    }
+
+                    if let Some(saved_path) = last_saved_path.clone() {
+                        ui.add_space(8.0);
+                        Frame::new()
+                            .fill(pal.btn_active_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.accent_bright))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(8, 6))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    let fname = saved_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("PDF");
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} sayfa kaydedildi: {}",
+                                            *last_saved_count, fname
+                                        ))
+                                        .font(regular_font(10.8))
+                                        .color(pal.text_primary),
+                                    );
+                                    if fluent_primary_btn(
+                                        ui,
+                                        pal.accent,
+                                        "Çıkarılan PDF'i Aç",
+                                        146.0,
+                                    )
+                                    .clicked()
+                                    {
+                                        app.request_open_pdf_async(saved_path);
+                                        close_now = true;
+                                    }
+                                });
+                            });
+                    }
+
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "Kapat", 80.0).clicked() {
                             close_now = true;
                         }
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if fluent_primary_btn(ui, pal.accent, "PDF Olarak Kaydet...", 152.0)
+                        ui.add_enabled_ui(!busy && parsed.is_ok(), |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "PDF Olarak Kaydet...", 156.0)
                                 .clicked()
                             {
-                                match parse_page_range(range, total) {
-                                    Ok(pages) => {
-                                        let mut dlg = rfd::FileDialog::new()
-                                            .set_title("Çıkarılan Sayfaları Kaydet")
-                                            .set_file_name("Cikarilan_Sayfalar.pdf")
-                                            .add_filter("PDF", &["pdf"]);
-                                        if let Some(dir) =
-                                            app.ws.source_path.as_ref().and_then(|p| p.parent())
-                                        {
-                                            dlg = dlg.set_directory(dir);
-                                        }
-                                        if let Some(dst) = dlg.save_file() {
-                                            app.request_extract_pages_async(pages, dst);
-                                            app.modal_error = None;
-                                            close_now = true;
-                                        }
+                                if let Ok(pages) = parsed {
+                                    let mut dlg = rfd::FileDialog::new()
+                                        .set_title("Çıkarılan Sayfaları Kaydet")
+                                        .set_file_name("Cikarilan_Sayfalar.pdf")
+                                        .add_filter("PDF", &["pdf"]);
+                                    if let Some(dir) =
+                                        app.ws.source_path.as_ref().and_then(|p| p.parent())
+                                    {
+                                        dlg = dlg.set_directory(dir);
                                     }
-                                    Err(e) => app.modal_error = Some(e),
+                                    if let Some(dst) = dlg.save_file() {
+                                        app.request_extract_pages_async(
+                                            pages,
+                                            *copy_bookmarks,
+                                            dst,
+                                        );
+                                        app.modal_error = None;
+                                    }
                                 }
                             }
                         });

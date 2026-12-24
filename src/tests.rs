@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.7.0");
+    assert_eq!(sys.app_version, "1.8.0");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.7.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.8.0"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -1785,5 +1785,502 @@ fn test_v170_bates_numbering_watermark_metadata_scrub_and_image_extract() {
                 forbidden
             );
         }
+    }
+}
+
+/// 52 sayfalık Ofis QA Denetim Raporu v1.8.0 regresyon paketi (P01–P05):
+/// - P01: Döndürme ve Geri Al (Undo/Redo) boyunca seçili sayfanın sabit kalması ve geri yüklenmesi
+/// - P02: ISO 32000-1 PDFDocEncoding + UTF-16BE yer imi / üst veri çözme + uzun yer imi başlığı düzeni
+/// - P03: Arama toplam eşleşme vs satır sayısı (`9 eşleşme (8 satır)`), Türkçe duyarlı (`FİŞ` != `OFİS`) ve Tam sözcük
+/// - P04: Sayfaları Çıkar (`28-29,1,24,28`) sıra/tekrar koruma, ilgili yer imlerini taşıma, canlı önizleme & bayat hata temizliği
+/// - P05: Çift Görünüm (Two-Page Spread) bağımsız sağ sayfa (47) seçimi, doğru sayfa çoğaltma ve Undo ile sayfa 47'ye dönüş
+#[test]
+fn test_v180_audit_p01_to_p05_encoding_search_extract_spread_and_undo() {
+    use crate::app::{CommandModal, LeftTab, ViewLayout};
+    use crate::pdf_engine::{
+        decode_pdf_text_string, extract_all_pages_text_from_slice, extract_outlines_from_slice,
+        extract_pages_with_options, inspect_pdf_metadata_from_slice, lowercase_turkish_exact,
+        parse_page_range_ordered, read_metadata_from_slice, read_pdf_bookmarks_from_slice,
+        search_text_in_bytes_with_options, write_pdf_bookmarks_to_slice, PdfBookmarkItem,
+        SearchOptions,
+    };
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── P01: Döndürme + Geri Al sırasında seçili sayfa ve yakınlaştırma kararlılığı ───
+    {
+        let pdf4 = create_sample_pdf(&["Sayfa 1", "Sayfa 2", "Sayfa 3", "Sayfa 4"]).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.open_bytes(pdf4, None).unwrap();
+        app.zoom_fit = true;
+        app.jump_to_page(2); // 3/4
+        for _ in 0..5 {
+            run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+        }
+        assert_eq!(app.current_page, 2);
+        let portrait_scale = app.last_effective_scale;
+
+        // 3. sayfayı 90° döndür (modal/menü ile aynı yol)
+        app.ws.selected_page = app.current_page;
+        app.ws.rotate_pages(&[2], 90).unwrap();
+        app.invalidate_textures();
+        app.lock_page_view(2);
+
+        // Düzen yeniden hesaplanırken HİÇBİR karede 2/4'e veya eski ölçeğe kaymamalı!
+        let mut first_rot_scale = 0.0_f32;
+        for frame_i in 0..6 {
+            run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+            assert_eq!(
+                app.current_page, 2,
+                "P01: Döndürme sonrası {}. karede sayfa 3/4 dışına kaydı ({}/4)!",
+                frame_i,
+                app.current_page + 1
+            );
+            if frame_i == 0 {
+                first_rot_scale = app.last_effective_scale;
+            } else {
+                assert!(
+                    (app.last_effective_scale - first_rot_scale).abs() < 0.01,
+                    "P01: Döndürme sonrası {}. karede yakınlaştırma titredi (ilk={:.3}, şimdi={:.3})",
+                    frame_i,
+                    first_rot_scale,
+                    app.last_effective_scale
+                );
+            }
+        }
+        assert!(
+            (first_rot_scale - portrait_scale).abs() > 0.05,
+            "P01: İlk döndürme karesinde yatay ölçeğe anında geçilmeli (portre={:.3}, yatay={:.3})",
+            portrait_scale,
+            first_rot_scale
+        );
+
+        // Undo -> 3. sayfa yeniden dikey ve current_page == 2 kalmalı
+        app.perform_undo().unwrap();
+        for _ in 0..4 {
+            run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+            assert_eq!(app.current_page, 2, "P01: Undo sonrası sayfa 3 korunmalı");
+        }
+        let (w3, h3) = app.ws.page_sizes[2];
+        assert!(h3 > w3, "P01: Undo sonrası 3. sayfa yeniden dikey olmalı");
+    }
+
+    // ─── P02: ISO 32000-1 PDFDocEncoding & UTF-16BE yer imi / üst veri çözme ───
+    {
+        // PDFDocEncoding: 0xFC='ü', 0x9A='ı', 0x80='•', 0xD6='Ö', 0xE7='ç', 0xF6='ö', 0x84='—', 0x85='–', 0x83='…', 0x8A='−', 0xA0='€'
+        let raw_pdfdoc = b"PDF d\xFCzenleme ve kay\x9At denetimi \x80 \xD6zet \x84 \xE7\xF6z\xFCm \x85 100\xA0 \x8A 1\x83";
+        let decoded = decode_pdf_text_string(raw_pdfdoc);
+        assert_eq!(
+            decoded,
+            "PDF düzenleme ve kayıt denetimi • Özet — çözüm – 100€ − 1…"
+        );
+        assert!(!decoded.contains('?') && !decoded.contains('\u{FFFD}'));
+
+        // UTF-16BE BOM ile tam Türkçe metin
+        let utf16_src = "Özet • PDF düzenleme ve kayıt denetimi — ŞĞÜÖÇıİ";
+        let mut utf16_bytes = vec![0xFE, 0xFF];
+        for u in utf16_src.encode_utf16() {
+            utf16_bytes.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_pdf_text_string(&utf16_bytes), utf16_src);
+
+        // UTF-8 BOM ve BOM'suz çok-baytlı UTF-8
+        let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
+        utf8_bom.extend_from_slice("Türkçe Başlık • Özet".as_bytes());
+        assert_eq!(decode_pdf_text_string(&utf8_bom), "Türkçe Başlık • Özet");
+        assert_eq!(
+            decode_pdf_text_string("PDF düzenleme ve kayıt denetimi".as_bytes()),
+            "PDF düzenleme ve kayıt denetimi"
+        );
+
+        // Gerçek PDF /Outlines + /Info içinde PDFDocEncoding baytlarını doğrudan test et
+        let base_pdf = create_sample_pdf(&["Kapak", "Bölüm 2"]).unwrap();
+        let mut doc = Document::load_mem(&base_pdf).unwrap();
+        let pages: Vec<_> = doc.get_pages().into_values().collect();
+        let bm_title_pdfdoc = b"PDF d\xFCzenleme ve kay\x9At denetimi \x80 \xD6zet".to_vec();
+        let long_bm_title =
+            "Çok uzun bölüm başlığı: Kurumsal finansal raporlama, PDF düzenleme ve kayıt denetimi özeti — Ek 2026";
+        let mut long_utf16 = vec![0xFE, 0xFF];
+        for u in long_bm_title.encode_utf16() {
+            long_utf16.extend_from_slice(&u.to_be_bytes());
+        }
+
+        let outlines_id = doc.new_object_id();
+        let item1_id = doc.new_object_id();
+        let item2_id = doc.new_object_id();
+        doc.objects.insert(
+            item1_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(bm_title_pdfdoc.clone()),
+                "Parent" => Object::Reference(outlines_id),
+                "Next" => Object::Reference(item2_id),
+                "Dest" => Object::Array(vec![Object::Reference(pages[0]), Object::Name(b"Fit".to_vec())]),
+            }),
+        );
+        doc.objects.insert(
+            item2_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(long_utf16),
+                "Parent" => Object::Reference(outlines_id),
+                "Prev" => Object::Reference(item1_id),
+                "Dest" => Object::Array(vec![Object::Reference(pages[1]), Object::Name(b"Fit".to_vec())]),
+            }),
+        );
+        doc.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Outlines",
+                "First" => Object::Reference(item1_id),
+                "Last" => Object::Reference(item2_id),
+                "Count" => 2,
+            }),
+        );
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Outlines", Object::Reference(outlines_id));
+        let info_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal(bm_title_pdfdoc),
+        });
+        doc.trailer.set("Info", Object::Reference(info_id));
+        let mut encoded_pdf = Vec::new();
+        doc.save_to(&mut encoded_pdf).unwrap();
+
+        let outlines = extract_outlines_from_slice(&encoded_pdf);
+        assert_eq!(outlines.len(), 2);
+        assert_eq!(outlines[0].title, "PDF düzenleme ve kayıt denetimi • Özet");
+        assert_eq!(outlines[1].title, long_bm_title);
+
+        let bms = read_pdf_bookmarks_from_slice(&encoded_pdf).unwrap();
+        assert_eq!(bms[0].title, "PDF düzenleme ve kayıt denetimi • Özet");
+
+        let meta1 = read_metadata_from_slice(&encoded_pdf).unwrap();
+        assert_eq!(meta1.title, "PDF düzenleme ve kayıt denetimi • Özet");
+        let meta2 = inspect_pdf_metadata_from_slice(&encoded_pdf).unwrap();
+        assert_eq!(meta2.title, "PDF düzenleme ve kayıt denetimi • Özet");
+
+        // Uzun yer imi başlığıyla İçindekiler sol panelini çiz — paniksiz ve sayfa sütunu sabit
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.open_bytes(encoded_pdf, None).unwrap();
+        app.left_tab = LeftTab::Bookmarks;
+        app.outlines = outlines;
+        app.outlines_loaded_rev = Some(app.ws.revision);
+        run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    }
+
+    // ─── P03: Toplam eşleşme vs satır sayısı + Türkçe duyarlı (`FİŞ` != `OFİS`) + Tam sözcük ───
+    {
+        // Gerçek ToUnicode CMap ile Türkçe `Ş/ş/İ/ı` barındıran PDF oluştur:
+        // 0x01='Ş', 0x02='ş', 0x03='İ', 0x04='ı', 0x05='Ğ', 0x06='ğ'
+        let encode_tr = |s: &str| -> Vec<u8> {
+            s.chars()
+                .map(|c| match c {
+                    'Ş' => 0x01,
+                    'ş' => 0x02,
+                    'İ' => 0x03,
+                    'ı' => 0x04,
+                    'Ğ' => 0x05,
+                    'ğ' => 0x06,
+                    other => other as u8,
+                })
+                .collect()
+        };
+        let cmap = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Adobe-Identity-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+6 beginbfchar
+<01> <015E>
+<02> <015F>
+<03> <0130>
+<04> <0131>
+<05> <011E>
+<06> <011F>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end";
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let cmap_id = doc.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+            "ToUnicode" => Object::Reference(cmap_id),
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let lines = [
+            "Satir 1: 3.555 TL ve 3.555 TL cift tutar",
+            "Satir 2: 3.555 TL",
+            "Satir 3: 3.555 TL",
+            "Satir 4: 3.555 TL",
+            "Satir 5: 3.555 TL",
+            "Satir 6: 3.555 TL",
+            "Satir 7: 3.555 TL",
+            "Satir 8: 3.555 TL",
+            "F\u{0130}\u{015E} kesildi ve fi\u{015F} onaylandi",
+            "Fi\u{015F} numarasi 42",
+            "OF\u{0130}S malzemeleri ve ofis gideri",
+            "Yeni afi\u{015F} tasarimi",
+            "\u{0130}STANBUL ve istanbul",
+            "I\u{011E}DIR ve \u{0131}\u{011F}d\u{0131}r",
+        ];
+        let mut ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0.into()]),
+            Operation::new("TL", vec![16.0.into()]),
+            Operation::new("Td", vec![40.0.into(), 780.0.into()]),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            let enc = encode_tr(line);
+            if i == 0 {
+                ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+            } else {
+                ops.push(Operation::new("'", vec![Object::string_literal(enc)]));
+            }
+        }
+        ops.push(Operation::new("ET", vec![]));
+        let content_bytes = Content { operations: ops }.encode().unwrap();
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut search_pdf = Vec::new();
+        doc.save_to(&mut search_pdf).unwrap();
+
+        // 8 satırda 9 adet `3.555` eşleşmesi
+        let r_num = search_text_in_bytes_with_options(&search_pdf, 1, "3.555", SearchOptions::default());
+        assert_eq!(r_num.total_occurrences, 9, "P03: 9 eşleşme bulunmalı");
+        assert_eq!(r_num.matching_lines, 8, "P03: 8 satır eşleşmeli");
+        assert_eq!(r_num.hits.len(), 9);
+        assert_eq!(r_num.hits[0].occurrence_in_line, 1);
+        assert_eq!(r_num.hits[0].line_occurrences, 2);
+        assert_eq!(r_num.hits[1].occurrence_in_line, 2);
+
+        // Türkçe duyarlı=true, Tam sözcük=false: `FİŞ` -> FİŞ, fiş, Fiş, afiş (4) — OFİS/ofis EŞLEŞMEZ!
+        let r_fis_tr = search_text_in_bytes_with_options(
+            &search_pdf,
+            1,
+            "FİŞ",
+            SearchOptions {
+                turkish_exact: true,
+                whole_word: false,
+            },
+        );
+        assert_eq!(
+            r_fis_tr.total_occurrences, 4,
+            "P03: Türkçe duyarlı aramada FİŞ, OFİS ile eşleşmemeli!"
+        );
+
+        // Türkçe duyarlı=true, Tam sözcük=true: `FİŞ` -> yalnızca FİŞ, fiş, Fiş (3) — afiş de elenir!
+        let r_fis_ww = search_text_in_bytes_with_options(
+            &search_pdf,
+            1,
+            "FİŞ",
+            SearchOptions {
+                turkish_exact: true,
+                whole_word: true,
+            },
+        );
+        assert_eq!(
+            r_fis_ww.total_occurrences, 3,
+            "P03: Tam sözcük modunda afiş elenmeli"
+        );
+
+        // Türkçe duyarlı=false: OFİS ve ofis de katlanır (6 eşleşme)
+        let r_fis_fold = search_text_in_bytes_with_options(
+            &search_pdf,
+            1,
+            "FİŞ",
+            SearchOptions {
+                turkish_exact: false,
+                whole_word: false,
+            },
+        );
+        assert_eq!(r_fis_fold.total_occurrences, 6);
+
+        // İ↔i ve I↔ı doğruluğu
+        assert_eq!(lowercase_turkish_exact("İSTANBUL"), "istanbul");
+        assert_eq!(lowercase_turkish_exact("IĞDIR"), "ığdır");
+        assert_ne!(lowercase_turkish_exact("IŞIK"), lowercase_turkish_exact("ISIK"));
+        let r_ist = search_text_in_bytes_with_options(&search_pdf, 1, "İSTANBUL", SearchOptions::default());
+        assert_eq!(r_ist.total_occurrences, 2);
+        let r_igd = search_text_in_bytes_with_options(&search_pdf, 1, "IĞDIR", SearchOptions::default());
+        assert_eq!(r_igd.total_occurrences, 2);
+    }
+
+    // ─── P04: Sayfaları Çıkar sıra + tekrar koruma + yer imi taşıma + bayat hata temizliği ───
+    {
+        assert_eq!(
+            parse_page_range_ordered("28-29,1,24,28", 30, true, false).unwrap(),
+            vec![27, 28, 0, 23, 27]
+        );
+        assert_eq!(
+            parse_page_range_ordered("28-29,1,24,28", 30, true, true).unwrap(),
+            vec![27, 28, 0, 23]
+        );
+        assert_eq!(
+            parse_page_range_ordered("28-29,1,24,28", 30, false, true).unwrap(),
+            vec![0, 23, 27, 28]
+        );
+
+        let page_texts: Vec<String> = (1..=30).map(|n| format!("SAYFA_{:02}", n)).collect();
+        let page_refs: Vec<&str> = page_texts.iter().map(String::as_str).collect();
+        let raw30 = create_sample_pdf(&page_refs).unwrap();
+        let raw30_bm = write_pdf_bookmarks_to_slice(
+            &raw30,
+            &[
+                PdfBookmarkItem { title: "Kapak 01".into(), page_index: 0, level: 0 },
+                PdfBookmarkItem { title: "Haric 15".into(), page_index: 14, level: 0 },
+                PdfBookmarkItem { title: "Bolum 24".into(), page_index: 23, level: 0 },
+                PdfBookmarkItem { title: "Ek 28".into(), page_index: 27, level: 0 },
+                PdfBookmarkItem { title: "Ek 29".into(), page_index: 28, level: 1 },
+            ],
+        )
+        .unwrap();
+
+        let src_path = dir.path().join("src30.pdf");
+        let dst_path = dir.path().join("extracted5.pdf");
+        std::fs::write(&src_path, &raw30_bm).unwrap();
+
+        let pages = parse_page_range_ordered("28-29,1,24,28", 30, true, false).unwrap();
+        let extracted_cnt = extract_pages_with_options(&src_path, &dst_path, &pages, true).unwrap();
+        assert_eq!(extracted_cnt, 5);
+
+        let out_bytes = std::fs::read(&dst_path).unwrap();
+        let out_texts = extract_all_pages_text_from_slice(&out_bytes, 5).unwrap();
+        let trimmed: Vec<&str> = out_texts.iter().map(|s| s.trim()).collect();
+        assert_eq!(
+            trimmed,
+            vec!["SAYFA_28", "SAYFA_29", "SAYFA_01", "SAYFA_24", "SAYFA_28"],
+            "P04: Çıkarılan sayfalar tam kullanıcı sırasında ve tekrarı koruyarak gelmeli!"
+        );
+
+        let out_bms = read_pdf_bookmarks_from_slice(&out_bytes).unwrap();
+        assert_eq!(out_bms.len(), 4, "P04: İlgili 4 yer imi taşınmalı, Hariç 15 elenmeli");
+        assert!(out_bms.iter().any(|b| b.title == "Ek 28" && b.page_index == 0));
+        assert!(out_bms.iter().any(|b| b.title == "Ek 29" && b.page_index == 1));
+        assert!(out_bms.iter().any(|b| b.title == "Kapak 01" && b.page_index == 2));
+        assert!(out_bms.iter().any(|b| b.title == "Bolum 24" && b.page_index == 3));
+
+        // Modal canlı doğrulama: önce geçersiz `33-35` hatası, ardından `28-29,1,24,28` ile anında temizlenmeli
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.open_bytes(raw30_bm, Some(src_path)).unwrap();
+        app.command_modal = Some(CommandModal::Extract {
+            range: "33-35".to_string(),
+            preserve_order: true,
+            deduplicate: false,
+            copy_bookmarks: true,
+            last_saved_path: None,
+            last_saved_count: 0,
+        });
+        run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+        assert!(app.modal_error.is_some(), "P04: Geçersiz 33-35 aralığı hata üretmeli");
+
+        if let Some(CommandModal::Extract { ref mut range, .. }) = app.command_modal {
+            *range = "28-29,1,24,28".to_string();
+        }
+        run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+        assert!(
+            app.modal_error.is_none(),
+            "P04: Geçerli aralığa dönüldüğünde bayat hata anında temizlenmeli!"
+        );
+    }
+
+    // ─── P05: Çift Görünümde sağ sayfa (47) seçimi + doğru sayfa çoğaltma + Undo ile 47'ye dönüş ───
+    {
+        let pages48: Vec<String> = (1..=48)
+            .map(|n| match n {
+                46 => "G21_SAYFA_46".to_string(),
+                47 => "W07_SAYFA_47".to_string(),
+                other => format!("P{:02}", other),
+            })
+            .collect();
+        let refs48: Vec<&str> = pages48.iter().map(String::as_str).collect();
+        let raw48 = create_sample_pdf(&refs48).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.open_bytes(raw48, None).unwrap();
+        app.view_layout = ViewLayout::FacingPages; // Çift Görünüm: [0], [1,2], ..., [45,46] (46-47), [47]
+
+        // Yer iminden 47. sayfaya (0-tabanlı 46, çiftin SAĞ sayfası!) atla
+        app.jump_to_page(46);
+        for frame_i in 0..8 {
+            run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+            assert_eq!(
+                app.current_page, 46,
+                "P05: Çift görünümde {}. karede sağ sayfa 47 sol sayfa 46'ya düşürülmemeli!",
+                frame_i
+            );
+        }
+
+        // Çoğaltma işlemini çalıştır (araç panelindeki `47. sayfayı çoğalt` ile aynı yol)
+        let target_idx = app.current_page;
+        assert_eq!(target_idx, 46);
+        app.ws.selected_page = target_idx;
+        let new_idx = app.ws.duplicate_page(target_idx).unwrap();
+        app.invalidate_textures();
+        app.lock_page_view(new_idx);
+        assert_eq!(app.ws.page_count(), 49);
+        assert_eq!(new_idx, 47); // Yeni kopya 48. sayfa (0-tabanlı 47)
+
+        let bytes49 = app.ws.bytes.as_ref().unwrap();
+        let texts49 = extract_all_pages_text_from_slice(bytes49, 49).unwrap();
+        assert_eq!(
+            texts49[47].trim(),
+            "W07_SAYFA_47",
+            "P05: Çoğaltılan sayfa 47 (W07) olmalı, 46 (G21) değil!"
+        );
+
+        // Undo -> 48 sayfa VE seçili sayfa yeniden 47 (0-tabanlı 46) olmalı!
+        app.perform_undo().unwrap();
+        assert_eq!(app.ws.page_count(), 48);
+        for _ in 0..5 {
+            run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+            assert_eq!(
+                app.current_page, 46,
+                "P01+P05: Undo sonrası seçili sayfa 48'de kalmamalı, işlem öncesi 47'ye dönmeli!"
+            );
+        }
+
+        // Redo -> 49 sayfa VE seçili sayfa yeniden 48 (0-tabanlı 47) olmalı!
+        app.perform_redo().unwrap();
+        assert_eq!(app.ws.page_count(), 49);
+        assert_eq!(app.current_page, 47);
     }
 }
