@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.9.0");
+    assert_eq!(sys.app_version, "1.9.1");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.9.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.9.1"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -2586,5 +2586,548 @@ fn test_v190_visual_pdf_search_highlight_boxes() {
             "Yasaklı marka dizgesi kullanıcı arayüzünde görünmemeli: {}",
             bad
         );
+    }
+}
+
+/// v1.9.1 — Round-5 Audit 12 Düzeltme Kapsamlı Regresyon Testi:
+/// 1) `decode_pdf_text_string` PDFDocEncoding Türkçe çakışma düzeltmesi (`Çıkar`, `Ö—`)
+/// 2) Gerçek Karartma: `/F1 1 Tf` + `12 0 0 12 Tm` 6× şişmeme, bozuk akışta sayfayı silmeme (`Err`),
+///    `TJ` boşluklu IBAN eşleşmesi ve paylaşımlı Form XObject (`Do`) güvenli klonlama
+/// 3) AcroForm: `flatten = false` gerçek `/AP /N` görünüm akışı, Radyo buton kardeş koruması,
+///    `flatten = true` `/Rotate` + çok satırlı `\n` + CP1254 Türkçe karakterler
+/// 4) Birleşik Arama: `[(foo) -250.0 (bar)] TJ` eşleşmesi ve `norm_rect.is_some()`
+/// 5) Türkçe-Q `AltGr+0` / `AltGr+S` (`ctrl+alt`) kısayol koruması + Çift Sayfa (FacingPages) PlaceImage/EditImage
+#[test]
+fn test_v191_round5_redaction_acroform_ap_search_encoding_and_spread() {
+    use crate::app::{AnvilPressApp, ToolMode, ViewLayout};
+    use crate::pdf_engine::{
+        apply_true_redaction_to_slice_ex, decode_pdf_text_string, extract_form_fields_from_slice,
+        extract_single_page_text_from_slice, fill_form_in_slice, search_text_in_bytes_with_options,
+        FormFieldKind, PdfWorkspace, RedactionRect, SearchOptions,
+    };
+    use lopdf::content::{Content, Operation};
+    use lopdf::{dictionary, Document, Object, Stream};
+
+    // ─── 1) PDFDocEncoding Türkçe Çakışma Düzeltmesi ───
+    assert_eq!(
+        decode_pdf_text_string(&[0xC7, 0x9A, b'k', b'a', b'r']),
+        "Çıkar"
+    );
+    assert_eq!(decode_pdf_text_string(&[0xD6, 0x84]), "Ö—");
+    assert_eq!(
+        decode_pdf_text_string("Şirket Ğüçlü Özet — €100".as_bytes()),
+        "Şirket Ğüçlü Özet — €100"
+    );
+
+    // ─── 2a) True Redaction: /F1 1 Tf + 12 0 0 12 Tm (6× şişme yok!) + TJ boşluklu IBAN ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 1.0_f32.into()]),
+            Operation::new(
+                "Tm",
+                vec![
+                    12.0_f32.into(),
+                    0.0_f32.into(),
+                    0.0_f32.into(),
+                    12.0_f32.into(),
+                    60.0_f32.into(),
+                    700.0_f32.into(),
+                ],
+            ),
+            Operation::new(
+                "Tj",
+                vec![Object::string_literal(b"TC: 12345678901 gizli".to_vec())],
+            ),
+            Operation::new(
+                "Tm",
+                vec![
+                    12.0_f32.into(),
+                    0.0_f32.into(),
+                    0.0_f32.into(),
+                    12.0_f32.into(),
+                    60.0_f32.into(),
+                    650.0_f32.into(),
+                ],
+            ),
+            Operation::new(
+                "TJ",
+                vec![Object::Array(vec![
+                    Object::string_literal(b"IBAN".to_vec()),
+                    Object::Real(-250.0),
+                    Object::string_literal(b"TR330006100519786457841326".to_vec()),
+                ])],
+            ),
+            Operation::new("ET", vec![]),
+        ];
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        let (redacted, report) =
+            apply_true_redaction_to_slice_ex(&raw, &[], &[], true, true, true).unwrap();
+        assert_eq!(report.pages_modified, 1);
+        assert_eq!(report.text_ops_removed, 2);
+        assert_eq!(report.rects_drawn, 2);
+
+        let after_txt = extract_single_page_text_from_slice(&redacted, 0).unwrap();
+        assert!(!after_txt.contains("12345678901"));
+        assert!(!after_txt.contains("TR330006100519786457841326"));
+
+        // Siyah kutuların yüksekliği 72pt (6×) değil ~12-16pt civarında olmalı!
+        let rdoc = Document::load_mem(&redacted).unwrap();
+        let rpids: Vec<_> = rdoc.get_pages().values().copied().collect();
+        let rcontent = Content::decode(&rdoc.get_page_content(rpids[0])).unwrap();
+        let re_heights: Vec<f32> = rcontent
+            .operations
+            .iter()
+            .filter(|op| op.operator == "re" && op.operands.len() >= 4)
+            .filter_map(|op| match &op.operands[3] {
+                Object::Real(v) => Some(*v as f32),
+                Object::Integer(v) => Some(*v as f32),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(re_heights.len(), 2);
+        for h in re_heights {
+            assert!(
+                h >= 8.0 && h <= 20.0,
+                "1 Tf + 12 Tm karartma kutusu 6× şişmemeli (beklenen ~13pt, gelen {}pt)",
+                h
+            );
+        }
+    }
+
+    // ─── 2b) True Redaction: Çözümlenemeyen içerik akışı sayfayı silmemeli (Err dönmeli!) ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        // Geçersiz/kapatılmamış sözlük belirteci: Content::decode hata vermeli
+        let bad_stream = doc.add_object(Stream::new(dictionary! {}, b"<<< broken [ (unclosed".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => bad_stream,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut bad_raw = Vec::new();
+        doc.save_to(&mut bad_raw).unwrap();
+
+        let err_res = apply_true_redaction_to_slice_ex(
+            &bad_raw,
+            &[RedactionRect {
+                page_index: 0,
+                norm_rect: [0.1, 0.1, 0.5, 0.2],
+            }],
+            &[],
+            false,
+            false,
+            false,
+        );
+        assert!(
+            err_res.is_err(),
+            "Content::decode hatasında sayfa silinmemeli, açık Err dönülmeli!"
+        );
+    }
+
+    // ─── 2c) True Redaction: Paylaşımlı Form XObject (`Do`) klonlanarak yalnızca 1. sayfada karartılır ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let form_ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0.into()]),
+            Operation::new("Td", vec![50.0.into(), 700.0.into()]),
+            Operation::new("Tj", vec![Object::string_literal(b"GIZLI_FORM_METNI".to_vec())]),
+            Operation::new("ET", vec![]),
+        ];
+        let shared_form_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "FormType" => 1,
+                "BBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            },
+            Content { operations: form_ops }.encode().unwrap(),
+        ));
+        let do_ops = Content {
+            operations: vec![Operation::new("Do", vec![Object::Name(b"Fm1".to_vec())])],
+        }
+        .encode()
+        .unwrap();
+        let c1 = doc.add_object(Stream::new(dictionary! {}, do_ops.clone()));
+        let c2 = doc.add_object(Stream::new(dictionary! {}, do_ops));
+        let res1 = doc.add_object(dictionary! { "XObject" => dictionary! { "Fm1" => shared_form_id } });
+        let res2 = doc.add_object(dictionary! { "XObject" => dictionary! { "Fm1" => shared_form_id } });
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => c1,
+            "Resources" => res1,
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => c2,
+            "Resources" => res2,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        // Yalnızca Sayfa 1'deki Form metnini manuel kutuyla karart -> Sayfa 2 etkilenmemeli!
+        let (out, rep) = apply_true_redaction_to_slice_ex(
+            &raw,
+            &[RedactionRect {
+                page_index: 0,
+                norm_rect: [0.05, 0.12, 0.45, 0.22],
+            }],
+            &[],
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(rep.pages_modified, 1);
+        assert_eq!(rep.text_ops_removed, 1);
+        let s_p1 = search_text_in_bytes_with_options(&out, 2, "GIZLI_FORM_METNI", SearchOptions::default());
+        assert_eq!(s_p1.hits.len(), 1, "Paylaşımlı Form yalnızca Sayfa 1'de karartılmalı, Sayfa 2 korunmalı!");
+        assert_eq!(s_p1.hits[0].page_index, 1);
+    }
+
+    // ─── 3) AcroForm: flatten=false gerçek `/AP /N` + Radio kardeşleri + flatten=true Rotate & `\n` & Türkçe ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+
+        let tx_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal(b"aciklama".to_vec()),
+            "Rect" => vec![60.0.into(), 680.0.into(), 320.0.into(), 730.0.into()],
+            "P" => page_id,
+            "V" => Object::string_literal(b"".to_vec()),
+        });
+
+        let radio_parent_id = doc.new_object_id();
+        let r1_on = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.0.into(), 0.0.into(), 14.0.into(), 14.0.into()] },
+            Vec::new(),
+        ));
+        let r1_off = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.0.into(), 0.0.into(), 14.0.into(), 14.0.into()] },
+            Vec::new(),
+        ));
+        let r2_on = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.0.into(), 0.0.into(), 14.0.into(), 14.0.into()] },
+            Vec::new(),
+        ));
+        let r2_off = doc.add_object(Stream::new(
+            dictionary! { "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.0.into(), 0.0.into(), 14.0.into(), 14.0.into()] },
+            Vec::new(),
+        ));
+        let r1_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => radio_parent_id,
+            "Rect" => vec![60.0.into(), 620.0.into(), 76.0.into(), 636.0.into()],
+            "P" => page_id,
+            "AS" => "OptA",
+            "AP" => dictionary! { "N" => dictionary! { "OptA" => r1_on, "Off" => r1_off } },
+        });
+        let r2_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Parent" => radio_parent_id,
+            "Rect" => vec![100.0.into(), 620.0.into(), 116.0.into(), 636.0.into()],
+            "P" => page_id,
+            "AS" => "Off",
+            "AP" => dictionary! { "N" => dictionary! { "OptB" => r2_on, "Off" => r2_off } },
+        });
+        doc.objects.insert(
+            radio_parent_id,
+            Object::Dictionary(dictionary! {
+                "FT" => "Btn",
+                "Ff" => Object::Integer(1 << 15),
+                "T" => Object::string_literal(b"secim".to_vec()),
+                "V" => "OptA",
+                "Kids" => vec![r1_id.into(), r2_id.into()],
+            }),
+        );
+
+        let content_id = doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+                "Rotate" => Object::Integer(90),
+                "Contents" => content_id,
+                "Annots" => vec![tx_id.into(), r1_id.into(), r2_id.into()],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let acro_id = doc.add_object(dictionary! {
+            "Fields" => vec![tx_id.into(), radio_parent_id.into()],
+        });
+        let cat_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "AcroForm" => acro_id,
+        });
+        doc.trailer.set("Root", cat_id);
+        let mut form_raw = Vec::new();
+        doc.save_to(&mut form_raw).unwrap();
+
+        let mut fields = extract_form_fields_from_slice(&form_raw).unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].kind, FormFieldKind::Text);
+        assert_eq!(fields[1].kind, FormFieldKind::Radio);
+        assert_eq!(fields[2].kind, FormFieldKind::Radio);
+        assert!(fields[1].checked, "Radyo 1 (/AS /OptA) seçili olmalı");
+        assert!(!fields[2].checked, "Radyo 2 (/AS /Off) seçili olmamalı!");
+
+        fields[0].value = "Şirket Ğüçlü\nİkinci satır".to_string();
+        fields[1].checked = true;
+        fields[2].checked = false;
+
+        // 3a) flatten = false -> boş olmayan `/AP /N` akışı + radio parent `/V` korunumu
+        let edited = fill_form_in_slice(&form_raw, &fields, false).unwrap();
+        let edoc = Document::load_mem(&edited).unwrap();
+        let tx_dict = edoc.get_object(tx_id).unwrap().as_dict().unwrap();
+        let ap_dict = tx_dict.get(b"AP").unwrap().as_dict().unwrap();
+        let ap_n_id = ap_dict.get(b"N").unwrap().as_reference().unwrap();
+        let ap_stream = edoc.get_object(ap_n_id).unwrap().as_stream().unwrap();
+        let ap_bytes = ap_stream.decompressed_content().unwrap();
+        assert!(
+            !ap_bytes.is_empty(),
+            "flatten = false metin alanı boş olmayan /AP /N görünüm akışına sahip olmalı!"
+        );
+        let rp_dict = edoc.get_object(radio_parent_id).unwrap().as_dict().unwrap();
+        assert_eq!(
+            rp_dict.get(b"V").unwrap().as_name().unwrap(),
+            b"OptA",
+            "Seçili olmayan radyo kardeş parent /V değerini /Off yapmamalı!"
+        );
+
+        // 3b) flatten = true -> çok satırlı + CP1254 Türkçe karakter + /Rotate 90 ile sorunsuz render
+        let flat = fill_form_in_slice(&form_raw, &fields, true).unwrap();
+        let mut ws = PdfWorkspace::default();
+        ws.open_bytes(flat.clone(), None).unwrap();
+        let (rw, rh, rgba) = ws.render_page_rgba(0, 600).unwrap();
+        assert!(rw > 100 && rh > 100 && rgba.len() == rw * rh * 4);
+        let flat_txt = extract_single_page_text_from_slice(&flat, 0).unwrap();
+        assert!(
+            flat_txt.contains("Şirket") && flat_txt.contains("İkinci"),
+            "Düzleştirilen form Türkçe karakterleri ve çok satırlı metni korumalı: {}",
+            flat_txt
+        );
+    }
+
+    // ─── 4) Birleşik Arama: `[(foo) -250.0 (bar)] TJ` + `norm_rect.is_some()` ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0.into()]),
+            Operation::new("Td", vec![72.0.into(), 720.0.into()]),
+            Operation::new(
+                "TJ",
+                vec![Object::Array(vec![
+                    Object::string_literal(b"foo".to_vec()),
+                    Object::Real(-250.0),
+                    Object::string_literal(b"bar".to_vec()),
+                ])],
+            ),
+            Operation::new("ET", vec![]),
+        ];
+        let content_id = doc.add_object(Stream::new(
+            dictionary! {},
+            Content { operations: ops }.encode().unwrap(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut tj_raw = Vec::new();
+        doc.save_to(&mut tj_raw).unwrap();
+
+        let sr = search_text_in_bytes_with_options(&tj_raw, 1, "foo bar", SearchOptions::default());
+        assert_eq!(
+            sr.hits.len(),
+            1,
+            "Birleşik arama [(foo) -250.0 (bar)] TJ içinde 'foo bar' bulmalı!"
+        );
+        assert!(
+            sr.hits[0].norm_rect.is_some(),
+            "Birleşik arama TJ eşleşmesinde norm_rect.is_some() olmalı!"
+        );
+    }
+
+    // ─── 5) AltGr (ctrl+alt) Kısayol Koruması + FacingPages PlaceImage/EditImage ───
+    {
+        let raw_2p = create_sample_pdf(&["Sayfa 1", "Sayfa 2"]).unwrap();
+
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.open_bytes(raw_2p, None).unwrap();
+        app.zoom_fit = false;
+        app.zoom_fit_width = false;
+        app.zoom_scale = 1.75;
+        app.search_open = false;
+
+        let altgr_mods = egui::Modifiers {
+            alt: true,
+            ctrl: true,
+            shift: false,
+            mac_cmd: false,
+            command: true,
+        };
+        // AltGr+0 (Türkçe-Q '}') yakınlaştırmayı sıfırlamamalı; AltGr+S kaydet/diyalog tetiklememeli; AltGr+F aramayı açmamalı!
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1340.0, 820.0),
+            vec![
+                egui::Event::Key {
+                    key: egui::Key::Num0,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: altgr_mods,
+                },
+                egui::Event::Key {
+                    key: egui::Key::S,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: altgr_mods,
+                },
+                egui::Event::Key {
+                    key: egui::Key::F,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: altgr_mods,
+                },
+            ],
+        );
+        assert!(
+            (app.zoom_scale - 1.75).abs() < 1e-4 && !app.zoom_fit,
+            "AltGr+0 (ctrl+alt) Ctrl+0 yakınlaştırma sıfırlamasını tetiklememeli!"
+        );
+        assert!(
+            !app.search_open,
+            "AltGr+F (ctrl+alt) Ctrl+F aramasını tetiklememeli!"
+        );
+        assert!(
+            app.status_msg.is_none(),
+            "AltGr+S (ctrl+alt) Ctrl+S kaydını tetiklememeli!"
+        );
+
+        // FacingPages (Çift Sayfa) görünümünde EditImage ve PlaceImage paniksiz çizilmeli
+        app.view_layout = ViewLayout::FacingPages;
+        app.tool_mode = ToolMode::EditImage;
+        run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+        app.tool_mode = ToolMode::PlaceImage;
+        run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
     }
 }

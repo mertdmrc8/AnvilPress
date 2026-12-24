@@ -1768,11 +1768,6 @@ pub fn search_text_in_pages_with_options(
     }
 }
 
-struct PageSearchMatchRect {
-    norm_rect: [f32; 4],
-    norm_line: String,
-}
-
 fn normalize_chars_with_map(raw: &[char], turkish_exact: bool) -> (Vec<char>, Vec<usize>) {
     let mut norm = Vec::with_capacity(raw.len());
     let mut map = Vec::with_capacity(raw.len());
@@ -1904,7 +1899,7 @@ fn search_text_span_bbox(
     x0_local: f32,
     x1_local: f32,
 ) -> [f32; 4] {
-    let fs = font_size.abs().max(0.5);
+    let fs = font_size.abs().max(1e-3);
     let y0_local = -0.22 * fs;
     let y1_local = 0.88 * fs;
     let corners = [
@@ -1941,8 +1936,8 @@ fn decode_text_op_for_search(
     font_size: f32,
     horiz_scale: f32,
 ) -> (Vec<(char, f32, f32)>, f32) {
-    let fs = font_size.abs().max(0.5);
-    let hs = horiz_scale.clamp(0.1, 10.0);
+    let fs = font_size.abs().max(1e-3);
+    let hs = horiz_scale.clamp(0.01, 100.0);
     let mut chars_out: Vec<(char, f32, f32)> = Vec::new();
     let mut cursor_x = 0.0_f32;
 
@@ -1976,8 +1971,9 @@ fn decode_text_op_for_search(
                             push_str(&txt, &mut chars_out, &mut cursor_x);
                         }
                         Object::Real(n) => {
-                            let delta = -(*n as f32 / 1000.0) * fs * hs;
-                            if delta >= fs * 0.22 * hs
+                            let n_val = *n as f32;
+                            let delta = -(n_val / 1000.0) * fs * hs;
+                            if n_val <= -180.0
                                 && chars_out
                                     .last()
                                     .map(|(c, _, _)| !c.is_whitespace())
@@ -1988,8 +1984,9 @@ fn decode_text_op_for_search(
                             cursor_x += delta;
                         }
                         Object::Integer(n) => {
-                            let delta = -(*n as f32 / 1000.0) * fs * hs;
-                            if delta >= fs * 0.22 * hs
+                            let n_val = *n as f32;
+                            let delta = -(n_val / 1000.0) * fs * hs;
+                            if n_val <= -180.0
                                 && chars_out
                                     .last()
                                     .map(|(c, _, _)| !c.is_whitespace())
@@ -2010,33 +2007,48 @@ fn decode_text_op_for_search(
     (chars_out, cursor_x)
 }
 
-fn extract_page_search_hit_rects(
-    doc: &Document,
-    pid: ObjectId,
-    q_chars: &[char],
-    opts: SearchOptions,
-) -> Vec<PageSearchMatchRect> {
-    if q_chars.is_empty() {
-        return Vec::new();
-    }
-    let content_bytes = doc.get_page_content(pid);
-    let Ok(decoded) = Content::decode(&content_bytes) else {
-        return Vec::new();
+fn collect_font_encodings_from_res<'a>(
+    doc: &'a Document,
+    res_dict: &'a lopdf::Dictionary,
+) -> HashMap<Vec<u8>, lopdf::Encoding<'a>> {
+    let mut out = HashMap::new();
+    let Ok(font_obj) = res_dict.get(b"Font") else {
+        return out;
     };
-
-    let page_box = get_page_box(doc, pid);
-    let rot = ((get_page_rotation(doc, pid) % 360) + 360) % 360;
-
-    let mut font_encodings: HashMap<Vec<u8>, lopdf::Encoding<'_>> = HashMap::new();
-    if let Ok(fonts) = doc.get_page_fonts(pid) {
-        for (name, dict) in fonts {
-            if let Ok(enc) = dict.get_font_encoding(doc) {
-                font_encodings.insert(name, enc);
+    let Some(font_map) = (match font_obj {
+        Object::Dictionary(d) => Some(d),
+        Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+        _ => None,
+    }) else {
+        return out;
+    };
+    for (name, fobj) in font_map.iter() {
+        let fdict_opt = match fobj {
+            Object::Dictionary(d) => Some(d),
+            Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+            _ => None,
+        };
+        if let Some(fdict) = fdict_opt {
+            if let Ok(enc) = fdict.get_font_encoding(doc) {
+                out.insert(name.clone(), enc);
             }
         }
     }
+    out
+}
 
-    let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+#[allow(clippy::too_many_arguments)]
+fn walk_content_lines_for_search(
+    doc: &Document,
+    decoded: &Content,
+    res_dict: &lopdf::Dictionary,
+    font_encodings: &HashMap<Vec<u8>, lopdf::Encoding<'_>>,
+    initial_ctm: [f32; 6],
+    depth: usize,
+    visited_forms: &mut std::collections::HashSet<ObjectId>,
+    lines: &mut Vec<(Vec<char>, Vec<[f32; 4]>)>,
+) {
+    let mut ctm = initial_ctm;
     let mut state_stack: Vec<([f32; 6], f32, f32, f32, Option<Vec<u8>>)> = Vec::new();
     let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
     let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
@@ -2045,10 +2057,9 @@ fn extract_page_search_hit_rects(
     let mut horiz_scale: f32 = 1.0;
     let mut cur_font: Option<Vec<u8>> = None;
 
-    let mut lines: Vec<(Vec<char>, Vec<[f32; 4]>)> = Vec::new();
     let mut cur_chars: Vec<char> = Vec::new();
     let mut cur_boxes: Vec<[f32; 4]> = Vec::new();
-    let mut last_baseline: Option<(f32, f32, f32, f32, f32)> = None; // (end_x, base_y, dir_x, dir_y, eff_fs)
+    let mut last_baseline: Option<(f32, f32, f32, f32, f32)> = None;
 
     let flush_line = |cc: &mut Vec<char>,
                       cb: &mut Vec<[f32; 4]>,
@@ -2089,21 +2100,21 @@ fn extract_page_search_hit_rects(
                 }
             }
             "BT" => {
-                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
                 tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
                 tlm = tm;
             }
             "ET" => {
-                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
             }
             "Tf" => {
                 if let Some(fname) = op.operands.first().and_then(|o| o.as_name().ok()) {
                     cur_font = Some(fname.to_vec());
                 }
                 if let Some(sz) = op.operands.get(1).and_then(obj_to_f32) {
-                    if sz.abs() > 0.05 {
+                    if sz.abs() > 1e-4 {
                         font_size = sz.abs();
-                        if leading <= 0.1 {
+                        if leading <= 1e-3 {
                             leading = font_size * 1.2;
                         }
                     }
@@ -2116,8 +2127,8 @@ fn extract_page_search_hit_rects(
             }
             "Tz" => {
                 if let Some(tz) = op.operands.first().and_then(obj_to_f32) {
-                    if tz.abs() > 1.0 {
-                        horiz_scale = (tz.abs() / 100.0).clamp(0.1, 10.0);
+                    if tz.abs() > 1e-3 {
+                        horiz_scale = (tz.abs() / 100.0).clamp(0.01, 100.0);
                     }
                 }
             }
@@ -2142,12 +2153,7 @@ fn extract_page_search_hit_rects(
                         (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
                     {
                         if ty.abs() > 0.05 {
-                            flush_line(
-                                &mut cur_chars,
-                                &mut cur_boxes,
-                                &mut last_baseline,
-                                &mut lines,
-                            );
+                            flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
                         }
                         tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
                         tm = tlm;
@@ -2160,12 +2166,7 @@ fn extract_page_search_hit_rects(
                         (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
                     {
                         if ty.abs() > 0.05 {
-                            flush_line(
-                                &mut cur_chars,
-                                &mut cur_boxes,
-                                &mut last_baseline,
-                                &mut lines,
-                            );
+                            flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
                         }
                         leading = -ty;
                         tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
@@ -2174,14 +2175,96 @@ fn extract_page_search_hit_rects(
                 }
             }
             "T*" => {
-                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
                 tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
                 tm = tlm;
+            }
+            "Do" if depth < 8 => {
+                if let Some(xname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                    let target_opt = res_dict
+                        .get(b"XObject")
+                        .ok()
+                        .and_then(|o| resolve_dict_from_obj(doc, o))
+                        .and_then(|xd| xd.get(xname).ok().and_then(|o| o.as_reference().ok()));
+                    if let Some(target_id) = target_opt {
+                        if !visited_forms.contains(&target_id) {
+                            if let Ok(stream) = doc.get_object(target_id).and_then(Object::as_stream) {
+                                let is_form = stream
+                                    .dict
+                                    .get(b"Subtype")
+                                    .ok()
+                                    .and_then(|o| deref_obj(doc, o).as_name().ok())
+                                    .map(|n| n == b"Form")
+                                    .unwrap_or(false);
+                                if is_form {
+                                    let form_mat = stream
+                                        .dict
+                                        .get(b"Matrix")
+                                        .ok()
+                                        .and_then(|o| deref_obj(doc, o).as_array().ok())
+                                        .and_then(|a| {
+                                            if a.len() >= 6 {
+                                                Some([
+                                                    obj_to_f32(&a[0])?,
+                                                    obj_to_f32(&a[1])?,
+                                                    obj_to_f32(&a[2])?,
+                                                    obj_to_f32(&a[3])?,
+                                                    obj_to_f32(&a[4])?,
+                                                    obj_to_f32(&a[5])?,
+                                                ])
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                                    let child_res = stream
+                                        .dict
+                                        .get(b"Resources")
+                                        .ok()
+                                        .and_then(|o| resolve_dict_from_obj(doc, o))
+                                        .unwrap_or_else(|| res_dict.clone());
+                                    if let Ok(child_bytes) = stream
+                                        .decompressed_content()
+                                        .or_else(|_| Ok::<Vec<u8>, lopdf::Error>(stream.content.clone()))
+                                    {
+                                        if let Ok(child_decoded) = Content::decode(&child_bytes) {
+                                            flush_line(
+                                                &mut cur_chars,
+                                                &mut cur_boxes,
+                                                &mut last_baseline,
+                                                lines,
+                                            );
+                                            let child_fonts =
+                                                collect_font_encodings_from_res(doc, &child_res);
+                                            let use_fonts = if child_fonts.is_empty() {
+                                                font_encodings
+                                            } else {
+                                                &child_fonts
+                                            };
+                                            visited_forms.insert(target_id);
+                                            walk_content_lines_for_search(
+                                                doc,
+                                                &child_decoded,
+                                                &child_res,
+                                                use_fonts,
+                                                mat_mul(ctm, form_mat),
+                                                depth + 1,
+                                                visited_forms,
+                                                lines,
+                                            );
+                                            visited_forms.remove(&target_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
             "Tj" | "TJ" | "'" | "\"" => {
                 let is_newline_op = op.operator == "'" || op.operator == "\"";
                 if is_newline_op {
-                    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+                    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
                     tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
                     tm = tlm;
                 }
@@ -2193,9 +2276,9 @@ fn extract_page_search_hit_rects(
                 if !op_chars.is_empty() {
                     let (orig_x, orig_y) = mat_apply(total_mat, 0.0, 0.0);
                     let (end_x, end_y) = mat_apply(total_mat, adv_x, 0.0);
-                    let scale_x = total_mat[0].hypot(total_mat[1]).max(0.01);
-                    let scale_y = total_mat[2].hypot(total_mat[3]).max(0.01);
-                    let eff_fs = (font_size.abs().max(0.5) * scale_y).max(2.0);
+                    let scale_x = total_mat[0].hypot(total_mat[1]).max(1e-3);
+                    let scale_y = total_mat[2].hypot(total_mat[3]).max(1e-3);
+                    let eff_fs = (font_size.abs().max(1e-3) * scale_y).max(2.0);
                     let dir_x = total_mat[0] / scale_x;
                     let dir_y = total_mat[1] / scale_x;
 
@@ -2207,13 +2290,8 @@ fn extract_page_search_hit_rects(
                         let along = dir_x * dx + dir_y * dy;
                         let tol = prev_efs.max(eff_fs) * 0.45;
                         if !same_dir || perp > tol || along < -tol {
-                            flush_line(
-                                &mut cur_chars,
-                                &mut cur_boxes,
-                                &mut last_baseline,
-                                &mut lines,
-                            );
-                        } else if along > eff_fs * 0.20
+                            flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
+                        } else if along > eff_fs * 0.18
                             && cur_chars
                                 .last()
                                 .map(|c| !c.is_whitespace())
@@ -2243,67 +2321,46 @@ fn extract_page_search_hit_rects(
             _ => {}
         }
     }
-    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, &mut lines);
+    flush_line(&mut cur_chars, &mut cur_boxes, &mut last_baseline, lines);
+}
 
-    let q_len = q_chars.len();
-    let mut out = Vec::new();
+fn extract_page_lines_with_boxes(
+    doc: &Document,
+    pid: ObjectId,
+) -> Option<Vec<(Vec<char>, Vec<[f32; 4]>)>> {
+    let content_bytes = doc.get_page_content(pid);
+    let Ok(decoded) = Content::decode(&content_bytes) else {
+        return None;
+    };
 
-    for (raw_chars, char_boxes) in lines {
-        if raw_chars.len() != char_boxes.len() || raw_chars.is_empty() {
-            continue;
-        }
-        let (norm_chars, norm_to_raw) = normalize_chars_with_map(&raw_chars, opts.turkish_exact);
-        if norm_chars.len() < q_len {
-            continue;
-        }
-        let norm_line: String = norm_chars.iter().collect();
-        let mut pos = 0usize;
-        while pos + q_len <= norm_chars.len() {
-            if norm_chars[pos..pos + q_len] == q_chars[..] {
-                let word_ok = if opts.whole_word {
-                    let left_ok = pos == 0 || !is_search_word_char(norm_chars[pos - 1]);
-                    let right_ok = pos + q_len == norm_chars.len()
-                        || !is_search_word_char(norm_chars[pos + q_len]);
-                    left_ok && right_ok
-                } else {
-                    true
-                };
-                if word_ok {
-                    let mut pdf_box = [
-                        f32::INFINITY,
-                        f32::INFINITY,
-                        f32::NEG_INFINITY,
-                        f32::NEG_INFINITY,
-                    ];
-                    for &raw_idx in &norm_to_raw[pos..pos + q_len] {
-                        if let Some(&b) = char_boxes.get(raw_idx) {
-                            pdf_box[0] = pdf_box[0].min(b[0]);
-                            pdf_box[1] = pdf_box[1].min(b[1]);
-                            pdf_box[2] = pdf_box[2].max(b[2]);
-                            pdf_box[3] = pdf_box[3].max(b[3]);
-                        }
-                    }
-                    if pdf_box.iter().all(|v| v.is_finite()) {
-                        let nr = pdf_box_to_norm_rect(page_box, rot, pdf_box);
-                        if nr.iter().all(|v| v.is_finite())
-                            && (nr[2] - nr[0]) > 1e-4
-                            && (nr[3] - nr[1]) > 1e-4
-                        {
-                            out.push(PageSearchMatchRect {
-                                norm_rect: nr,
-                                norm_line: norm_line.clone(),
-                            });
-                        }
-                    }
-                    pos += q_len;
-                    continue;
+    let res_dict = resolve_inherited_attr(doc, pid, b"Resources")
+        .and_then(|o| resolve_dict_from_obj(doc, &o))
+        .unwrap_or_default();
+
+    let mut font_encodings = collect_font_encodings_from_res(doc, &res_dict);
+    if let Ok(fonts) = doc.get_page_fonts(pid) {
+        for (name, dict) in fonts {
+            if !font_encodings.contains_key(&name) {
+                if let Ok(enc) = dict.get_font_encoding(doc) {
+                    font_encodings.insert(name, enc);
                 }
             }
-            pos += 1;
         }
     }
 
-    out
+    let mut lines = Vec::new();
+    let mut visited_forms = std::collections::HashSet::new();
+    walk_content_lines_for_search(
+        doc,
+        &decoded,
+        &res_dict,
+        &font_encodings,
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+        0,
+        &mut visited_forms,
+        &mut lines,
+    );
+    Some(lines)
 }
 
 pub fn search_text_in_bytes_with_options(
@@ -2319,18 +2376,6 @@ pub fn search_text_in_bytes_with_options(
     let Ok(doc) = load_lopdf_from_slice(raw) else {
         return SearchResults::default();
     };
-    let mut texts = Vec::with_capacity(page_count);
-    for idx in 0..page_count {
-        texts.push(doc.extract_text(&[(idx + 1) as u32]).unwrap_or_default());
-    }
-    let mut results = search_text_in_pages_with_options(&texts, trimmed, opts);
-    if results.hits.is_empty() {
-        return results;
-    }
-
-    let Ok(page_ids) = ordered_page_ids(&doc) else {
-        return results;
-    };
     let norm_q = if opts.turkish_exact {
         lowercase_turkish_exact(trimmed)
     } else {
@@ -2338,49 +2383,116 @@ pub fn search_text_in_bytes_with_options(
     };
     let q_chars: Vec<char> = norm_q.chars().collect();
     if q_chars.is_empty() {
-        return results;
+        return SearchResults::default();
     }
+    let q_len = q_chars.len();
 
-    let mut hits_by_page: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for (hi, hit) in results.hits.iter().enumerate() {
-        hits_by_page.entry(hit.page_index).or_default().push(hi);
-    }
+    let page_ids = ordered_page_ids(&doc).unwrap_or_default();
+    let mut hits: Vec<SearchHit> = Vec::new();
+    let mut matching_lines = 0usize;
 
-    for (page_idx, hit_indices) in hits_by_page {
-        let Some(&pid) = page_ids.get(page_idx) else {
-            continue;
-        };
-        let page_rects = extract_page_search_hit_rects(&doc, pid, &q_chars, opts);
-        if page_rects.is_empty() {
-            continue;
-        }
-        if page_rects.len() == hit_indices.len() {
-            for (&hi, pr) in hit_indices.iter().zip(page_rects.iter()) {
-                results.hits[hi].norm_rect = Some(pr.norm_rect);
-            }
-        } else {
-            let mut cursor = 0usize;
-            for &hi in &hit_indices {
-                let norm_snip = if opts.turkish_exact {
-                    lowercase_turkish_exact(results.hits[hi].snippet.trim())
-                } else {
-                    fold_turkish(results.hits[hi].snippet.trim())
-                };
-                let snip_prefix: String = norm_snip.chars().take(24).collect();
-                let found = (cursor..page_rects.len()).find(|&k| {
-                    let nl = page_rects[k].norm_line.trim();
-                    (!norm_snip.is_empty() && (nl.contains(&norm_snip) || norm_snip.contains(nl)))
-                        || (!snip_prefix.is_empty() && nl.contains(&snip_prefix))
-                });
-                if let Some(k) = found {
-                    results.hits[hi].norm_rect = Some(page_rects[k].norm_rect);
-                    cursor = k + 1;
+    for page_idx in 0..page_count {
+        let unified_lines = page_ids
+            .get(page_idx)
+            .and_then(|&pid| extract_page_lines_with_boxes(&doc, pid).map(|ls| (pid, ls)));
+
+        if let Some((pid, lines)) = unified_lines {
+            let page_box = get_page_box(&doc, pid);
+            let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+            for (raw_chars, char_boxes) in lines {
+                if raw_chars.len() != char_boxes.len() || raw_chars.is_empty() {
+                    continue;
+                }
+                let raw_line: String = raw_chars.iter().collect();
+                let trimmed_line = raw_line.trim();
+                if trimmed_line.is_empty() {
+                    continue;
+                }
+                let (norm_chars, norm_to_raw) =
+                    normalize_chars_with_map(&raw_chars, opts.turkish_exact);
+                if norm_chars.len() < q_len {
+                    continue;
+                }
+                let mut line_rects: Vec<Option<[f32; 4]>> = Vec::new();
+                let mut pos = 0usize;
+                while pos + q_len <= norm_chars.len() {
+                    if norm_chars[pos..pos + q_len] == q_chars[..] {
+                        let word_ok = if opts.whole_word {
+                            let left_ok = pos == 0 || !is_search_word_char(norm_chars[pos - 1]);
+                            let right_ok = pos + q_len == norm_chars.len()
+                                || !is_search_word_char(norm_chars[pos + q_len]);
+                            left_ok && right_ok
+                        } else {
+                            true
+                        };
+                        if word_ok {
+                            let mut pdf_box = [
+                                f32::INFINITY,
+                                f32::INFINITY,
+                                f32::NEG_INFINITY,
+                                f32::NEG_INFINITY,
+                            ];
+                            for &raw_idx in &norm_to_raw[pos..pos + q_len] {
+                                if let Some(&b) = char_boxes.get(raw_idx) {
+                                    pdf_box[0] = pdf_box[0].min(b[0]);
+                                    pdf_box[1] = pdf_box[1].min(b[1]);
+                                    pdf_box[2] = pdf_box[2].max(b[2]);
+                                    pdf_box[3] = pdf_box[3].max(b[3]);
+                                }
+                            }
+                            let nr_opt = if pdf_box.iter().all(|v| v.is_finite()) {
+                                let nr = pdf_box_to_norm_rect(page_box, rot, pdf_box);
+                                if nr.iter().all(|v| v.is_finite())
+                                    && (nr[2] - nr[0]) > 1e-4
+                                    && (nr[3] - nr[1]) > 1e-4
+                                {
+                                    Some(nr)
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
+                            line_rects.push(nr_opt);
+                            pos += q_len;
+                            continue;
+                        }
+                    }
+                    pos += 1;
+                }
+                if !line_rects.is_empty() {
+                    matching_lines += 1;
+                    let snippet: String = trimmed_line.chars().take(90).collect();
+                    let line_occurrences = line_rects.len();
+                    for (occ_idx, nr_opt) in line_rects.into_iter().enumerate() {
+                        hits.push(SearchHit {
+                            page_index: page_idx,
+                            snippet: snippet.clone(),
+                            occurrence_in_line: occ_idx + 1,
+                            line_occurrences,
+                            norm_rect: nr_opt,
+                        });
+                    }
                 }
             }
+        } else {
+            // Content::decode başarısız olduğunda metin çıkarım yedeği (norm_rect: None)
+            let txt = doc.extract_text(&[(page_idx + 1) as u32]).unwrap_or_default();
+            let fallback = search_text_in_pages_with_options(&[txt], trimmed, opts);
+            matching_lines += fallback.matching_lines;
+            for mut hit in fallback.hits {
+                hit.page_index = page_idx;
+                hits.push(hit);
+            }
         }
     }
 
-    results
+    let total_occurrences = hits.len();
+    SearchResults {
+        hits,
+        total_occurrences,
+        matching_lines,
+    }
 }
 
 pub fn search_text_in_bytes(raw: &[u8], page_count: usize, query: &str) -> Vec<SearchHit> {
@@ -2793,13 +2905,61 @@ pub fn decode_pdf_text_string(bytes: &[u8]) -> String {
     }
     if bytes.iter().any(|&b| b >= 0x80) {
         if let Ok(utf8_str) = std::str::from_utf8(bytes) {
-            return utf8_str.to_string();
+            let all_safe_utf8 = utf8_str.chars().filter(|&c| !c.is_ascii()).all(|c| {
+                let u = c as u32;
+                (0x00C0..=0x017F).contains(&u)
+                    || (0x2000..=0x206F).contains(&u)
+                    || u == 0x20AC
+            });
+            if all_safe_utf8 {
+                return utf8_str.to_string();
+            }
         }
     }
     let mut out = String::with_capacity(bytes.len());
     for &b in bytes {
         if let Some(ch) = PDF_DOC_ENCODING[b as usize] {
             out.push(ch);
+        }
+    }
+    out
+}
+
+fn encode_cp1254_turkish(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'Ğ' => out.push(0xD0),
+            'ğ' => out.push(0xF0),
+            'İ' => out.push(0xDD),
+            'ı' => out.push(0xFD),
+            'Ş' => out.push(0xDE),
+            'ş' => out.push(0xFE),
+            'Ç' => out.push(0xC7),
+            'ç' => out.push(0xE7),
+            'Ö' => out.push(0xD6),
+            'ö' => out.push(0xF6),
+            'Ü' => out.push(0xDC),
+            'ü' => out.push(0xFC),
+            '€' => out.push(0x80),
+            '…' => out.push(0x85),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '•' => out.push(0x95),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
+            '™' => out.push(0x99),
+            '\r' | '\n' => {}
+            c if (c as u32) <= 0x7F
+                || ((c as u32) >= 0xA0
+                    && (c as u32) <= 0xFF
+                    && !matches!(c as u32, 0xD0 | 0xDD | 0xDE | 0xF0 | 0xFD | 0xFE)) =>
+            {
+                out.push(c as u8);
+            }
+            _ => out.push(b'?'),
         }
     }
     out
@@ -3448,6 +3608,38 @@ impl PdfFontChoice {
         };
         egui::FontId::new(size.round().clamp(8.0, 48.0), egui::FontFamily::Name(fam.into()))
     }
+}
+
+fn build_turkish_helvetica_font(doc: &mut Document) -> ObjectId {
+    let enc_id = doc.add_object(dictionary! {
+        "Type" => "Encoding",
+        "BaseEncoding" => "WinAnsiEncoding",
+        "Differences" => vec![
+            Object::Integer(0xD0),
+            Object::Name(b"Gbreve".to_vec()),
+            Object::Integer(0xDD),
+            Object::Name(b"Idotaccent".to_vec()),
+            Object::Name(b"Scedilla".to_vec()),
+            Object::Integer(0xF0),
+            Object::Name(b"gbreve".to_vec()),
+            Object::Integer(0xFD),
+            Object::Name(b"dotlessi".to_vec()),
+            Object::Name(b"scedilla".to_vec()),
+        ],
+    });
+    doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => Object::Reference(enc_id),
+    })
+}
+
+fn ensure_turkish_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
+    let font_id = build_turkish_helvetica_font(doc);
+    let name = format!("AnvilTF{}", font_id.0);
+    register_page_resource(doc, pid, b"Font", name.as_bytes(), Object::Reference(font_id))?;
+    Ok(name)
 }
 
 fn ensure_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
@@ -5147,6 +5339,7 @@ pub fn compare_pdf_bytes(
 pub enum FormFieldKind {
     Text,
     Checkbox,
+    Radio,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -5168,9 +5361,13 @@ fn resolve_field_attr<'a>(
     if let Ok(v) = start_dict.get(key) {
         return Some(deref_obj(doc, v));
     }
+    let mut visited = std::collections::HashSet::new();
     let mut cur_parent = start_dict.get(b"Parent").and_then(Object::as_reference).ok();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let pid = cur_parent?;
+        if !visited.insert(pid) {
+            break;
+        }
         let pdict = doc.get_object(pid).and_then(Object::as_dict).ok()?;
         if let Ok(v) = pdict.get(key) {
             return Some(deref_obj(doc, v));
@@ -5190,9 +5387,13 @@ fn resolve_full_field_name(doc: &Document, start_dict: &lopdf::Dictionary) -> St
             }
         }
     }
+    let mut visited = std::collections::HashSet::new();
     let mut cur_parent = start_dict.get(b"Parent").and_then(Object::as_reference).ok();
-    for _ in 0..8 {
+    for _ in 0..16 {
         let Some(pid) = cur_parent else { break };
+        if !visited.insert(pid) {
+            break;
+        }
         let Ok(pdict) = doc.get_object(pid).and_then(Object::as_dict) else {
             break;
         };
@@ -5210,6 +5411,25 @@ fn resolve_full_field_name(doc: &Document, start_dict: &lopdf::Dictionary) -> St
     parts.join(".")
 }
 
+fn find_field_parent_id(doc: &Document, start_oid: ObjectId) -> Option<ObjectId> {
+    let start_dict = doc.get_object(start_oid).and_then(Object::as_dict).ok()?;
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(start_oid);
+    let mut cur_parent = start_dict.get(b"Parent").and_then(Object::as_reference).ok();
+    for _ in 0..16 {
+        let pid = cur_parent?;
+        if !visited.insert(pid) {
+            break;
+        }
+        let pdict = doc.get_object(pid).and_then(Object::as_dict).ok()?;
+        if pdict.has(b"FT") || pdict.has(b"T") || pdict.has(b"V") {
+            return Some(pid);
+        }
+        cur_parent = pdict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    None
+}
+
 fn parse_acroform_widget(
     doc: &Document,
     oid: ObjectId,
@@ -5221,14 +5441,18 @@ fn parse_acroform_widget(
     let kind = match ft_name {
         b"Tx" => FormFieldKind::Text,
         b"Btn" => {
-            // Pushbutton (bit 17 -> 1 << 16) alanlarını atla; onay kutularını al
+            // Pushbutton (bit 17 -> 1 << 16) alanlarını atla; Radio (bit 16 -> 1 << 15) ve Checkbox ayır
             let ff = resolve_field_attr(doc, dict, b"Ff")
                 .and_then(|o| o.as_i64().ok())
                 .unwrap_or(0);
             if (ff & (1 << 16)) != 0 {
                 return None;
             }
-            FormFieldKind::Checkbox
+            if (ff & (1 << 15)) != 0 {
+                FormFieldKind::Radio
+            } else {
+                FormFieldKind::Checkbox
+            }
         }
         _ => return None,
     };
@@ -5259,12 +5483,33 @@ fn parse_acroform_widget(
                 .unwrap_or_default();
             (v, false)
         }
-        FormFieldKind::Checkbox => {
-            let state_name = resolve_field_attr(doc, dict, b"V")
-                .or_else(|| dict.get(b"AS").ok().map(|o| deref_obj(doc, o)))
-                .and_then(|o| o.as_name().ok())
-                .map(|n| String::from_utf8_lossy(n).to_string())
-                .unwrap_or_else(|| "Off".to_string());
+        FormFieldKind::Checkbox | FormFieldKind::Radio => {
+            // Önce widget'ın kendi `/AS` durumuna bak; yalnızca yoksa miras `/V` değerini kullan
+            let own_as = dict
+                .get(b"AS")
+                .ok()
+                .and_then(|o| deref_obj(doc, o).as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).to_string());
+            let state_name = if let Some(as_name) = own_as {
+                as_name
+            } else if kind == FormFieldKind::Radio {
+                let on_name =
+                    String::from_utf8_lossy(&detect_checkbox_on_name(doc, oid)).to_string();
+                let parent_v = resolve_field_attr(doc, dict, b"V")
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).to_string())
+                    .unwrap_or_else(|| "Off".to_string());
+                if !parent_v.eq_ignore_ascii_case("Off") && parent_v == on_name {
+                    on_name
+                } else {
+                    "Off".to_string()
+                }
+            } else {
+                resolve_field_attr(doc, dict, b"V")
+                    .and_then(|o| o.as_name().ok())
+                    .map(|n| String::from_utf8_lossy(n).to_string())
+                    .unwrap_or_else(|| "Off".to_string())
+            };
             let is_checked = !state_name.is_empty() && !state_name.eq_ignore_ascii_case("Off");
             (state_name, is_checked)
         }
@@ -5289,7 +5534,7 @@ fn collect_acroform_tree_fields(
     seen: &mut std::collections::HashSet<ObjectId>,
     out: &mut Vec<PdfFormField>,
 ) {
-    if depth > 8 {
+    if depth > 16 {
         return;
     }
     for item in field_ids {
@@ -5420,10 +5665,199 @@ fn detect_checkbox_on_name(doc: &Document, oid: ObjectId) -> Vec<u8> {
     b"Yes".to_vec()
 }
 
+fn map_box_uv(pdf_box: [f32; 4], rot: i32, u: f32, v: f32) -> (f32, f32) {
+    let [x0, y0, x1, y1] = pdf_box;
+    let rw = x1 - x0;
+    let rh = y1 - y0;
+    match rot {
+        90 => (x1 - v * rw, y0 + u * rh),
+        180 => (x1 - u * rw, y1 - v * rh),
+        270 => (x0 + v * rw, y1 - u * rh),
+        _ => (x0 + u * rw, y0 + v * rh),
+    }
+}
+
+fn build_text_appearance_stream(
+    doc: &mut Document,
+    font_id: ObjectId,
+    rect: [f32; 4],
+    value: &str,
+) -> Result<ObjectId, String> {
+    let rw = (rect[2] - rect[0]).abs().max(8.0);
+    let rh = (rect[3] - rect[1]).abs().max(8.0);
+    let mut ops: Vec<Operation> = Vec::new();
+    ops.push(Operation::new("BMC", vec![Object::Name(b"Tx".to_vec())]));
+    ops.push(Operation::new("q", vec![]));
+    ops.push(Operation::new(
+        "re",
+        vec![0.0_f32.into(), 0.0_f32.into(), rw.into(), rh.into()],
+    ));
+    ops.push(Operation::new("W", vec![]));
+    ops.push(Operation::new("n", vec![]));
+
+    let trimmed = value.trim_matches('\r');
+    if !trimmed.is_empty() {
+        let lines: Vec<&str> = trimmed.split('\n').collect();
+        let font_sz = if lines.len() <= 1 {
+            (rh * 0.60).clamp(7.0, 14.0)
+        } else {
+            ((rh / (lines.len() as f32 * 1.25)).min(12.0)).clamp(6.5, 12.0)
+        };
+        let leading = font_sz * 1.22;
+        let tx = 2.5_f32;
+        let ty = if lines.len() <= 1 {
+            ((rh - font_sz) * 0.5).max(1.5) + font_sz * 0.14
+        } else {
+            (rh - font_sz - 2.0).max(1.5)
+        };
+
+        ops.push(Operation::new(
+            "rg",
+            vec![0.07_f32.into(), 0.09_f32.into(), 0.15_f32.into()],
+        ));
+        ops.push(Operation::new("BT", vec![]));
+        ops.push(Operation::new(
+            "Tf",
+            vec![Object::Name(b"F1".to_vec()), font_sz.into()],
+        ));
+        ops.push(Operation::new("TL", vec![leading.into()]));
+        ops.push(Operation::new("Td", vec![tx.into(), ty.into()]));
+        for (i, line) in lines.iter().enumerate() {
+            let encoded = encode_cp1254_turkish(line.trim_end_matches('\r'));
+            if i == 0 {
+                ops.push(Operation::new("Tj", vec![Object::string_literal(encoded)]));
+            } else {
+                ops.push(Operation::new("'", vec![Object::string_literal(encoded)]));
+            }
+        }
+        ops.push(Operation::new("ET", vec![]));
+    }
+    ops.push(Operation::new("Q", vec![]));
+    ops.push(Operation::new("EMC", vec![]));
+
+    let bytes = Content { operations: ops }
+        .encode()
+        .map_err(|e| format!("Form görünüm akışı kodlanamadı: {}", e))?;
+    let mut stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.0_f32.into(), 0.0_f32.into(), rw.into(), rh.into()],
+            "Resources" => dictionary! {
+                "Font" => dictionary! {
+                    "F1" => Object::Reference(font_id),
+                },
+            },
+        },
+        bytes,
+    );
+    let _ = stream.compress();
+    Ok(doc.add_object(stream))
+}
+
+fn build_button_appearance_stream(
+    doc: &mut Document,
+    rect: [f32; 4],
+    is_radio: bool,
+    checked: bool,
+) -> Result<ObjectId, String> {
+    let rw = (rect[2] - rect[0]).abs().max(8.0);
+    let rh = (rect[3] - rect[1]).abs().max(8.0);
+    let mut ops: Vec<Operation> = Vec::new();
+    ops.push(Operation::new("q", vec![]));
+    ops.push(Operation::new(
+        "RG",
+        vec![0.32_f32.into(), 0.37_f32.into(), 0.45_f32.into()],
+    ));
+    ops.push(Operation::new("w", vec![0.9_f32.into()]));
+    ops.push(Operation::new(
+        "re",
+        vec![0.5_f32.into(), 0.5_f32.into(), (rw - 1.0).max(2.0).into(), (rh - 1.0).max(2.0).into()],
+    ));
+    ops.push(Operation::new("S", vec![]));
+    if checked {
+        if is_radio {
+            ops.push(Operation::new(
+                "rg",
+                vec![0.06_f32.into(), 0.42_f32.into(), 0.22_f32.into()],
+            ));
+            ops.push(Operation::new(
+                "re",
+                vec![
+                    (rw * 0.26).into(),
+                    (rh * 0.26).into(),
+                    (rw * 0.48).into(),
+                    (rh * 0.48).into(),
+                ],
+            ));
+            ops.push(Operation::new("f", vec![]));
+        } else {
+            let lw = (rw.min(rh) * 0.15).clamp(1.2, 2.8);
+            ops.push(Operation::new(
+                "RG",
+                vec![0.06_f32.into(), 0.42_f32.into(), 0.22_f32.into()],
+            ));
+            ops.push(Operation::new("w", vec![lw.into()]));
+            ops.push(Operation::new("J", vec![1.into()]));
+            ops.push(Operation::new("j", vec![1.into()]));
+            ops.push(Operation::new(
+                "m",
+                vec![(rw * 0.18).into(), (rh * 0.48).into()],
+            ));
+            ops.push(Operation::new(
+                "l",
+                vec![(rw * 0.42).into(), (rh * 0.22).into()],
+            ));
+            ops.push(Operation::new(
+                "l",
+                vec![(rw * 0.84).into(), (rh * 0.78).into()],
+            ));
+            ops.push(Operation::new("S", vec![]));
+        }
+    }
+    ops.push(Operation::new("Q", vec![]));
+
+    let bytes = Content { operations: ops }
+        .encode()
+        .map_err(|e| format!("Onay kutusu görünüm akışı kodlanamadı: {}", e))?;
+    let mut stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.0_f32.into(), 0.0_f32.into(), rw.into(), rh.into()],
+        },
+        bytes,
+    );
+    let _ = stream.compress();
+    Ok(doc.add_object(stream))
+}
+
+fn widget_has_ap_n_dict(doc: &Document, oid: ObjectId) -> bool {
+    let Ok(d) = doc.get_object(oid).and_then(Object::as_dict) else {
+        return false;
+    };
+    let Ok(ap_obj) = d.get(b"AP") else {
+        return false;
+    };
+    let Some(ap) = resolve_dict_from_obj(doc, ap_obj) else {
+        return false;
+    };
+    let Ok(n_obj) = ap.get(b"N") else {
+        return false;
+    };
+    resolve_dict_from_obj(doc, n_obj)
+        .map(|n| !n.is_empty())
+        .unwrap_or(false)
+}
+
 /// AcroForm alanlarını bellek içi PDF baytlarına yazar.
-/// - `flatten == false`: `/V`, `/AS` ve `/AcroForm /NeedAppearances true` güncellenir (düzenlenebilir).
+/// - `flatten == false`: `/V`, `/AS`, gerçek `/AP /N` Form XObject görünüm akışı ve
+///   `/AcroForm /NeedAppearances true` güncellenir (düzenlenebilir + tüm görüntüleyicilerde görünür).
 /// - `flatten == true`: Metin/onay işareti doğrudan sayfa içerik akışına (`BT ... Tj ET` + vektör tik)
-///   çizilir; tüm `/Widget` ek açıklamaları ve `/AcroForm` sözlüğü kaldırılır (salt-okunur!).
+///   sayfa dönüşüne (`/Rotate`) ve çok satırlı `\n` metne duyarlı biçimde çizilir;
+///   tüm `/Widget` ek açıklamaları ve `/AcroForm` sözlüğü kaldırılır (salt-okunur!).
 pub fn fill_form_in_slice(
     raw: &[u8],
     fields: &[PdfFormField],
@@ -5433,52 +5867,112 @@ pub fn fill_form_in_slice(
     let page_ids = ordered_page_ids(&doc)?;
 
     if !flatten {
+        let mut ap_font_id: Option<ObjectId> = None;
+
+        // Radyo buton gruplarında seçili kardeşi önceden topla ki seçili olmayan kardeş parent `/V`'yi ezemesin!
+        let mut radio_parent_selected: HashMap<ObjectId, Option<Vec<u8>>> = HashMap::new();
+        for field in fields {
+            if field.kind == FormFieldKind::Radio {
+                if let Some(pid) = find_field_parent_id(&doc, field.obj_id) {
+                    let entry = radio_parent_selected.entry(pid).or_insert(None);
+                    if field.checked {
+                        *entry = Some(detect_checkbox_on_name(&doc, field.obj_id));
+                    }
+                }
+            }
+        }
+
         for field in fields {
             let oid: ObjectId = field.obj_id;
-            let parent_id = doc
-                .get_object(oid)
-                .and_then(Object::as_dict)
-                .ok()
-                .and_then(|d| d.get(b"Parent").and_then(Object::as_reference).ok());
+            let parent_id = find_field_parent_id(&doc, oid);
 
             match field.kind {
                 FormFieldKind::Text => {
+                    let font_id = *ap_font_id.get_or_insert_with(|| build_turkish_helvetica_font(&mut doc));
                     let val_obj = if field.value.is_ascii() {
                         Object::string_literal(field.value.as_bytes().to_vec())
                     } else {
                         Object::string_literal(encode_utf16be_pdf(&field.value))
                     };
+                    let ap_id = build_text_appearance_stream(&mut doc, font_id, field.rect, &field.value)?;
                     if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
                         d.set("V", val_obj.clone());
-                        d.remove(b"AP");
+                        d.set(
+                            "AP",
+                            dictionary! {
+                                "N" => Object::Reference(ap_id),
+                            },
+                        );
                     }
                     if let Some(pid) = parent_id {
                         if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
-                            if pd.has(b"FT") || pd.has(b"T") {
-                                pd.set("V", val_obj);
-                            }
+                            pd.set("V", val_obj);
                         }
                     }
                 }
                 FormFieldKind::Checkbox => {
                     let on_name = detect_checkbox_on_name(&doc, oid);
                     let state = if field.checked {
-                        on_name
+                        on_name.clone()
                     } else {
                         b"Off".to_vec()
                     };
+                    if !widget_has_ap_n_dict(&doc, oid) {
+                        let on_ap =
+                            build_button_appearance_stream(&mut doc, field.rect, false, true)?;
+                        let off_ap =
+                            build_button_appearance_stream(&mut doc, field.rect, false, false)?;
+                        let mut n_dict = lopdf::Dictionary::new();
+                        n_dict.set(on_name.clone(), Object::Reference(on_ap));
+                        n_dict.set(b"Off".to_vec(), Object::Reference(off_ap));
+                        if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
+                            d.set("AP", dictionary! { "N" => Object::Dictionary(n_dict) });
+                        }
+                    }
                     if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
                         d.set("V", Object::Name(state.clone()));
                         d.set("AS", Object::Name(state.clone()));
                     }
                     if let Some(pid) = parent_id {
                         if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
-                            if pd.has(b"FT") || pd.has(b"T") {
-                                pd.set("V", Object::Name(state));
-                            }
+                            pd.set("V", Object::Name(state));
                         }
                     }
                 }
+                FormFieldKind::Radio => {
+                    let on_name = detect_checkbox_on_name(&doc, oid);
+                    let state = if field.checked {
+                        on_name.clone()
+                    } else {
+                        b"Off".to_vec()
+                    };
+                    if !widget_has_ap_n_dict(&doc, oid) {
+                        let on_ap =
+                            build_button_appearance_stream(&mut doc, field.rect, true, true)?;
+                        let off_ap =
+                            build_button_appearance_stream(&mut doc, field.rect, true, false)?;
+                        let mut n_dict = lopdf::Dictionary::new();
+                        n_dict.set(on_name.clone(), Object::Reference(on_ap));
+                        n_dict.set(b"Off".to_vec(), Object::Reference(off_ap));
+                        if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
+                            d.set("AP", dictionary! { "N" => Object::Dictionary(n_dict) });
+                        }
+                    }
+                    if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
+                        d.set("AS", Object::Name(state.clone()));
+                        if parent_id.is_none() {
+                            d.set("V", Object::Name(state));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Radyo buton gruplarının üst `/V` değerini tek seferde (kardeş ezmesi olmadan) yaz
+        for (pid, chosen) in radio_parent_selected {
+            let parent_state = chosen.unwrap_or_else(|| b"Off".to_vec());
+            if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                pd.set("V", Object::Name(parent_state));
             }
         }
 
@@ -5513,7 +6007,8 @@ pub fn fill_form_in_slice(
         let Some(&pid) = page_ids.get(page_idx) else {
             continue;
         };
-        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let font_name = ensure_turkish_helvetica_font(&mut doc, pid)?;
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let mut ops: Vec<Operation> = Vec::new();
 
         for field in page_fields {
@@ -5524,6 +6019,7 @@ pub fn fill_form_in_slice(
             let max_y = y0.max(y1);
             let rw = (max_x - min_x).max(8.0);
             let rh = (max_y - min_y).max(8.0);
+            let pdf_box = [min_x, min_y, min_x + rw, min_y + rh];
 
             match field.kind {
                 FormFieldKind::Text => {
@@ -5531,10 +6027,16 @@ pub fn fill_form_in_slice(
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let font_sz = (rh * 0.62).clamp(7.0, 14.0);
-                    let tx = min_x + 3.0;
-                    let ty = min_y + ((rh - font_sz) * 0.5).max(1.5) + font_sz * 0.14;
-                    let encoded = encode_winansi_turkish_safe(trimmed);
+                    let lines: Vec<&str> = trimmed.split('\n').collect();
+                    let vis_h = if rot == 90 || rot == 270 { rw } else { rh };
+                    let font_sz = if lines.len() <= 1 {
+                        (vis_h * 0.62).clamp(7.0, 14.0)
+                    } else {
+                        ((vis_h / (lines.len() as f32 * 1.25)).min(12.0)).clamp(6.5, 12.0)
+                    };
+                    let leading = font_sz * 1.22;
+                    let (tx, ty, a, b, c, d) = upright_text_matrix(pdf_box, font_sz, rot);
+
                     ops.push(Operation::new("q", vec![]));
                     ops.push(Operation::new(
                         "rg",
@@ -5545,13 +6047,24 @@ pub fn fill_form_in_slice(
                         "Tf",
                         vec![Object::Name(font_name.as_bytes().to_vec()), font_sz.into()],
                     ));
-                    ops.push(Operation::new("Td", vec![tx.into(), ty.into()]));
-                    ops.push(Operation::new("Tj", vec![Object::string_literal(encoded)]));
+                    ops.push(Operation::new("TL", vec![leading.into()]));
+                    ops.push(Operation::new(
+                        "Tm",
+                        vec![a.into(), b.into(), c.into(), d.into(), tx.into(), ty.into()],
+                    ));
+                    for (li, line) in lines.iter().enumerate() {
+                        let encoded = encode_cp1254_turkish(line.trim_end_matches('\r'));
+                        if li == 0 {
+                            ops.push(Operation::new("Tj", vec![Object::string_literal(encoded)]));
+                        } else {
+                            ops.push(Operation::new("'", vec![Object::string_literal(encoded)]));
+                        }
+                    }
                     ops.push(Operation::new("ET", vec![]));
                     ops.push(Operation::new("Q", vec![]));
                 }
                 FormFieldKind::Checkbox => {
-                    // Temiz onay kutusu çerçevesi + seçiliyse keskin vektör tik işareti
+                    // Temiz onay kutusu çerçevesi + seçiliyse sayfa dönüşüne duyarlı vektör tik işareti
                     ops.push(Operation::new("q", vec![]));
                     ops.push(Operation::new(
                         "RG",
@@ -5565,6 +6078,9 @@ pub fn fill_form_in_slice(
                     ops.push(Operation::new("S", vec![]));
                     if field.checked {
                         let lw = (rw.min(rh) * 0.15).clamp(1.2, 2.8);
+                        let p0 = map_box_uv(pdf_box, rot, 0.18, 0.48);
+                        let p1 = map_box_uv(pdf_box, rot, 0.42, 0.22);
+                        let p2 = map_box_uv(pdf_box, rot, 0.84, 0.78);
                         ops.push(Operation::new(
                             "RG",
                             vec![0.06_f32.into(), 0.42_f32.into(), 0.22_f32.into()],
@@ -5572,19 +6088,41 @@ pub fn fill_form_in_slice(
                         ops.push(Operation::new("w", vec![lw.into()]));
                         ops.push(Operation::new("J", vec![1.into()]));
                         ops.push(Operation::new("j", vec![1.into()]));
-                        ops.push(Operation::new(
-                            "m",
-                            vec![(min_x + rw * 0.18).into(), (min_y + rh * 0.48).into()],
-                        ));
-                        ops.push(Operation::new(
-                            "l",
-                            vec![(min_x + rw * 0.42).into(), (min_y + rh * 0.22).into()],
-                        ));
-                        ops.push(Operation::new(
-                            "l",
-                            vec![(min_x + rw * 0.84).into(), (min_y + rh * 0.78).into()],
-                        ));
+                        ops.push(Operation::new("m", vec![p0.0.into(), p0.1.into()]));
+                        ops.push(Operation::new("l", vec![p1.0.into(), p1.1.into()]));
+                        ops.push(Operation::new("l", vec![p2.0.into(), p2.1.into()]));
                         ops.push(Operation::new("S", vec![]));
+                    }
+                    ops.push(Operation::new("Q", vec![]));
+                }
+                FormFieldKind::Radio => {
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "RG",
+                        vec![0.32_f32.into(), 0.37_f32.into(), 0.45_f32.into()],
+                    ));
+                    ops.push(Operation::new("w", vec![0.9_f32.into()]));
+                    ops.push(Operation::new(
+                        "re",
+                        vec![min_x.into(), min_y.into(), rw.into(), rh.into()],
+                    ));
+                    ops.push(Operation::new("S", vec![]));
+                    if field.checked {
+                        let c0 = map_box_uv(pdf_box, rot, 0.26, 0.26);
+                        let c1 = map_box_uv(pdf_box, rot, 0.74, 0.74);
+                        let ix = c0.0.min(c1.0);
+                        let iy = c0.1.min(c1.1);
+                        let iw = (c1.0 - c0.0).abs().max(2.0);
+                        let ih = (c1.1 - c0.1).abs().max(2.0);
+                        ops.push(Operation::new(
+                            "rg",
+                            vec![0.06_f32.into(), 0.42_f32.into(), 0.22_f32.into()],
+                        ));
+                        ops.push(Operation::new(
+                            "re",
+                            vec![ix.into(), iy.into(), iw.into(), ih.into()],
+                        ));
+                        ops.push(Operation::new("f", vec![]));
                     }
                     ops.push(Operation::new("Q", vec![]));
                 }
@@ -5979,7 +6517,7 @@ fn find_sensitive_char_spans(
 }
 
 fn text_span_bbox(total_mat: [f32; 6], font_size: f32, x0_local: f32, x1_local: f32) -> [f32; 4] {
-    let fs = font_size.abs().max(6.0);
+    let fs = font_size.abs().max(1e-3);
     let y0_local = -0.20 * fs;
     let y1_local = 0.80 * fs;
     let corners = [
@@ -5998,121 +6536,230 @@ fn text_span_bbox(total_mat: [f32; 6], font_size: f32, x0_local: f32, x1_local: 
         max_x = max_x.max(cx);
         max_y = max_y.max(cy);
     }
-    [min_x, min_y, max_x.max(min_x + 4.0), max_y.max(min_y + 4.0)]
+    [min_x, min_y, max_x.max(min_x + 1.0), max_y.max(min_y + 1.0)]
 }
 
-fn extract_op_text_and_advance(op: &Operation, font_size: f32) -> (String, f32) {
-    let fs = font_size.abs().max(6.0);
+fn is_font_winansi_writable(doc: &Document, font_dict: &lopdf::Dictionary) -> bool {
+    let subtype = font_dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|o| deref_obj(doc, o).as_name().ok());
+    if !matches!(subtype, Some(b"Type1") | Some(b"TrueType") | Some(b"MMType1")) {
+        return false;
+    }
+    if font_dict.has(b"ToUnicode") {
+        return false;
+    }
+    match font_dict.get(b"Encoding") {
+        Ok(enc_obj) => deref_obj(doc, enc_obj)
+            .as_name()
+            .ok()
+            .map(|n| n == b"WinAnsiEncoding")
+            .unwrap_or(false),
+        Err(_) => !font_dict.has(b"FontDescriptor"),
+    }
+}
+
+fn collect_winansi_writable_fonts(
+    doc: &Document,
+    res_dict: &lopdf::Dictionary,
+    pid_opt: Option<ObjectId>,
+) -> std::collections::HashSet<Vec<u8>> {
+    let mut writable = std::collections::HashSet::new();
+    if let Ok(font_obj) = res_dict.get(b"Font") {
+        if let Some(font_map) = resolve_dict_from_obj(doc, font_obj) {
+            for (name, fobj) in font_map.iter() {
+                let fdict_opt = match fobj {
+                    Object::Dictionary(d) => Some(d),
+                    Object::Reference(id) => doc.get_object(*id).and_then(Object::as_dict).ok(),
+                    _ => None,
+                };
+                if let Some(fdict) = fdict_opt {
+                    if is_font_winansi_writable(doc, fdict) {
+                        writable.insert(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    if let Some(pid) = pid_opt {
+        if let Ok(fonts) = doc.get_page_fonts(pid) {
+            for (name, fdict) in fonts {
+                if is_font_winansi_writable(doc, fdict) {
+                    writable.insert(name);
+                }
+            }
+        }
+    }
+    writable
+}
+
+struct DecodedRedactionOp {
+    chars: Vec<(char, f32, f32)>,
+    adv_x: f32,
+    /// For `TJ` arrays: `(array_elem_index, char_start, char_end, x0_local, x1_local)`
+    tj_elem_ranges: Vec<(usize, usize, usize, f32, f32)>,
+}
+
+fn extract_op_text_and_advance(
+    op: &Operation,
+    font_enc: Option<&lopdf::Encoding<'_>>,
+    font_size: f32,
+    horiz_scale: f32,
+) -> DecodedRedactionOp {
+    let fs = font_size.abs().max(1e-3);
+    let hs = horiz_scale.clamp(0.01, 100.0);
+    let mut chars_out: Vec<(char, f32, f32)> = Vec::new();
+    let mut tj_elem_ranges: Vec<(usize, usize, usize, f32, f32)> = Vec::new();
+    let mut cursor_x = 0.0_f32;
+
+    let push_str = |s: &str, out: &mut Vec<(char, f32, f32)>, cx: &mut f32| {
+        for ch in s.chars() {
+            let cw = estimate_char_width_em(ch) * fs * hs;
+            out.push((ch, *cx, *cx + cw));
+            *cx += cw;
+        }
+    };
+
     match op.operator.as_str() {
         "Tj" | "'" => {
-            let txt = op
-                .operands
-                .first()
-                .and_then(|o| o.as_str().ok())
-                .map(decode_content_text_bytes)
-                .unwrap_or_default();
-            let adv = (txt.chars().count() as f32 * fs * 0.54).max(fs * 0.5);
-            (txt, adv)
+            if let Some(bytes) = op.operands.first().and_then(|o| o.as_str().ok()) {
+                let txt = decode_text_bytes_for_search(bytes, font_enc);
+                push_str(&txt, &mut chars_out, &mut cursor_x);
+            }
         }
         "\"" => {
-            let txt = op
-                .operands
-                .get(2)
-                .and_then(|o| o.as_str().ok())
-                .map(decode_content_text_bytes)
-                .unwrap_or_default();
-            let adv = (txt.chars().count() as f32 * fs * 0.54).max(fs * 0.5);
-            (txt, adv)
+            if let Some(bytes) = op.operands.get(2).and_then(|o| o.as_str().ok()) {
+                let txt = decode_text_bytes_for_search(bytes, font_enc);
+                push_str(&txt, &mut chars_out, &mut cursor_x);
+            }
         }
         "TJ" => {
-            let mut out = String::new();
-            let mut kern_units = 0.0_f32;
             if let Some(Object::Array(arr)) = op.operands.first() {
-                for item in arr {
+                for (elem_idx, item) in arr.iter().enumerate() {
                     match item {
                         Object::String(bytes, _) => {
-                            out.push_str(&decode_content_text_bytes(bytes));
+                            let c_start = chars_out.len();
+                            let x0 = cursor_x;
+                            let txt = decode_text_bytes_for_search(bytes, font_enc);
+                            push_str(&txt, &mut chars_out, &mut cursor_x);
+                            let c_end = chars_out.len();
+                            tj_elem_ranges.push((elem_idx, c_start, c_end, x0, cursor_x));
                         }
-                        Object::Real(n) => kern_units -= *n as f32,
-                        Object::Integer(n) => kern_units -= *n as f32,
+                        Object::Real(n) => {
+                            let n_val = *n as f32;
+                            let delta = -(n_val / 1000.0) * fs * hs;
+                            if n_val < -180.0
+                                && chars_out
+                                    .last()
+                                    .map(|(c, _, _)| !c.is_whitespace())
+                                    .unwrap_or(false)
+                            {
+                                chars_out.push((' ', cursor_x, cursor_x + delta));
+                            }
+                            cursor_x += delta;
+                        }
+                        Object::Integer(n) => {
+                            let n_val = *n as f32;
+                            let delta = -(n_val / 1000.0) * fs * hs;
+                            if n_val < -180.0
+                                && chars_out
+                                    .last()
+                                    .map(|(c, _, _)| !c.is_whitespace())
+                                    .unwrap_or(false)
+                            {
+                                chars_out.push((' ', cursor_x, cursor_x + delta));
+                            }
+                            cursor_x += delta;
+                        }
                         _ => {}
                     }
                 }
             }
-            let adv = (out.chars().count() as f32 * fs * 0.54 + (kern_units / 1000.0) * fs)
-                .max(fs * 0.5);
-            (out, adv)
         }
-        _ => (String::new(), 0.0),
+        _ => {}
+    }
+
+    let adv_x = if chars_out.is_empty() {
+        cursor_x
+    } else {
+        cursor_x.max(fs * hs * 0.25)
+    };
+
+    DecodedRedactionOp {
+        chars: chars_out,
+        adv_x,
+        tj_elem_ranges,
     }
 }
 
-/// PDF içeriğinde gerçek kalıcı karartma uygular (ayrıntılı seçenekli bellek içi yardımcı):
-/// - Sayfa içerik akışlarını `Content::decode` ile çözümler, metin matrisini (`cm`, `Tm`, `Td`, `TD`, `T*`) izler.
-/// - `RedactionRect` ile kesişen veya `sensitive_patterns` / TC Kimlik / IBAN eşleşen `Tj`/`TJ`/`'`/`"`
-///   metin operandlarını içerik akışından **kalıcı olarak siler/temizler**.
-/// - Karartılan tüm alanların üzerine opak siyah dikdörtgen (`0 0 0 rg x y w h re f`) çizer.
-/// - İstenirse `/Info` sözlüğündeki yazar/anahtar kelime üst verilerini temizler.
-pub fn apply_true_redaction_to_slice_ex(
-    raw: &[u8],
-    rects: &[RedactionRect],
+#[allow(clippy::too_many_arguments)]
+fn redact_content_stream(
+    doc: &mut Document,
+    content_bytes: &[u8],
+    res_dict: &lopdf::Dictionary,
+    pid_opt: Option<ObjectId>,
+    initial_ctm: [f32; 6],
+    manual_boxes: &[[f32; 4]],
     sensitive_patterns: &[String],
     redact_tc: bool,
     redact_iban: bool,
-    scrub_metadata: bool,
-) -> Result<(Vec<u8>, RedactionReport), String> {
-    let mut doc = load_lopdf_from_slice(raw)?;
-    let page_ids = ordered_page_ids(&doc)?;
-    let mut report = RedactionReport::default();
+    depth: usize,
+    visited_forms: &mut std::collections::HashSet<ObjectId>,
+    auto_boxes_out: &mut Vec<[f32; 4]>,
+    report: &mut RedactionReport,
+) -> Result<(Vec<Operation>, bool, Vec<(Vec<u8>, ObjectId)>), String> {
+    let decoded = Content::decode_strict(content_bytes)
+        .map_err(|e| format!("İçerik akışı çözümlenemedi: {}", e))?;
 
     let has_patterns = redact_tc
         || redact_iban
         || sensitive_patterns.iter().any(|p| !p.trim().is_empty());
 
-    let mut rects_by_page: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
-    for r in rects {
-        if let Some(&pid) = page_ids.get(r.page_index) {
-            if let Ok(pdf_box) = norm_rect_to_pdf_box(&doc, pid, r.norm_rect) {
-                let rw = (pdf_box[2] - pdf_box[0]).abs();
-                let rh = (pdf_box[3] - pdf_box[1]).abs();
-                if rw >= 1.0 && rh >= 1.0 {
-                    rects_by_page.entry(r.page_index).or_default().push(pdf_box);
+    let mut new_ops: Vec<Operation> = Vec::with_capacity(decoded.operations.len() + 16);
+    let mut stream_modified = false;
+    let mut do_targets: Vec<(usize, ObjectId, [f32; 6], lopdf::Dictionary)> = Vec::new();
+
+    // Pass 1: Immutable `&Document` ile yazı tipi kodlamaları + metin karartma + Form XObject tespiti
+    {
+        let mut font_encodings = collect_font_encodings_from_res(doc, res_dict);
+        if let Some(pid) = pid_opt {
+            if let Ok(fonts) = doc.get_page_fonts(pid) {
+                for (name, dict) in fonts {
+                    if !font_encodings.contains_key(&name) {
+                        if let Ok(enc) = dict.get_font_encoding(doc) {
+                            font_encodings.insert(name, enc);
+                        }
+                    }
                 }
             }
         }
-    }
+        let winansi_writable = collect_winansi_writable_fonts(doc, res_dict, pid_opt);
 
-    for (page_idx, &pid) in page_ids.iter().enumerate() {
-        let manual_boxes = rects_by_page.get(&page_idx).cloned().unwrap_or_default();
-        if manual_boxes.is_empty() && !has_patterns {
-            continue;
-        }
-
-        let content_bytes = doc.get_page_content(pid);
-        let decoded = Content::decode(&content_bytes).unwrap_or(Content {
-            operations: Vec::new(),
-        });
-
-        let mut new_ops: Vec<Operation> = Vec::with_capacity(decoded.operations.len() + 16);
-        let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
-        let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+        let mut ctm = initial_ctm;
+        let mut state_stack: Vec<([f32; 6], f32, f32, f32, Option<Vec<u8>>)> = Vec::new();
         let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         let mut font_size: f32 = 12.0;
         let mut leading: f32 = 14.4;
-
-        let mut page_modified = false;
-        let mut auto_boxes: Vec<[f32; 4]> = Vec::new();
+        let mut horiz_scale: f32 = 1.0;
+        let mut cur_font: Option<Vec<u8>> = None;
 
         for op in decoded.operations {
             match op.operator.as_str() {
                 "q" => {
-                    ctm_stack.push(ctm);
+                    state_stack.push((ctm, font_size, leading, horiz_scale, cur_font.clone()));
                     new_ops.push(op);
                 }
                 "Q" => {
-                    if let Some(prev) = ctm_stack.pop() {
-                        ctm = prev;
+                    if let Some((prev_ctm, prev_fs, prev_tl, prev_hs, prev_font)) =
+                        state_stack.pop()
+                    {
+                        ctm = prev_ctm;
+                        font_size = prev_fs;
+                        leading = prev_tl;
+                        horiz_scale = prev_hs;
+                        cur_font = prev_font;
                     }
                     new_ops.push(op);
                 }
@@ -6140,10 +6787,13 @@ pub fn apply_true_redaction_to_slice_ex(
                     new_ops.push(op);
                 }
                 "Tf" => {
+                    if let Some(fname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        cur_font = Some(fname.to_vec());
+                    }
                     if let Some(sz) = op.operands.get(1).and_then(obj_to_f32) {
-                        if sz.abs() > 0.1 {
+                        if sz.abs() > 1e-4 {
                             font_size = sz.abs();
-                            if leading <= 0.1 {
+                            if leading <= 1e-3 {
                                 leading = font_size * 1.2;
                             }
                         }
@@ -6153,6 +6803,14 @@ pub fn apply_true_redaction_to_slice_ex(
                 "TL" => {
                     if let Some(tl) = op.operands.first().and_then(obj_to_f32) {
                         leading = tl;
+                    }
+                    new_ops.push(op);
+                }
+                "Tz" => {
+                    if let Some(tz) = op.operands.first().and_then(obj_to_f32) {
+                        if tz.abs() > 1e-3 {
+                            horiz_scale = (tz.abs() / 100.0).clamp(0.01, 100.0);
+                        }
                     }
                     new_ops.push(op);
                 }
@@ -6200,6 +6858,61 @@ pub fn apply_true_redaction_to_slice_ex(
                     tm = tlm;
                     new_ops.push(op);
                 }
+                "Do" if depth < 8 => {
+                    if let Some(xname) = op.operands.first().and_then(|o| o.as_name().ok()) {
+                        let target_opt = res_dict
+                            .get(b"XObject")
+                            .ok()
+                            .and_then(|o| resolve_dict_from_obj(doc, o))
+                            .and_then(|xd| xd.get(xname).ok().and_then(|o| o.as_reference().ok()));
+                        if let Some(target_id) = target_opt {
+                            if let Ok(stream) = doc.get_object(target_id).and_then(Object::as_stream) {
+                                let is_form = stream
+                                    .dict
+                                    .get(b"Subtype")
+                                    .ok()
+                                    .and_then(|o| deref_obj(doc, o).as_name().ok())
+                                    .map(|n| n == b"Form")
+                                    .unwrap_or(false);
+                                if is_form {
+                                    let form_mat = stream
+                                        .dict
+                                        .get(b"Matrix")
+                                        .ok()
+                                        .and_then(|o| deref_obj(doc, o).as_array().ok())
+                                        .and_then(|a| {
+                                            if a.len() >= 6 {
+                                                Some([
+                                                    obj_to_f32(&a[0])?,
+                                                    obj_to_f32(&a[1])?,
+                                                    obj_to_f32(&a[2])?,
+                                                    obj_to_f32(&a[3])?,
+                                                    obj_to_f32(&a[4])?,
+                                                    obj_to_f32(&a[5])?,
+                                                ])
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+                                    let child_res = stream
+                                        .dict
+                                        .get(b"Resources")
+                                        .ok()
+                                        .and_then(|o| resolve_dict_from_obj(doc, o))
+                                        .unwrap_or_else(|| res_dict.clone());
+                                    do_targets.push((
+                                        new_ops.len(),
+                                        target_id,
+                                        mat_mul(ctm, form_mat),
+                                        child_res,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    new_ops.push(op);
+                }
                 "Tj" | "TJ" | "'" | "\"" => {
                     let is_newline_op = op.operator == "'" || op.operator == "\"";
                     if is_newline_op {
@@ -6207,19 +6920,19 @@ pub fn apply_true_redaction_to_slice_ex(
                         tm = tlm;
                     }
                     let total_mat = mat_mul(ctm, tm);
-                    let (decoded_txt, est_adv) = extract_op_text_and_advance(&op, font_size);
-                    let chars: Vec<char> = decoded_txt.chars().collect();
-                    let full_bbox = text_span_bbox(total_mat, font_size, 0.0, est_adv);
+                    let font_enc = cur_font.as_ref().and_then(|f| font_encodings.get(f));
+                    let dec = extract_op_text_and_advance(&op, font_enc, font_size, horiz_scale);
+                    let chars: Vec<char> = dec.chars.iter().map(|(c, _, _)| *c).collect();
+                    let full_bbox = text_span_bbox(total_mat, font_size, 0.0, dec.adv_x);
 
                     let hits_manual = manual_boxes.iter().any(|&mb| boxes_intersect(full_bbox, mb));
                     if hits_manual {
-                        // Kutuyla kesişen metin operandını içerik akışından kalıcı olarak çıkar!
                         if is_newline_op {
                             new_ops.push(Operation::new("T*", vec![]));
                         }
                         report.text_ops_removed += 1;
-                        page_modified = true;
-                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+                        stream_modified = true;
+                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, dec.adv_x, 0.0]);
                         continue;
                     }
 
@@ -6230,41 +6943,99 @@ pub fn apply_true_redaction_to_slice_ex(
                     };
 
                     if !spans.is_empty() {
-                        let total_chars = chars.len().max(1) as f32;
+                        let pad_local = font_size.abs().max(1e-3) * 0.08;
                         for &(s, e) in &spans {
-                            let x0 = (s as f32 / total_chars) * est_adv - 1.5;
-                            let x1 = (e as f32 / total_chars) * est_adv + 1.5;
+                            let x0 = dec
+                                .chars
+                                .get(s)
+                                .map(|(_, lx0, _)| *lx0)
+                                .unwrap_or(0.0)
+                                - pad_local;
+                            let x1 = dec
+                                .chars
+                                .get(e.saturating_sub(1))
+                                .map(|(_, _, lx1)| *lx1)
+                                .unwrap_or(dec.adv_x)
+                                + pad_local;
                             let mut sb = text_span_bbox(total_mat, font_size, x0, x1);
-                            sb[1] -= 1.0;
-                            sb[3] += 1.0;
-                            auto_boxes.push(sb);
+                            sb[1] -= 0.5;
+                            sb[3] += 0.5;
+                            auto_boxes_out.push(sb);
                         }
-                        let mut cleaned: Vec<char> = chars.clone();
-                        for &(s, e) in &spans {
-                            for ch in cleaned.iter_mut().take(e).skip(s) {
-                                *ch = ' ';
-                            }
-                        }
-                        let cleaned_str: String = cleaned.into_iter().collect();
-                        report.text_ops_removed += 1;
-                        page_modified = true;
 
-                        if cleaned_str.trim().is_empty() {
+                        let is_winansi = cur_font
+                            .as_ref()
+                            .map(|f| winansi_writable.contains(f))
+                            .unwrap_or(false);
+
+                        report.text_ops_removed += 1;
+                        stream_modified = true;
+
+                        if is_winansi {
+                            let mut cleaned: Vec<char> = chars.clone();
+                            for &(s, e) in &spans {
+                                for ch in cleaned.iter_mut().take(e).skip(s) {
+                                    *ch = ' ';
+                                }
+                            }
+                            let cleaned_str: String = cleaned.into_iter().collect();
                             if is_newline_op {
                                 new_ops.push(Operation::new("T*", vec![]));
+                            }
+                            if !cleaned_str.trim().is_empty() {
+                                let enc = encode_winansi_turkish_safe(&cleaned_str);
+                                new_ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+                            }
+                        } else if op.operator == "TJ" {
+                            // Özel kodlamalı / Identity-H yazı tipinde WinAnsi yazmadan yalnızca eşleşen TJ parçalarını güvenli düşür
+                            let fs = font_size.abs().max(1e-3);
+                            let hs = horiz_scale.clamp(0.01, 100.0);
+                            let mut kept_arr: Vec<Object> = Vec::new();
+                            let mut has_remaining_str = false;
+                            if let Some(Object::Array(arr)) = op.operands.first() {
+                                for (elem_idx, item) in arr.iter().enumerate() {
+                                    if let Some(&(_, cs, ce, ex0, ex1)) = dec
+                                        .tj_elem_ranges
+                                        .iter()
+                                        .find(|(idx, _, _, _, _)| *idx == elem_idx)
+                                    {
+                                        let overlaps = spans.iter().any(|&(s, e)| cs < e && ce > s);
+                                        if overlaps {
+                                            let drop_w = (ex1 - ex0).max(0.0);
+                                            if drop_w > 0.0 {
+                                                let kern = -(drop_w / (fs * hs)) * 1000.0;
+                                                kept_arr.push(Object::Real(kern as f64));
+                                                let mut eb =
+                                                    text_span_bbox(total_mat, font_size, ex0, ex1);
+                                                eb[1] -= 0.5;
+                                                eb[3] += 0.5;
+                                                auto_boxes_out.push(eb);
+                                            }
+                                        } else {
+                                            has_remaining_str = true;
+                                            kept_arr.push(item.clone());
+                                        }
+                                    } else {
+                                        kept_arr.push(item.clone());
+                                    }
+                                }
+                            }
+                            if has_remaining_str {
+                                new_ops.push(Operation::new("TJ", vec![Object::Array(kept_arr)]));
                             }
                         } else {
+                            // Identity-H / özel kodlamalı tekil Tj/'/" op: bozuk WinAnsi yazmak yerine tüm op'u güvenle düşür
                             if is_newline_op {
                                 new_ops.push(Operation::new("T*", vec![]));
                             }
-                            let enc = encode_winansi_turkish_safe(&cleaned_str);
-                            new_ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+                            auto_boxes_out.push(full_bbox);
                         }
-                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+
+                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, dec.adv_x, 0.0]);
                         continue;
                     }
 
-                    tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+                    tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, dec.adv_x, 0.0]);
                     new_ops.push(op);
                 }
                 _ => {
@@ -6272,13 +7043,209 @@ pub fn apply_true_redaction_to_slice_ex(
                 }
             }
         }
+    }
+
+    // Pass 2: Form XObject (`Do`) özyinelemeli inceleme ve paylaşım güvenli klonlama
+    let mut new_xobj_resources: Vec<(Vec<u8>, ObjectId)> = Vec::new();
+    for (op_idx, target_id, form_ctm, child_res) in do_targets {
+        if visited_forms.contains(&target_id) {
+            continue;
+        }
+        let (orig_dict, child_bytes) = {
+            let Ok(st) = doc.get_object(target_id).and_then(Object::as_stream) else {
+                continue;
+            };
+            let bytes = st
+                .decompressed_content()
+                .map_err(|e| format!("Form XObject akışı açılamadı: {}", e))?;
+            (st.dict.clone(), bytes)
+        };
+
+        visited_forms.insert(target_id);
+        let child_res_tuple = redact_content_stream(
+            doc,
+            &child_bytes,
+            &child_res,
+            None,
+            form_ctm,
+            manual_boxes,
+            sensitive_patterns,
+            redact_tc,
+            redact_iban,
+            depth + 1,
+            visited_forms,
+            auto_boxes_out,
+            report,
+        );
+        visited_forms.remove(&target_id);
+        let (child_ops, child_modified, child_new_xobjs) = child_res_tuple?;
+
+        if child_modified {
+            let mut cloned_dict = orig_dict;
+            cloned_dict.remove(b"Filter");
+            cloned_dict.remove(b"DecodeParms");
+            cloned_dict.remove(b"Length");
+            if !child_new_xobjs.is_empty() {
+                let mut res_mut = child_res.clone();
+                let mut xobj_mut = res_mut
+                    .get(b"XObject")
+                    .ok()
+                    .and_then(|o| resolve_dict_from_obj(doc, o))
+                    .unwrap_or_default();
+                for (cname, cid) in child_new_xobjs {
+                    xobj_mut.set(cname, Object::Reference(cid));
+                }
+                res_mut.set("XObject", Object::Dictionary(xobj_mut));
+                cloned_dict.set("Resources", Object::Dictionary(res_mut));
+            }
+            let encoded_child = Content {
+                operations: child_ops,
+            }
+            .encode()
+            .map_err(|e| format!("Karartılmış Form XObject kodlanamadı: {}", e))?;
+            let mut cloned_stream = Stream::new(cloned_dict, encoded_child);
+            let _ = cloned_stream.compress();
+            let cloned_id = doc.add_object(cloned_stream);
+            let unique_name = format!("AnvilRF{}", cloned_id.0).into_bytes();
+            new_ops[op_idx] = Operation::new("Do", vec![Object::Name(unique_name.clone())]);
+            new_xobj_resources.push((unique_name, cloned_id));
+            stream_modified = true;
+        }
+    }
+
+    Ok((new_ops, stream_modified, new_xobj_resources))
+}
+
+/// PDF içeriğinde gerçek kalıcı karartma uygular (ayrıntılı seçenekli bellek içi yardımcı):
+/// - Sayfa içerik akışlarını ve iç içe Form XObject (`Do`) akışlarını `Content::decode` ile çözümler;
+///   çözümlenemeyen akışlarda sayfayı silmek yerine açık hata döner.
+/// - Yazı tipi kodlamalarını (`ToUnicode`/Encoding), tam `q/Q` + `Tz` grafik/metin durumunu ve `TJ` boşluklarını izler.
+/// - `RedactionRect` ile kesişen veya `sensitive_patterns` / TC Kimlik / IBAN eşleşen metinleri
+///   içerik akışından **kalıcı olarak siler/temizler** ve dengeli `q ... Q` sonrasında opak siyah kutu çizer.
+/// - İstenirse `/Info` sözlüğündeki yazar/anahtar kelime üst verilerini temizler.
+pub fn apply_true_redaction_to_slice_ex(
+    raw: &[u8],
+    rects: &[RedactionRect],
+    sensitive_patterns: &[String],
+    redact_tc: bool,
+    redact_iban: bool,
+    scrub_metadata: bool,
+) -> Result<(Vec<u8>, RedactionReport), String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let mut report = RedactionReport::default();
+
+    let has_patterns = redact_tc
+        || redact_iban
+        || sensitive_patterns.iter().any(|p| !p.trim().is_empty());
+
+    let mut rects_by_page: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
+    for r in rects {
+        if let Some(&pid) = page_ids.get(r.page_index) {
+            if let Ok(pdf_box) = norm_rect_to_pdf_box(&doc, pid, r.norm_rect) {
+                let rw = (pdf_box[2] - pdf_box[0]).abs();
+                let rh = (pdf_box[3] - pdf_box[1]).abs();
+                if rw >= 1.0 && rh >= 1.0 {
+                    rects_by_page.entry(r.page_index).or_default().push(pdf_box);
+                }
+            }
+        }
+    }
+
+    for (page_idx, &pid) in page_ids.iter().enumerate() {
+        let manual_boxes = rects_by_page.get(&page_idx).cloned().unwrap_or_default();
+        if manual_boxes.is_empty() && !has_patterns {
+            continue;
+        }
+
+        let mut content_bytes = Vec::new();
+        for cid in doc.get_page_contents(pid) {
+            let stream = doc
+                .get_object(cid)
+                .and_then(Object::as_stream)
+                .map_err(|e| {
+                    format!(
+                        "Sayfa {} içerik akışı okunamadı (sayfa bütünlüğü korundu): {}",
+                        page_idx + 1,
+                        e
+                    )
+                })?;
+            let decoded_part = stream.decompressed_content().map_err(|e| {
+                format!(
+                    "Sayfa {} içerik akışı açılamadı (sayfa bütünlüğü korundu): {}",
+                    page_idx + 1,
+                    e
+                )
+            })?;
+            if !content_bytes.is_empty() {
+                content_bytes.push(b'\n');
+            }
+            content_bytes.extend_from_slice(&decoded_part);
+        }
+        let page_res = resolve_inherited_attr(&doc, pid, b"Resources")
+            .and_then(|o| resolve_dict_from_obj(&doc, &o))
+            .unwrap_or_default();
+
+        let mut auto_boxes: Vec<[f32; 4]> = Vec::new();
+        let mut visited_forms = std::collections::HashSet::new();
+        let (mut new_ops, mut page_modified, new_xobjs) = redact_content_stream(
+            &mut doc,
+            &content_bytes,
+            &page_res,
+            Some(pid),
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            &manual_boxes,
+            sensitive_patterns,
+            redact_tc,
+            redact_iban,
+            0,
+            &mut visited_forms,
+            &mut auto_boxes,
+            &mut report,
+        )
+        .map_err(|e| {
+            format!(
+                "Sayfa {} içerik akışı çözümlenemedi (sayfa bütünlüğü korundu): {}",
+                page_idx + 1,
+                e
+            )
+        })?;
+
+        for (xname, xid) in new_xobjs {
+            register_page_resource(&mut doc, pid, b"XObject", &xname, Object::Reference(xid))?;
+        }
 
         let mut all_black_boxes = manual_boxes;
         all_black_boxes.extend(auto_boxes);
 
         if !all_black_boxes.is_empty() {
-            new_ops.push(Operation::new("q", vec![]));
-            new_ops.push(Operation::new(
+            // Orijinal akışı dengeli `q ... Q` içine al ki sızan dönüşüm/kırpma yolları karartma kutularını kaydırmasın!
+            let mut wrapped_ops: Vec<Operation> =
+                Vec::with_capacity(new_ops.len() + all_black_boxes.len() * 2 + 12);
+            wrapped_ops.push(Operation::new("q", vec![]));
+            let mut orig_q_depth: usize = 0;
+            for op in new_ops {
+                match op.operator.as_str() {
+                    "q" => {
+                        orig_q_depth += 1;
+                        wrapped_ops.push(op);
+                    }
+                    "Q" => {
+                        if orig_q_depth > 0 {
+                            orig_q_depth -= 1;
+                            wrapped_ops.push(op);
+                        }
+                    }
+                    _ => wrapped_ops.push(op),
+                }
+            }
+            for _ in 0..orig_q_depth {
+                wrapped_ops.push(Operation::new("Q", vec![]));
+            }
+            wrapped_ops.push(Operation::new("Q", vec![]));
+
+            wrapped_ops.push(Operation::new("q", vec![]));
+            wrapped_ops.push(Operation::new(
                 "rg",
                 vec![0.0_f32.into(), 0.0_f32.into(), 0.0_f32.into()],
             ));
@@ -6287,15 +7254,16 @@ pub fn apply_true_redaction_to_slice_ex(
                 let y = b[1].min(b[3]);
                 let w = (b[2] - b[0]).abs().max(2.0);
                 let h = (b[3] - b[1]).abs().max(2.0);
-                new_ops.push(Operation::new(
+                wrapped_ops.push(Operation::new(
                     "re",
                     vec![x.into(), y.into(), w.into(), h.into()],
                 ));
-                new_ops.push(Operation::new("f", vec![]));
+                wrapped_ops.push(Operation::new("f", vec![]));
                 report.rects_drawn += 1;
                 remove_intersecting_annots(&mut doc, pid, *b);
             }
-            new_ops.push(Operation::new("Q", vec![]));
+            wrapped_ops.push(Operation::new("Q", vec![]));
+            new_ops = wrapped_ops;
             page_modified = true;
         }
 
@@ -7896,15 +8864,16 @@ fn extract_filter_names(doc: &Document, dict: &lopdf::Dictionary) -> Vec<Vec<u8>
     }
 }
 
-fn resolve_colorspace_channels(doc: &Document, dict: &lopdf::Dictionary) -> (u8, Option<Vec<u8>>) {
-    let Ok(cs_obj) = dict.get(b"ColorSpace") else {
-        return (3, None);
-    };
+const MAX_EXTRACTED_IMAGE_PIXELS: usize = 100_000_000;
+const MAX_DECOMPRESSED_PASSTHROUGH_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECOMPRESSED_PALETTE_BYTES: usize = 1024 * 1024;
+
+fn resolve_base_colorspace_stride(doc: &Document, cs_obj: &Object) -> u8 {
     match deref_obj(doc, cs_obj) {
         Object::Name(n) => match n.as_slice() {
-            b"DeviceGray" | b"G" | b"CalGray" => (1, None),
-            b"DeviceCMYK" | b"CMYK" => (4, None),
-            _ => (3, None),
+            b"DeviceGray" | b"G" | b"CalGray" => 1,
+            b"DeviceCMYK" | b"CMYK" => 4,
+            _ => 3,
         },
         Object::Array(arr) => {
             let first = arr
@@ -7921,23 +8890,103 @@ fn resolve_colorspace_channels(doc: &Document, dict: &lopdf::Dictionary) -> (u8,
                         .and_then(|st| st.dict.get(b"N").ok())
                         .and_then(|o| deref_obj(doc, o).as_i64().ok())
                         .unwrap_or(3);
-                    (n.clamp(1, 4) as u8, None)
+                    n.clamp(1, 4) as u8
                 }
-                b"CalGray" => (1, None),
-                b"CalRGB" => (3, None),
-                b"Indexed" | b"I" => {
-                    let palette = arr.get(3).and_then(|o| match deref_obj(doc, o) {
-                        Object::String(bytes, _) => Some(bytes.clone()),
-                        Object::Stream(st) => st.decompressed_content().ok().or_else(|| Some(st.content.clone())),
-                        _ => None,
-                    });
-                    (1, palette)
-                }
-                _ => (3, None),
+                b"CalGray" => 1,
+                b"CalRGB" => 3,
+                _ => 3,
             }
         }
-        _ => (3, None),
+        _ => 3,
     }
+}
+
+fn resolve_colorspace_channels(
+    doc: &Document,
+    dict: &lopdf::Dictionary,
+) -> (u8, Option<(u8, Vec<u8>)>) {
+    let Ok(cs_obj) = dict.get(b"ColorSpace") else {
+        return (3, None);
+    };
+    match deref_obj(doc, cs_obj) {
+        Object::Array(arr) => {
+            let first = arr
+                .first()
+                .and_then(|o| deref_obj(doc, o).as_name().ok())
+                .unwrap_or(b"");
+            if first == b"Indexed" || first == b"I" {
+                let base_stride = arr
+                    .get(1)
+                    .map(|o| resolve_base_colorspace_stride(doc, o))
+                    .unwrap_or(3);
+                let palette = arr.get(3).and_then(|o| match deref_obj(doc, o) {
+                    Object::String(bytes, _) => {
+                        if bytes.len() <= MAX_DECOMPRESSED_PALETTE_BYTES {
+                            Some(bytes.clone())
+                        } else {
+                            None
+                        }
+                    }
+                    Object::Stream(st) => st
+                        .decompressed_content_with_limit(MAX_DECOMPRESSED_PALETTE_BYTES)
+                        .ok()
+                        .or_else(|| {
+                            if st.content.len() <= MAX_DECOMPRESSED_PALETTE_BYTES {
+                                Some(st.content.clone())
+                            } else {
+                                None
+                            }
+                        }),
+                    _ => None,
+                });
+                (1, palette.map(|p| (base_stride, p)))
+            } else {
+                (resolve_base_colorspace_stride(doc, cs_obj), None)
+            }
+        }
+        _ => (resolve_base_colorspace_stride(doc, cs_obj), None),
+    }
+}
+
+fn decode_preceding_filters_bounded(
+    doc: &Document,
+    stream: &Stream,
+    filters: &[Vec<u8>],
+    max_output: usize,
+) -> Option<Vec<u8>> {
+    if filters.len() <= 1 {
+        return if stream.content.len() <= max_output {
+            Some(stream.content.clone())
+        } else {
+            None
+        };
+    }
+    let preceding = &filters[..filters.len() - 1];
+    let mut temp = stream.clone();
+    if preceding.len() == 1 {
+        temp.dict.set("Filter", Object::Name(preceding[0].clone()));
+    } else {
+        temp.dict.set(
+            "Filter",
+            Object::Array(preceding.iter().cloned().map(Object::Name).collect()),
+        );
+    }
+    if let Ok(dp_obj) = stream.dict.get(b"DecodeParms") {
+        match deref_obj(doc, dp_obj) {
+            Object::Array(arr) if arr.len() >= preceding.len() => {
+                if preceding.len() == 1 {
+                    temp.dict.set("DecodeParms", arr[0].clone());
+                } else {
+                    temp.dict
+                        .set("DecodeParms", Object::Array(arr[..preceding.len()].to_vec()));
+                }
+            }
+            _ => {
+                temp.dict.remove(b"DecodeParms");
+            }
+        }
+    }
+    temp.decompressed_content_with_limit(max_output).ok()
 }
 
 fn decode_smask_alpha(
@@ -7961,11 +9010,31 @@ fn decode_smask_alpha(
     if sw != w || sh != h {
         return None;
     }
-    let alpha = sm_stream
-        .decompressed_content()
+    let sm_bpc = sm_stream
+        .dict
+        .get(b"BitsPerComponent")
         .ok()
-        .unwrap_or_else(|| sm_stream.content.clone());
+        .and_then(|o| deref_obj(doc, o).as_i64().ok())
+        .unwrap_or(8);
+    if sm_bpc != 8 {
+        return None;
+    }
     let expected = (w as usize).checked_mul(h as usize)?;
+    if expected > MAX_EXTRACTED_IMAGE_PIXELS {
+        return None;
+    }
+    let max_bytes = expected.saturating_add(4096);
+    let sm_filters = extract_filter_names(doc, &sm_stream.dict);
+    let alpha = if sm_filters.is_empty() {
+        if sm_stream.content.len() > max_bytes {
+            return None;
+        }
+        sm_stream.content.clone()
+    } else if sm_filters.iter().all(|f| f.as_slice() == b"FlateDecode") {
+        sm_stream.decompressed_content_with_limit(max_bytes).ok()?
+    } else {
+        return None;
+    };
     if alpha.len() >= expected {
         Some(alpha[..expected].to_vec())
     } else {
@@ -8009,18 +9078,25 @@ pub fn extract_embedded_images_from_slice(
             if w <= 2 || h <= 2 {
                 continue;
             }
+            let Some(px_count) = (w as usize).checked_mul(h as usize) else {
+                continue;
+            };
+            if px_count > MAX_EXTRACTED_IMAGE_PIXELS {
+                continue;
+            }
 
             let filters = extract_filter_names(&doc, &stream.dict);
             let is_dct = filters.last().map(|f| f.as_slice() == b"DCTDecode").unwrap_or(false);
             let is_jpx = filters.last().map(|f| f.as_slice() == b"JPXDecode").unwrap_or(false);
 
             if is_dct {
-                let raw_jpg = if filters.len() == 1 {
-                    stream.content.clone()
-                } else {
-                    stream
-                        .decompressed_content()
-                        .unwrap_or_else(|_| stream.content.clone())
+                let Some(raw_jpg) = decode_preceding_filters_bounded(
+                    &doc,
+                    stream,
+                    &filters,
+                    MAX_DECOMPRESSED_PASSTHROUGH_BYTES,
+                ) else {
+                    continue;
                 };
                 if raw_jpg.len() < 16 {
                     continue;
@@ -8044,7 +9120,15 @@ pub fn extract_embedded_images_from_slice(
             }
 
             if is_jpx {
-                if stream.content.len() < 16 {
+                let Some(raw_jpx) = decode_preceding_filters_bounded(
+                    &doc,
+                    stream,
+                    &filters,
+                    MAX_DECOMPRESSED_PASSTHROUGH_BYTES,
+                ) else {
+                    continue;
+                };
+                if raw_jpx.len() < 16 {
                     continue;
                 }
                 global_seq += 1;
@@ -8053,7 +9137,7 @@ pub fn extract_embedded_images_from_slice(
                     page_idx + 1,
                     global_seq
                 ));
-                std::fs::write(&file_path, &stream.content)
+                std::fs::write(&file_path, &raw_jpx)
                     .map_err(|e| format!("Görsel yazılamadı ({}): {}", file_path.display(), e))?;
                 extracted.push(ExtractedImageInfo {
                     file_path,
@@ -8076,10 +9160,19 @@ pub fn extract_embedded_images_from_slice(
                 continue;
             }
 
+            let (channels, palette) = resolve_colorspace_channels(&doc, &stream.dict);
+            let Some(expected) = px_count.checked_mul(channels as usize) else {
+                continue;
+            };
+            let max_raw_bytes = expected.saturating_add(65_536);
+
             let raw_pixels = if filters.is_empty() {
+                if stream.content.len() > max_raw_bytes {
+                    continue;
+                }
                 stream.content.clone()
             } else if filters.iter().all(|f| f.as_slice() == b"FlateDecode") {
-                match stream.decompressed_content() {
+                match stream.decompressed_content_with_limit(max_raw_bytes) {
                     Ok(buf) => buf,
                     Err(_) => continue,
                 }
@@ -8087,28 +9180,44 @@ pub fn extract_embedded_images_from_slice(
                 continue;
             };
 
-            let (channels, palette) = resolve_colorspace_channels(&doc, &stream.dict);
-            let Some(px_count) = (w as usize).checked_mul(h as usize) else {
-                continue;
-            };
-            let Some(expected) = px_count.checked_mul(channels as usize) else {
-                continue;
-            };
             if raw_pixels.len() < expected {
                 continue;
             }
 
             let smask_alpha = decode_smask_alpha(&doc, &stream.dict, w, h);
             let mut png_bytes = Vec::new();
-            let encode_res = if let Some(pal) = palette {
-                // Indexed palette -> RGB/RGBA
+            let encode_res = if let Some((pal_stride, pal)) = palette {
+                // Indexed palette (Gray=1, RGB=3, CMYK=4) -> RGBA
                 let mut rgba = Vec::with_capacity(px_count * 4);
                 for (i, &idx) in raw_pixels[..px_count].iter().enumerate() {
-                    let base = (idx as usize) * 3;
-                    let (r, g, b) = if base + 2 < pal.len() {
-                        (pal[base], pal[base + 1], pal[base + 2])
-                    } else {
-                        (0, 0, 0)
+                    let base = (idx as usize) * (pal_stride as usize);
+                    let (r, g, b) = match pal_stride {
+                        1 => {
+                            let v = pal.get(base).copied().unwrap_or(0);
+                            (v, v, v)
+                        }
+                        4 => {
+                            if base + 3 < pal.len() {
+                                let c = pal[base] as u16;
+                                let m = pal[base + 1] as u16;
+                                let y = pal[base + 2] as u16;
+                                let k = pal[base + 3] as u16;
+                                (
+                                    ((255 - c) * (255 - k) / 255) as u8,
+                                    ((255 - m) * (255 - k) / 255) as u8,
+                                    ((255 - y) * (255 - k) / 255) as u8,
+                                )
+                            } else {
+                                (0, 0, 0)
+                            }
+                        }
+                        _ => {
+                            if base + 2 < pal.len() {
+                                (pal[base], pal[base + 1], pal[base + 2])
+                            } else {
+                                (0, 0, 0)
+                            }
+                        }
                     };
                     let a = smask_alpha.as_ref().map(|al| al[i]).unwrap_or(255);
                     rgba.extend_from_slice(&[r, g, b, a]);

@@ -2084,6 +2084,7 @@ impl AnvilPressApp {
         let img_index = info.index;
         let norm_rect = info.norm_rect;
         self.current_page = page_idx;
+        self.ws.selected_page = page_idx;
         self.selected_image = Some(SelectedPageImage {
             page_idx,
             info,
@@ -3101,7 +3102,7 @@ impl AnvilPressApp {
         if self.ws.is_open() && !modal_open {
             let mut wheel_steps: i32 = 0;
             ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                let ctrl = (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt;
                 if ctrl {
                     for ev in &i.events {
                         if let Event::MouseWheel { delta, .. } = ev {
@@ -3124,7 +3125,7 @@ impl AnvilPressApp {
             }
         }
 
-        let ctrl = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let ctrl = ctx.input(|i| (i.modifiers.ctrl || i.modifiers.command) && !i.modifiers.alt);
         let shift = ctx.input(|i| i.modifiers.shift);
         let typing = ctx.wants_keyboard_input();
 
@@ -5874,17 +5875,21 @@ impl AnvilPressApp {
                                             pal.btn_hover_bg,
                                         );
                                     }
-                                    let clip = ui.painter().with_clip_rect(Rect::from_min_max(
+                                    let clip_r = Rect::from_min_max(
                                         Pos2::new(r.min.x + 8.0, r.min.y),
                                         Pos2::new(del_r.min.x - 6.0, r.max.y),
-                                    ));
-                                    clip.text(
-                                        Pos2::new(r.min.x + 8.0, r.center().y),
-                                        Align2::LEFT_CENTER,
-                                        fname,
-                                        regular_font(11.5),
-                                        pal.text_primary,
-                                    );
+                                    )
+                                    .intersect(ui.clip_rect());
+                                    if clip_r.is_positive() {
+                                        let clip = ui.painter().with_clip_rect(clip_r);
+                                        clip.text(
+                                            Pos2::new(r.min.x + 8.0, r.center().y),
+                                            Align2::LEFT_CENTER,
+                                            fname,
+                                            regular_font(11.5),
+                                            pal.text_primary,
+                                        );
+                                    }
                                     ui.painter().text(
                                         del_r.center(),
                                         Align2::CENTER_CENTER,
@@ -6521,10 +6526,8 @@ impl AnvilPressApp {
                                         }
                                     }
                                     ToolMode::EditImage => {
-                                    // Görünür sayfanın gömülü görsellerini arka planda otomatik algıla
-                                    if idx == self.current_page {
-                                        self.request_inspect_page_images(idx);
-                                    }
+                                    // Görünür tüm sayfaların (çift sayfa dahil) gömülü görsellerini arka planda algıla
+                                    self.request_inspect_page_images(idx);
                                     self.ensure_selected_image_preview_tex(ctx);
 
                                     let detected = self
@@ -6685,12 +6688,17 @@ impl AnvilPressApp {
                                             s.edit_rect = cur_r;
                                         }
                                     } else {
-                                        // 3. Hiç görsel seçilmemişken boş alana sürükleyerek manuel alan seçimi (vektörel/düzleştirilmiş sayfalar için)
+                                        // 3. Hiç görsel seçilmemişken boş alana tıklama/sürükleme ile sayfa odakla veya manuel alan seç
+                                        if page_resp.clicked() {
+                                            self.current_page = idx;
+                                            self.ws.selected_page = idx;
+                                        }
                                         if page_resp.drag_started() {
                                             if let Some(p) = page_resp.interact_pointer_pos() {
                                                 let n = norm_of(p);
                                                 self.drag_page_idx = Some(idx);
                                                 self.current_page = idx;
+                                                self.ws.selected_page = idx;
                                                 self.drag_start_norm = Some(n);
                                                 self.drag_cur_norm = Some(n);
                                             }
@@ -6951,7 +6959,27 @@ impl AnvilPressApp {
                                     );
                                     self.pending_image_rect = pr;
                                 }
-                                ToolMode::PlaceImage => {}
+                                ToolMode::PlaceImage => {
+                                    if page_resp.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if page_resp.clicked() {
+                                        self.current_page = idx;
+                                        self.ws.selected_page = idx;
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            let pt = norm_of(p);
+                                            let pr = sanitize_norm_rect(self.pending_image_rect);
+                                            let w = (pr[2] - pr[0]).clamp(0.05, 0.96);
+                                            let h = (pr[3] - pr[1]).clamp(0.05, 0.96);
+                                            let x0 =
+                                                (pt[0] - w * 0.5).clamp(0.02, (0.98 - w).max(0.02));
+                                            let y0 =
+                                                (pt[1] - h * 0.5).clamp(0.02, (0.98 - h).max(0.02));
+                                            self.pending_image_rect =
+                                                [x0, y0, (x0 + w).min(0.98), (y0 + h).min(0.98)];
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -7259,17 +7287,21 @@ fn tool_row_btn(
     };
     let icon_r = Rect::from_min_size(Pos2::new(r.min.x + 8.0, r.center().y - 7.5), Vec2::splat(15.0));
     paint_icon(ui.painter(), icon_r, icon, fg);
-    let label_clip = ui.painter().with_clip_rect(Rect::from_min_max(
+    let clip_r = Rect::from_min_max(
         Pos2::new(icon_r.max.x + 6.0, r.min.y),
         Pos2::new(star_r.min.x - 4.0, r.max.y),
-    ));
-    label_clip.text(
-        Pos2::new(icon_r.max.x + 8.0, r.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        if active { bold_font(11.3) } else { regular_font(11.3) },
-        fg,
-    );
+    )
+    .intersect(ui.clip_rect());
+    if clip_r.is_positive() {
+        let label_clip = ui.painter().with_clip_rect(clip_r);
+        label_clip.text(
+            Pos2::new(icon_r.max.x + 8.0, r.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            if active { bold_font(11.3) } else { regular_font(11.3) },
+            fg,
+        );
+    }
 
     paint_icon(
         ui.painter(),

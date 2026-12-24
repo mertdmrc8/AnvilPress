@@ -3622,6 +3622,7 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                     .max_height(scroll_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        let mut radio_selected: Option<(usize, String)> = None;
                         for (idx, field) in app.form_fill_state.fields.iter_mut().enumerate() {
                             Frame::new()
                                 .fill(pal.input_bg)
@@ -3676,9 +3677,36 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                                                 }
                                             });
                                         }
+                                        FormFieldKind::Radio => {
+                                            ui.push_id(("form_rb", idx), |ui| {
+                                                let rb_lbl = if field.checked {
+                                                    "Seçili (Radyo)"
+                                                } else {
+                                                    "Seçili değil (Radyo)"
+                                                };
+                                                let r = ui.radio(field.checked, rb_lbl);
+                                                if r.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if r.clicked() {
+                                                    field.checked = true;
+                                                    radio_selected =
+                                                        Some((idx, field.name.clone()));
+                                                }
+                                            });
+                                        }
                                     }
                                 });
                             ui.add_space(6.0);
+                        }
+                        if let Some((chosen_idx, group_name)) = radio_selected {
+                            for (i, f) in app.form_fill_state.fields.iter_mut().enumerate() {
+                                if f.kind == FormFieldKind::Radio && f.name == group_name {
+                                    f.checked = i == chosen_idx;
+                                }
+                            }
                         }
                     });
             }
