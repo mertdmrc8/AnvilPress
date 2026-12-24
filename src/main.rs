@@ -9,6 +9,7 @@ mod icons;
 mod modals;
 mod pdf_engine;
 mod print;
+mod quick_wheel;
 mod settings;
 mod theme;
 mod updater;
@@ -33,8 +34,29 @@ fn load_window_icon() -> Option<Arc<egui::IconData>> {
 
 fn main() -> eframe::Result<()> {
     win_chrome::init_aumid();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(first) = args.first().and_then(|s| s.to_str()) {
+        match first {
+            "--quick-convert" => {
+                if let Some(target) = args.get(1) {
+                    return quick_wheel::run_quick_convert_wheel(PathBuf::from(target));
+                }
+                return Ok(());
+            }
+            "--register-context-menu" => {
+                let _ = win_chrome::register_desktop_context_menu();
+                return Ok(());
+            }
+            "--unregister-context-menu" => {
+                let _ = win_chrome::unregister_desktop_context_menu();
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
+
     print::cleanup_stale_print_temps();
-    let startup_file = std::env::args_os().nth(1).map(PathBuf::from);
+    let startup_file = args.first().map(PathBuf::from);
 
     // `with_drag_and_drop(false)`: winit 0.30'un Windows OLE `IDropTarget::QueryInterface`
     // unimplemented!() FFI çökmesini önler; yerine `win_chrome::ensure_safe_file_drop_registered`

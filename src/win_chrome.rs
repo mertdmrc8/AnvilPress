@@ -41,7 +41,43 @@ mod imp {
     const DWMWA_BORDER_COLOR: u32 = 34;
     const DWMWA_CAPTION_COLOR: u32 = 35;
     const DWMWA_TEXT_COLOR: u32 = 36;
+    const DWMWCP_DONOTROUND: i32 = 1;
     const DWMWCP_ROUND: i32 = 2;
+    const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+
+    const HKEY_CURRENT_USER: isize = 0x80000001u32 as isize;
+    const HKEY_LOCAL_MACHINE: isize = 0x80000002u32 as isize;
+    const KEY_READ: u32 = 0x20019;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const SHCNE_ASSOCCHANGED: i32 = 0x08000000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct WinRect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
+    #[repr(C)]
+    struct MonitorInfo {
+        cb_size: u32,
+        rc_monitor: WinRect,
+        rc_work: WinRect,
+        dw_flags: u32,
+    }
 
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -55,6 +91,47 @@ mod imp {
         fn DragAcceptFiles(hwnd: Hwnd, accept: i32);
         fn DragQueryFileW(hdrop: Hdrop, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
         fn DragFinish(hdrop: Hdrop);
+        fn SHChangeNotify(w_event_id: i32, u_flags: u32, dw_item1: *const c_void, dw_item2: *const c_void);
+        fn ShellExecuteW(
+            hwnd: Hwnd,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegOpenKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            ul_options: u32,
+            sam_desired: u32,
+            phk_result: *mut isize,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegDeleteTreeW(hkey: isize, lp_sub_key: *const u16) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
     }
 
     #[link(name = "kernel32")]
@@ -114,6 +191,9 @@ mod imp {
             wparam: Wparam,
             lparam: Lparam,
         ) -> Lresult;
+        fn GetCursorPos(lp_point: *mut Point) -> i32;
+        fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
+        fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
     }
 
     static ICON_APPLIED: AtomicBool = AtomicBool::new(false);
@@ -391,11 +471,231 @@ mod imp {
             *guard = Some(state);
         }
     }
+
+    /// Şeffaf dairesel çark penceresinde Windows 11 kare dış çerçevesini / gölge kenarlığını kapatır.
+    pub fn prepare_transparent_wheel_window() {
+        let hwnd = find_app_hwnd();
+        if hwnd == 0 {
+            return;
+        }
+        let no_round: i32 = DWMWCP_DONOTROUND;
+        let no_border: u32 = DWMWA_COLOR_NONE;
+        unsafe {
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &no_round as *const i32 as *const c_void,
+                4,
+            );
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR,
+                &no_border as *const u32 as *const c_void,
+                4,
+            );
+        }
+    }
+
+    fn system_dpi_scale() -> f32 {
+        unsafe {
+            let u32_w = to_wide("user32.dll");
+            let u32_mod = GetModuleHandleW(u32_w.as_ptr());
+            if u32_mod != 0 {
+                let p = GetProcAddress(u32_mod, b"GetDpiForSystem\0".as_ptr());
+                if !p.is_null() {
+                    let f: unsafe extern "system" fn() -> u32 = std::mem::transmute(p);
+                    let dpi = f();
+                    if dpi >= 96 {
+                        return dpi as f32 / 96.0;
+                    }
+                }
+            }
+        }
+        1.0
+    }
+
+    /// Çark penceresini Win32 imleç konumunun tam merkezine yerleştirir ve ekran sınırları içine kırpar.
+    pub fn cursor_centered_window_pos(win_w: f32, win_h: f32) -> Option<[f32; 2]> {
+        let mut pt = Point::default();
+        if unsafe { GetCursorPos(&mut pt) } == 0 {
+            return None;
+        }
+        let scale = system_dpi_scale().max(1.0);
+        let mut min_x = 0.0_f32;
+        let mut min_y = 0.0_f32;
+        let mut max_x = 1920.0_f32;
+        let mut max_y = 1080.0_f32;
+
+        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        if hmon != 0 {
+            let mut mi = MonitorInfo {
+                cb_size: std::mem::size_of::<MonitorInfo>() as u32,
+                rc_monitor: WinRect::default(),
+                rc_work: WinRect::default(),
+                dw_flags: 0,
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
+                min_x = mi.rc_work.left as f32 / scale;
+                min_y = mi.rc_work.top as f32 / scale;
+                max_x = mi.rc_work.right as f32 / scale;
+                max_y = mi.rc_work.bottom as f32 / scale;
+            }
+        }
+
+        let cx = pt.x as f32 / scale;
+        let cy = pt.y as f32 / scale;
+        let x = (cx - win_w * 0.5).clamp(min_x + 8.0, (max_x - win_w - 8.0).max(min_x + 8.0));
+        let y = (cy - win_h * 0.45).clamp(min_y + 8.0, (max_y - win_h - 8.0).max(min_y + 8.0));
+        Some([x, y])
+    }
+
+    const SHELL_KEY_PATH: &str = r"Software\Classes\*\shell\AnvilPressConvert";
+    const SHELL_CMD_KEY_PATH: &str = r"Software\Classes\*\shell\AnvilPressConvert\command";
+
+    fn reg_set_sz(hkey: isize, name: Option<&str>, value: &str) -> Result<(), String> {
+        let w_name = name.map(to_wide);
+        let name_ptr = w_name.as_ref().map(|v| v.as_ptr()).unwrap_or(std::ptr::null());
+        let w_val = to_wide(value);
+        let rc = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_ptr,
+                0,
+                REG_SZ,
+                w_val.as_ptr() as *const u8,
+                (w_val.len() * 2) as u32,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(format!("Kayıt defteri değeri yazılamadı (kod: {}).", rc))
+        }
+    }
+
+    /// Windows Explorer / Masaüstü sağ tık menüsüne 'AnvilPress ile Dönüştür' öğesini ekler.
+    pub fn register_desktop_context_menu() -> Result<(), String> {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Uygulama yolu alınamadı: {}", e))?;
+        let exe_str = exe.to_string_lossy().to_string();
+        let icon_str = exe
+            .parent()
+            .map(|d| d.join("anvilpress.ico"))
+            .filter(|p| p.is_file())
+            .map(|p| format!("{},0", p.to_string_lossy()))
+            .unwrap_or_else(|| format!("{},0", exe_str));
+        let cmd_str = format!("\"{}\" --quick-convert \"%1\"", exe_str);
+
+        let w_root = to_wide(SHELL_KEY_PATH);
+        let mut h_root: isize = 0;
+        let rc1 = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w_root.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut h_root,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc1 != 0 {
+            return Err(format!("Sağ tık anahtarı oluşturulamadı (kod: {}).", rc1));
+        }
+        let r1 = reg_set_sz(h_root, None, "AnvilPress ile Dönüştür")
+            .and_then(|_| reg_set_sz(h_root, Some("MUIVerb"), "AnvilPress ile Dönüştür"))
+            .and_then(|_| reg_set_sz(h_root, Some("Icon"), &icon_str));
+        unsafe {
+            RegCloseKey(h_root);
+        }
+        r1?;
+
+        let w_cmd = to_wide(SHELL_CMD_KEY_PATH);
+        let mut h_cmd: isize = 0;
+        let rc2 = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w_cmd.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut h_cmd,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc2 != 0 {
+            return Err(format!("Sağ tık komut anahtarı oluşturulamadı (kod: {}).", rc2));
+        }
+        let r2 = reg_set_sz(h_cmd, None, &cmd_str);
+        unsafe {
+            RegCloseKey(h_cmd);
+        }
+        r2?;
+
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        }
+        Ok(())
+    }
+
+    /// Windows sağ tık menüsündeki 'AnvilPress ile Dönüştür' öğesini kaldırır.
+    pub fn unregister_desktop_context_menu() -> Result<(), String> {
+        let w_root = to_wide(SHELL_KEY_PATH);
+        let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w_root.as_ptr()) };
+        // ERROR_FILE_NOT_FOUND (2) sorun değil — zaten yok demektir
+        if rc != 0 && rc != 2 {
+            return Err(format!("Sağ tık anahtarı silinemedi (kod: {}).", rc));
+        }
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        }
+        Ok(())
+    }
+
+    pub fn is_desktop_context_menu_registered() -> bool {
+        let w_root = to_wide(SHELL_KEY_PATH);
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut h: isize = 0;
+            if unsafe { RegOpenKeyExW(root, w_root.as_ptr(), 0, KEY_READ, &mut h) } == 0 {
+                unsafe {
+                    RegCloseKey(h);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn open_file_default(path: &std::path::Path) {
+        let op = to_wide("open");
+        let file = to_wide(&path.to_string_lossy());
+        unsafe {
+            let _ = ShellExecuteW(
+                0,
+                op.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
+    pub fn reveal_in_explorer(path: &std::path::Path) {
+        let arg = format!("/select,\"{}\"", path.to_string_lossy());
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(arg)
+            .spawn();
+    }
 }
 
 #[cfg(not(windows))]
 mod imp {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     pub fn init_aumid() {}
     pub fn ensure_icon_applied() {}
     pub fn sync_window_frame(_: [u8; 3], _: [u8; 3], _: [u8; 3], _: bool) {}
@@ -403,11 +703,28 @@ mod imp {
     pub fn take_dropped_files() -> Vec<PathBuf> {
         Vec::new()
     }
+    pub fn prepare_transparent_wheel_window() {}
+    pub fn cursor_centered_window_pos(_: f32, _: f32) -> Option<[f32; 2]> {
+        None
+    }
+    pub fn register_desktop_context_menu() -> Result<(), String> {
+        Err("Sağ tık menüsü yalnızca Windows'ta desteklenir.".to_string())
+    }
+    pub fn unregister_desktop_context_menu() -> Result<(), String> {
+        Ok(())
+    }
+    pub fn is_desktop_context_menu_registered() -> bool {
+        false
+    }
+    pub fn open_file_default(_: &Path) {}
+    pub fn reveal_in_explorer(_: &Path) {}
 }
 
 pub use imp::{
-    ensure_icon_applied, ensure_safe_file_drop_registered, init_aumid, sync_window_frame,
-    take_dropped_files,
+    cursor_centered_window_pos, ensure_icon_applied, ensure_safe_file_drop_registered, init_aumid,
+    is_desktop_context_menu_registered, open_file_default, prepare_transparent_wheel_window,
+    register_desktop_context_menu, reveal_in_explorer, sync_window_frame, take_dropped_files,
+    unregister_desktop_context_menu,
 };
 
 pub fn draw_window_control_buttons(

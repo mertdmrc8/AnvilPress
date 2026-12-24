@@ -772,6 +772,35 @@ fn draw_settings_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
                 app.settings.save();
             }
 
+            ui.add_space(6.0);
+            let mut ctx_menu_on = crate::win_chrome::is_desktop_context_menu_registered();
+            let cb_ctx = ui.checkbox(
+                &mut ctx_menu_on,
+                "Masaüstü sağ tık menüsünde \"AnvilPress ile Dönüştür\" çarkını göster",
+            );
+            if cb_ctx.changed() {
+                let res = if ctx_menu_on {
+                    crate::win_chrome::register_desktop_context_menu()
+                } else {
+                    crate::win_chrome::unregister_desktop_context_menu()
+                };
+                match res {
+                    Ok(()) => {
+                        app.status_msg = Some((
+                            if ctx_menu_on {
+                                "Sağ tık 'AnvilPress ile Dönüştür' menüsü etkinleştirildi.".into()
+                            } else {
+                                "Sağ tık 'AnvilPress ile Dönüştür' menüsü kaldırıldı.".into()
+                            },
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        app.status_msg = Some((err, true));
+                    }
+                }
+            }
+
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);

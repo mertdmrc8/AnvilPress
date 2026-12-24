@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilPress (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.1"
+  #define MyAppVersion "1.4.0"
 #endif
 
 #define MyAppName "AnvilPress"
@@ -47,6 +47,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "Masaüstü kısayolu oluştur"; GroupDescription: "Ek Kısayollar:"
 Name: "associate_pdf"; Description: ".pdf dosyalarını AnvilPress ile ilişkilendir"; GroupDescription: "Dosya İlişkilendirmeleri:"
+Name: "context_menu_convert"; Description: "Masaüstü ve klasör sağ tık menüsüne 'AnvilPress ile Dönüştür' çarkını ekle"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -64,6 +65,10 @@ Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; V
 Root: HKA; Subkey: "Software\Classes\AnvilPress.Document"; ValueType: string; ValueName: ""; ValueData: "AnvilPress PDF Belgesi"; Flags: uninsdeletekey; Tasks: associate_pdf
 Root: HKA; Subkey: "Software\Classes\AnvilPress.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\anvilpress.ico,0"; Tasks: associate_pdf
 Root: HKA; Subkey: "Software\Classes\AnvilPress.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate_pdf
+Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: ""; ValueData: "AnvilPress ile Dönüştür"; Flags: uninsdeletekey; Tasks: context_menu_convert
+Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "MUIVerb"; ValueData: "AnvilPress ile Dönüştür"; Tasks: context_menu_convert
+Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\anvilpress.ico,0"; Tasks: context_menu_convert
+Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-convert ""%1"""; Tasks: context_menu_convert
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını başlat"; Flags: nowait postinstall skipifsilent

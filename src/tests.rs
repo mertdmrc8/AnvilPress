@@ -774,3 +774,141 @@ fn test_split_into_two_pdfs_no_zip_and_clean_close_without_prompt() {
         assert!(mb1 < 60.0, "10 sayfalık 1. bölüm budanmış olmalıydı! mb1={:.1}MB", mb1);
     }
 }
+
+#[test]
+fn test_quick_convert_targets_and_end_to_end_formats() {
+    use std::path::Path;
+    use crate::converter::{
+        execute_quick_convert, quick_convert_targets_for_path, unique_output_path, QuickTargetKind,
+    };
+
+    let pdf_t = quick_convert_targets_for_path(Path::new("rapor.pdf"));
+    assert_eq!(pdf_t.len(), 6);
+    assert_eq!(pdf_t[0].short_label, "DOCX");
+    assert_eq!(pdf_t[1].short_label, "PNG");
+    assert_eq!(pdf_t[2].short_label, "JPG");
+
+    let png_t = quick_convert_targets_for_path(Path::new("logo.png"));
+    assert!(png_t.iter().any(|t| t.kind == QuickTargetKind::ImageToPdf));
+    assert!(png_t.iter().any(|t| t.kind == QuickTargetKind::ImageToJpg));
+    assert!(!png_t.iter().any(|t| t.kind == QuickTargetKind::ImageToPng));
+
+    let txt_t = quick_convert_targets_for_path(Path::new("notlar.txt"));
+    assert!(txt_t.iter().any(|t| t.kind == QuickTargetKind::TextToPdf));
+    assert!(txt_t.iter().any(|t| t.kind == QuickTargetKind::TextToDocx));
+
+    let docx_t = quick_convert_targets_for_path(Path::new("makale.docx"));
+    assert_eq!(docx_t.len(), 3);
+
+    assert!(quick_convert_targets_for_path(Path::new("video.mp4")).is_empty());
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1) TXT -> PDF & DOCX & HTML (Türkçe karakterli)
+    let txt_src = dir.path().join("deneme.txt");
+    std::fs::write(&txt_src, "Merhaba İstanbul!\nŞeker, ğümüş, çınar, özen, ümit.").unwrap();
+    let pdf_out = execute_quick_convert(&txt_src, QuickTargetKind::TextToPdf).unwrap();
+    assert!(pdf_out.is_file());
+    assert!(std::fs::read(&pdf_out).unwrap().starts_with(b"%PDF-"));
+    let docx_out = execute_quick_convert(&txt_src, QuickTargetKind::TextToDocx).unwrap();
+    assert!(docx_out.is_file());
+    let html_out = execute_quick_convert(&txt_src, QuickTargetKind::TextToHtml).unwrap();
+    assert!(std::fs::read_to_string(&html_out).unwrap().contains("İstanbul"));
+
+    // 2) Çakışmayan benzersiz dosya adı üretimi
+    let next_pdf = unique_output_path(&txt_src, "", "pdf");
+    assert_eq!(next_pdf.file_name().unwrap().to_string_lossy(), "deneme (2).pdf");
+
+    // 3) DOCX -> PDF & TXT
+    let docx_txt = execute_quick_convert(&docx_out, QuickTargetKind::DocxToTxt).unwrap();
+    assert!(std::fs::read_to_string(&docx_txt).unwrap().contains("İstanbul"));
+    let docx_pdf = execute_quick_convert(&docx_out, QuickTargetKind::DocxToPdf).unwrap();
+    assert!(std::fs::read(&docx_pdf).unwrap().starts_with(b"%PDF-"));
+
+    // 4) Tek sayfalık PDF -> PNG (doğrudan .png), JPG (doğrudan .jpg), DOCX, TXT
+    let single_png = execute_quick_convert(&pdf_out, QuickTargetKind::PdfToPng).unwrap();
+    assert_eq!(single_png.extension().unwrap(), "png");
+    assert!(std::fs::read(&single_png).unwrap().starts_with(b"\x89PNG"));
+    let single_jpg = execute_quick_convert(&pdf_out, QuickTargetKind::PdfToJpg).unwrap();
+    assert_eq!(single_jpg.extension().unwrap(), "jpg");
+
+    // 5) PNG -> JPG, WEBP, BMP, ICO, PDF
+    let img_jpg = execute_quick_convert(&single_png, QuickTargetKind::ImageToJpg).unwrap();
+    assert!(img_jpg.is_file());
+    let img_webp = execute_quick_convert(&single_png, QuickTargetKind::ImageToWebp).unwrap();
+    assert!(img_webp.is_file());
+    let img_bmp = execute_quick_convert(&single_png, QuickTargetKind::ImageToBmp).unwrap();
+    assert!(img_bmp.is_file());
+    let img_ico = execute_quick_convert(&single_png, QuickTargetKind::ImageToIco).unwrap();
+    assert!(img_ico.is_file());
+    let img_pdf = execute_quick_convert(&single_png, QuickTargetKind::ImageToPdf).unwrap();
+    assert!(std::fs::read(&img_pdf).unwrap().starts_with(b"%PDF-"));
+}
+
+#[test]
+fn test_quick_wheel_headless_all_themes_and_hit_testing() {
+    use crate::quick_wheel::{hit_test_wedge, QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
+
+    // Radyal isabet testi (6 dilimli çark: üst=0, sağ-üst=1, ...)
+    assert_eq!(hit_test_wedge(egui::Vec2::new(0.0, -100.0), 6), Some(0));
+    assert_eq!(hit_test_wedge(egui::Vec2::new(100.0, -40.0), 6), Some(1));
+    assert_eq!(hit_test_wedge(egui::Vec2::new(0.0, 100.0), 6), Some(3));
+    assert_eq!(hit_test_wedge(egui::Vec2::new(0.0, -100.0), 0), None);
+
+    // 5 tema altında sıfır panik ile çark render + hover + Esc kapanış doğrulaması
+    for &mode in ThemeMode::ALL {
+        let ctx = egui::Context::default();
+        let mut wheel =
+            QuickConvertWheelApp::new_with_theme(&ctx, PathBuf::from("ornek_rapor.pdf"), mode);
+        assert_eq!(wheel.target_count(), 6);
+
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+            )),
+            ..Default::default()
+        };
+        // Üst dilimin (DOCX) üzerine fareyi getir
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(210.0, 90.0)));
+        let _ = ctx.run(raw, |c| wheel.render_frame(c));
+        assert_eq!(wheel.hovered_index(), Some(0));
+        assert!(!wheel.close_requested());
+
+        // Esc ile anında kapanmalı
+        let mut raw_esc = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+            )),
+            ..Default::default()
+        };
+        raw_esc.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(raw_esc, |c| wheel.render_frame(c));
+        assert!(wheel.close_requested());
+    }
+
+    // Desteklenmeyen dosya türünde temiz uyarı kartı (sıfır panik)
+    let ctx = egui::Context::default();
+    let mut unsup = QuickConvertWheelApp::new_with_theme(
+        &ctx,
+        PathBuf::from("arsiv.mp4"),
+        ThemeMode::Dark,
+    );
+    assert_eq!(unsup.target_count(), 0);
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+        )),
+        ..Default::default()
+    };
+    let _ = ctx.run(raw, |c| unsup.render_frame(c));
+}
