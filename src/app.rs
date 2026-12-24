@@ -17,18 +17,21 @@ use crate::converter::{
     export_pdf_bytes_to_txt, ConversionKind,
 };
 use crate::icons::{paint_icon, Icon};
-use crate::modals;
+use crate::modals::{self, FeedbackCategory};
 use crate::pdf_engine::{
     add_page_numbers_to_slice, add_watermark_to_slice, apply_image_transforms_bytes,
-    compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png,
-    extract_form_fields_from_slice, extract_image_preview_rgba, extract_outlines_from_slice,
-    extract_pages_from_slice, extract_single_page_text_from_slice, fill_form_in_slice,
-    inspect_page_images_from_slice, parse_pdf_metadata_only, read_metadata_from_slice,
+    apply_true_redaction_to_slice_ex, auto_generate_bookmarks_from_slice, compare_pdf_bytes,
+    compress_pdf_bytes, create_sample_pdf, default_stamps_dir, embed_signature_or_stamp_in_slice,
+    encode_rgba_to_png, extract_form_fields_from_slice, extract_image_preview_rgba,
+    extract_outlines_from_slice, extract_pages_from_slice, extract_single_page_text_from_slice,
+    fill_form_in_slice, inspect_page_images_from_slice, load_stamp_library_from_dir,
+    parse_pdf_metadata_only, read_metadata_from_slice, read_pdf_bookmarks_from_slice,
     remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
     search_text_in_bytes, split_pdf_at_page_to_files, transform_page_image_from_slice,
-    update_metadata_in_slice, write_bytes_atomic, CompressionPreset, HeaderFooterPos, OutlineItem,
-    PageImageInfo, PdfDiffReport, PdfFontChoice, PdfFormField, PdfMetadata, PdfWorkspace,
-    RenderEngine, SearchHit, ShapeKind,
+    update_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice, CompressionPreset,
+    HeaderFooterPos, OutlineItem, PageImageInfo, PdfBookmarkItem, PdfDiffReport, PdfFontChoice,
+    PdfFormField, PdfMetadata, PdfWorkspace, RedactionRect, RedactionReport, RenderEngine,
+    SearchHit, ShapeKind, StampLibraryEntry, StampPlacement,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -146,11 +149,6 @@ pub enum CommandModal {
     EditImage {
         page_idx: usize,
         norm_rect: [f32; 4],
-    },
-    Stamp {
-        label: String,
-        subtext: String,
-        color: [u8; 3],
     },
     Watermark {
         text: String,
@@ -504,6 +502,136 @@ pub struct FormFillState {
     pub saving: bool,
     pub fields: Vec<PdfFormField>,
     pub error: Option<String>,
+}
+
+pub struct RedactionState {
+    pub open: bool,
+    pub rects: Vec<RedactionRect>,
+    pub redact_tc: bool,
+    pub redact_iban: bool,
+    pub scrub_metadata: bool,
+    pub custom_words_text: String,
+    pub error: Option<String>,
+    pub last_report: Option<RedactionReport>,
+}
+
+impl Default for RedactionState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            rects: Vec::new(),
+            redact_tc: true,
+            redact_iban: true,
+            scrub_metadata: true,
+            custom_words_text: String::new(),
+            error: None,
+            last_report: None,
+        }
+    }
+}
+
+impl RedactionState {
+    pub fn parsed_patterns(&self) -> Vec<String> {
+        self.custom_words_text
+            .split([',', ';', '\n', '\r'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum StampStudioTab {
+    #[default]
+    DrawSignature,
+    Library,
+    OfficeStamps,
+}
+
+pub struct StampStudioState {
+    pub tab: StampStudioTab,
+    pub library: Vec<StampLibraryEntry>,
+    pub library_loaded: bool,
+    pub selected_entry_id: Option<String>,
+    pub sig_name_buf: String,
+    pub office_preset: usize,
+    pub custom_stamp_label: String,
+    pub add_timestamp: bool,
+    pub placement: StampPlacement,
+    pub custom_x: f32,
+    pub custom_y: f32,
+    pub scale: f32,
+    pub target_page: usize,
+    pub thumb_cache: HashMap<String, TextureHandle>,
+    pub error: Option<String>,
+}
+
+impl Default for StampStudioState {
+    fn default() -> Self {
+        Self {
+            tab: StampStudioTab::DrawSignature,
+            library: Vec::new(),
+            library_loaded: false,
+            selected_entry_id: None,
+            sig_name_buf: "İmzam".to_string(),
+            office_preset: 0,
+            custom_stamp_label: String::new(),
+            add_timestamp: true,
+            placement: StampPlacement::BottomRight,
+            custom_x: 0.62,
+            custom_y: 0.78,
+            scale: 0.26,
+            target_page: 0,
+            thumb_cache: HashMap::new(),
+            error: None,
+        }
+    }
+}
+
+pub struct BookmarksState {
+    pub open: bool,
+    pub loaded_rev: Option<u64>,
+    pub items: Vec<PdfBookmarkItem>,
+    pub new_title: String,
+    pub new_page_1based: usize,
+    pub new_level: u8,
+    pub error: Option<String>,
+}
+
+impl Default for BookmarksState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            loaded_rev: None,
+            items: Vec::new(),
+            new_title: String::new(),
+            new_page_1based: 1,
+            new_level: 0,
+            error: None,
+        }
+    }
+}
+
+pub struct FeedbackState {
+    pub open: bool,
+    pub category: FeedbackCategory,
+    pub title: String,
+    pub description: String,
+    pub include_system_info: bool,
+    pub status: Option<(String, bool)>,
+}
+
+impl Default for FeedbackState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            category: FeedbackCategory::Bug,
+            title: String::new(),
+            description: String::new(),
+            include_system_info: true,
+            status: None,
+        }
+    }
 }
 
 fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerResp>) {
@@ -1072,6 +1200,11 @@ pub struct AnvilPressApp {
     pub allow_close_confirmed: bool,
     pub compare_state: PdfCompareState,
     pub form_fill_state: FormFillState,
+    pub redaction_state: RedactionState,
+    pub stamp_studio: StampStudioState,
+    pub bookmarks_state: BookmarksState,
+    pub feedback_state: FeedbackState,
+    pub default_app_status: Option<(String, bool)>,
 
     pub search_open: bool,
     pub search_query: String,
@@ -1180,6 +1313,11 @@ impl AnvilPressApp {
             allow_close_confirmed: false,
             compare_state: PdfCompareState::default(),
             form_fill_state: FormFillState::default(),
+            redaction_state: RedactionState::default(),
+            stamp_studio: StampStudioState::default(),
+            bookmarks_state: BookmarksState::default(),
+            feedback_state: FeedbackState::default(),
+            default_app_status: None,
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
@@ -1254,6 +1392,7 @@ impl AnvilPressApp {
         self.outlines_loading = false;
         self.form_fill_state.loaded_rev = None;
         self.form_fill_state.loading = false;
+        self.bookmarks_state.loaded_rev = None;
         if self.current_page >= self.ws.page_count() {
             self.current_page = self.ws.page_count().saturating_sub(1);
         }
@@ -1465,6 +1604,217 @@ impl AnvilPressApp {
             flatten,
             target,
         });
+    }
+
+    pub fn open_redaction_modal(&mut self) {
+        self.redaction_state.error = None;
+        self.redaction_state.open = true;
+    }
+
+    pub fn apply_true_redaction_in_memory(&mut self) -> Result<RedactionReport, String> {
+        let raw = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
+        let patterns = self.redaction_state.parsed_patterns();
+        if self.redaction_state.rects.is_empty()
+            && patterns.is_empty()
+            && !self.redaction_state.redact_tc
+            && !self.redaction_state.redact_iban
+        {
+            return Err(
+                "En az bir karartma alanı, hassas kelime veya TC/IBAN seçeneği belirleyin."
+                    .to_string(),
+            );
+        }
+        let (out, report) = apply_true_redaction_to_slice_ex(
+            raw.as_slice(),
+            &self.redaction_state.rects,
+            &patterns,
+            self.redaction_state.redact_tc,
+            self.redaction_state.redact_iban,
+            self.redaction_state.scrub_metadata,
+        )?;
+        self.ws.commit_edited_bytes(out)?;
+        self.redaction_state.rects.clear();
+        self.redaction_state.last_report = Some(report.clone());
+        self.tool_mode = ToolMode::Browse;
+        self.invalidate_textures();
+        self.status_msg = Some((
+            format!(
+                "Kalıcı karartma uygulandı: {} sayfa, {} metin bloğu silindi, {} karartma kutusu çizildi.",
+                report.pages_modified, report.text_ops_removed, report.rects_drawn
+            ),
+            false,
+        ));
+        Ok(report)
+    }
+
+    pub fn apply_true_redaction_and_save(&mut self, dst: PathBuf) -> Result<RedactionReport, String> {
+        let report = self.apply_true_redaction_in_memory()?;
+        let bytes = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Kaydedilecek PDF verisi bulunamadı.".to_string())?;
+        write_bytes_atomic(&dst, bytes.as_slice())?;
+        self.ws.dirty = false;
+        self.status_msg = Some((
+            format!(
+                "Kalıcı karartılmış PDF kaydedildi ({} metin bloğu silindi, {} kutu): {}",
+                report.text_ops_removed,
+                report.rects_drawn,
+                dst.file_name().and_then(|s| s.to_str()).unwrap_or("PDF")
+            ),
+            false,
+        ));
+        Ok(report)
+    }
+
+    pub fn open_stamp_studio_modal(&mut self, tab: StampStudioTab) {
+        self.stamp_studio.tab = tab;
+        self.stamp_studio.error = None;
+        self.stamp_studio.target_page = self.current_page;
+        if !self.stamp_studio.library_loaded && !cfg!(test) {
+            self.refresh_stamp_library();
+        }
+        self.signature_modal_open = true;
+    }
+
+    pub fn refresh_stamp_library(&mut self) {
+        let dir = default_stamps_dir();
+        self.stamp_studio.library = load_stamp_library_from_dir(&dir);
+        self.stamp_studio.library_loaded = true;
+        self.stamp_studio.thumb_cache.clear();
+    }
+
+    pub fn apply_stamp_png_to_page(
+        &mut self,
+        page_idx: usize,
+        png_bytes: &[u8],
+        placement: StampPlacement,
+        scale: f32,
+        timestamp_text: Option<&str>,
+    ) -> Result<(), String> {
+        let raw = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
+        let out = embed_signature_or_stamp_in_slice(
+            raw.as_slice(),
+            page_idx,
+            png_bytes,
+            placement,
+            scale,
+            timestamp_text,
+        )?;
+        self.ws.commit_edited_bytes(out)?;
+        self.invalidate_textures();
+        self.status_msg = Some((
+            format!("İmza / kaşe Sayfa {} üzerine kalıcı olarak eklendi.", page_idx + 1),
+            false,
+        ));
+        Ok(())
+    }
+
+    pub fn open_bookmarks_modal(&mut self) {
+        self.bookmarks_state.open = true;
+        self.bookmarks_state.error = None;
+        self.bookmarks_state.new_page_1based = self.current_page + 1;
+        if self.bookmarks_state.loaded_rev != Some(self.ws.revision) {
+            if let Some(ref bytes) = self.ws.bytes {
+                match read_pdf_bookmarks_from_slice(bytes.as_slice()) {
+                    Ok(items) => {
+                        self.bookmarks_state.items = items;
+                        self.bookmarks_state.loaded_rev = Some(self.ws.revision);
+                    }
+                    Err(e) => {
+                        self.bookmarks_state.error = Some(e);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn auto_generate_bookmarks(&mut self) {
+        let Some(ref bytes) = self.ws.bytes else {
+            self.bookmarks_state.error = Some("Önce bir PDF belgesi açın.".to_string());
+            return;
+        };
+        match auto_generate_bookmarks_from_slice(bytes.as_slice()) {
+            Ok(items) => {
+                if items.is_empty() {
+                    self.bookmarks_state.error =
+                        Some("Sayfalarda otomatik başlık algılanamadı.".to_string());
+                } else {
+                    let count = items.len();
+                    self.bookmarks_state.items = items;
+                    self.bookmarks_state.error = None;
+                    self.status_msg = Some((
+                        format!("{} adet yer imi otomatik oluşturuldu.", count),
+                        false,
+                    ));
+                }
+            }
+            Err(e) => self.bookmarks_state.error = Some(e),
+        }
+    }
+
+    pub fn apply_bookmarks_to_workspace(&mut self) -> Result<(), String> {
+        let raw = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
+        let out = write_pdf_bookmarks_to_slice(raw.as_slice(), &self.bookmarks_state.items)?;
+        self.ws.commit_edited_bytes(out)?;
+        self.invalidate_textures();
+        self.outlines = self
+            .bookmarks_state
+            .items
+            .iter()
+            .map(|b| OutlineItem {
+                title: b.title.clone(),
+                page_index: b.page_index,
+                depth: b.level as usize,
+            })
+            .collect();
+        self.outlines_loaded_rev = Some(self.ws.revision);
+        self.bookmarks_state.loaded_rev = Some(self.ws.revision);
+        self.status_msg = Some((
+            format!(
+                "{} adet yer imi PDF içindekiler (/Outlines) ağacına işlendi.",
+                self.bookmarks_state.items.len()
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    pub fn save_bookmarks_to_file(&mut self, dst: PathBuf) -> Result<(), String> {
+        self.apply_bookmarks_to_workspace()?;
+        let bytes = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Kaydedilecek PDF verisi bulunamadı.".to_string())?;
+        write_bytes_atomic(&dst, bytes.as_slice())?;
+        self.ws.dirty = false;
+        self.status_msg = Some((
+            format!(
+                "Yer imleri PDF'e kaydedildi: {}",
+                dst.file_name().and_then(|s| s.to_str()).unwrap_or("PDF")
+            ),
+            false,
+        ));
+        Ok(())
+    }
+
+    pub fn open_feedback_modal(&mut self) {
+        self.feedback_state.status = None;
+        self.feedback_state.open = true;
     }
 
     fn ensure_outlines_loaded(&mut self) {
@@ -2532,7 +2882,10 @@ impl AnvilPressApp {
             || self.pending_drop_prompt.is_some()
             || self.confirm_close_open
             || self.compare_state.open
-            || self.form_fill_state.open;
+            || self.form_fill_state.open
+            || self.redaction_state.open
+            || self.bookmarks_state.open
+            || self.feedback_state.open;
 
         // Ctrl + MouseWheel: kesin ±%10 ayrık yakınlaştırma (mevcut `last_effective_scale` üzerinden sıçramasız!)
         if self.ws.is_open() && !modal_open {
@@ -2577,6 +2930,9 @@ impl AnvilPressApp {
                 self.confirm_close_open = false;
                 self.compare_state.open = false;
                 self.form_fill_state.open = false;
+                self.redaction_state.open = false;
+                self.bookmarks_state.open = false;
+                self.feedback_state.open = false;
             }
             return;
         }
@@ -3077,6 +3433,34 @@ impl AnvilPressApp {
                             self.open_form_fill_modal();
                         }
                     });
+                    if screen_w >= 900.0 {
+                        ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                            if top_icon_btn(
+                                ui,
+                                Icon::Redact,
+                                top_icon,
+                                light_top,
+                                "Kalıcı Karartma (True Redaction — TC/IBAN & Hassas Veri)",
+                            )
+                            .clicked()
+                            {
+                                self.open_redaction_modal();
+                            }
+                        });
+                        ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                            if top_icon_btn(
+                                ui,
+                                Icon::Bookmark,
+                                top_icon,
+                                light_top,
+                                "Yer İmleri Düzenleyici & Otomatik İçindekiler",
+                            )
+                            .clicked()
+                            {
+                                self.open_bookmarks_modal();
+                            }
+                        });
+                    }
                     ui.add_enabled_ui(self.ws.is_open(), |ui| {
                         if top_icon_btn(ui, Icon::Print, top_icon, light_top, "Yazdır (Ctrl+P)")
                             .clicked()
@@ -3131,6 +3515,18 @@ impl AnvilPressApp {
                         right_min_x = right_min_x.min(r_set.rect.min.x);
                         if r_set.clicked() {
                             self.settings_modal_open = true;
+                        }
+
+                        let r_fb = top_icon_btn(
+                            ui,
+                            Icon::Feedback,
+                            top_icon,
+                            light_top,
+                            "Sorun Bildir / Geri Bildirim",
+                        );
+                        right_min_x = right_min_x.min(r_fb.rect.min.x);
+                        if r_fb.clicked() {
+                            self.open_feedback_modal();
                         }
 
                         let th_icon = if self.settings.theme.is_dark() {
@@ -3438,6 +3834,17 @@ impl AnvilPressApp {
 
                 if self.left_tab == LeftTab::Bookmarks {
                     self.ensure_outlines_loaded();
+                    ui.horizontal(|ui| {
+                        if fluent_secondary_btn(ui, pal, "Yer İmlerini Düzenle", 156.0)
+                            .on_hover_text(
+                                "Yer imi ekle, düzenle, sırala veya otomatik içindekiler üret",
+                            )
+                            .clicked()
+                        {
+                            self.open_bookmarks_modal();
+                        }
+                    });
+                    ui.add_space(6.0);
                     if self.outlines_loading {
                         ui.horizontal(|ui| {
                             ui.spinner();
@@ -3875,21 +4282,21 @@ impl AnvilPressApp {
                     ),
                     (
                         "sign",
-                        "İmza",
+                        "İmza & Kaşe",
                         Icon::Signature,
                         "duzen",
                         true,
                         false,
-                        "Fareyle imza çizip sayfanın istediğiniz yerine yerleştirir.",
+                        "El yazısı imza çizimi, PNG imza/kaşe kitaplığı, ofis kaşeleri ve tarih/saat damgası.",
                     ),
                     (
                         "stamp",
-                        "Damga",
+                        "Ofis Kaşesi",
                         Icon::Stamp,
                         "duzen",
                         true,
                         false,
-                        "ONAYLANDI, TASLAK, GİZLİ gibi şeffaf ofis damgaları (isteğe bağlı tarihle) ekler.",
+                        "ONAYLANDI, GİZLİ, ASLI GİBİDİR, TASLAK kaşeleri ve tarih/saat damgası ekler.",
                     ),
                     (
                         "pen",
@@ -3938,12 +4345,12 @@ impl AnvilPressApp {
                     ),
                     (
                         "redact",
-                        "Kalıcı karart",
+                        "Kalıcı Karartma",
                         Icon::Redact,
                         "duzen",
                         true,
-                        false,
-                        "Seçili alandaki metin ve görselleri geri döndürülemez biçimde karartır ve altındaki veriyi siler.",
+                        true,
+                        "TC Kimlik, IBAN, özel kelimeler ve seçili kutulardaki metinleri PDF akışından kalıcı siler.",
                     ),
                     (
                         "form_fill",
@@ -3953,6 +4360,15 @@ impl AnvilPressApp {
                         true,
                         false,
                         "PDF içindeki AcroForm metin ve onay kutusu alanlarını doldurur veya salt-okunur düzleştirir.",
+                    ),
+                    (
+                        "bookmarks",
+                        "Yer İmleri",
+                        Icon::Bookmark,
+                        "belge",
+                        true,
+                        false,
+                        "PDF /Outlines yer imlerini düzenler, otomatik içindekiler üretir ve PDF'e kaydeder.",
                     ),
                     (
                         "compare",
@@ -4253,12 +4669,13 @@ impl AnvilPressApp {
                 }
             }
             "sign" => {
-                self.sig_strokes.clear();
-                self.signature_modal_open = true;
+                self.open_stamp_studio_modal(StampStudioTab::DrawSignature);
             }
             "note" => self.tool_mode = ToolMode::AddNote,
             "highlight" => self.tool_mode = ToolMode::Highlight,
-            "redact" => self.tool_mode = ToolMode::Redact,
+            "redact" => {
+                self.open_redaction_modal();
+            }
             "find" => self.search_open = true,
             "ocr" => {
                 self.command_modal = Some(CommandModal::Ocr { all_pages: false });
@@ -4270,11 +4687,10 @@ impl AnvilPressApp {
             }
             "convert" => self.convert_modal_open = true,
             "stamp" => {
-                self.command_modal = Some(CommandModal::Stamp {
-                    label: "ONAYLANDI".to_string(),
-                    subtext: String::new(),
-                    color: [22, 163, 74],
-                });
+                self.open_stamp_studio_modal(StampStudioTab::OfficeStamps);
+            }
+            "bookmarks" => {
+                self.open_bookmarks_modal();
             }
             "pen" => {
                 self.tool_mode = ToolMode::FreehandDraw;
@@ -4801,6 +5217,29 @@ impl AnvilPressApp {
                                 .show_value(false)
                                 .max_decimals(1),
                         );
+                    } else if self.tool_mode == ToolMode::Redact {
+                        paint_badge(
+                            ui,
+                            &format!(
+                                "Kalıcı Karartma • {} alan",
+                                self.redaction_state.rects.len()
+                            ),
+                            Color32::from_rgb(127, 29, 29),
+                            Color32::from_rgb(254, 202, 202),
+                        );
+                        ui.label(
+                            egui::RichText::new("Karartılacak alanları sürükleyip seçin.")
+                                .font(regular_font(10.8))
+                                .color(pal.text_muted),
+                        );
+                        if fluent_primary_btn(ui, pal.danger, "Karartma Paneli", 122.0).clicked() {
+                            self.redaction_state.open = true;
+                        }
+                        if !self.redaction_state.rects.is_empty()
+                            && fluent_secondary_btn(ui, pal, "Kutuları Temizle", 112.0).clicked()
+                        {
+                            self.redaction_state.rects.clear();
+                        }
                     } else {
                         ui.label(
                             egui::RichText::new(hint)
@@ -5192,6 +5631,42 @@ impl AnvilPressApp {
                                 ),
                                 egui::StrokeKind::Inside,
                             );
+
+                            // İşaretlenmiş bekleyen kalıcı karartma kutuları önizlemesi
+                            for (ri, rbox) in self.redaction_state.rects.iter().enumerate() {
+                                if rbox.page_index == idx {
+                                    let rr = Rect::from_min_max(
+                                        Pos2::new(
+                                            page_r.min.x + rbox.norm_rect[0] * page_r.width(),
+                                            page_r.min.y + rbox.norm_rect[1] * page_r.height(),
+                                        ),
+                                        Pos2::new(
+                                            page_r.min.x + rbox.norm_rect[2] * page_r.width(),
+                                            page_r.min.y + rbox.norm_rect[3] * page_r.height(),
+                                        ),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rr,
+                                        0.0,
+                                        Color32::from_rgba_unmultiplied(15, 23, 42, 215),
+                                    );
+                                    ui.painter().rect_stroke(
+                                        rr,
+                                        0.0,
+                                        Stroke::new(1.5_f32, Color32::from_rgb(239, 68, 68)),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    if rr.width() >= 48.0 && rr.height() >= 14.0 {
+                                        ui.painter().text(
+                                            rr.center(),
+                                            Align2::CENTER_CENTER,
+                                            format!("KARART #{}", ri + 1),
+                                            bold_font(9.0),
+                                            Color32::from_rgb(254, 202, 202),
+                                        );
+                                    }
+                                }
+                            }
 
                             // Tuval sağ tık bağlam menüsü (Gezinme modunda)
                             if self.tool_mode == ToolMode::Browse {
@@ -5811,18 +6286,28 @@ impl AnvilPressApp {
                                                     }
                                                 }
                                                 ToolMode::Redact => {
-                                                    match self.ws.redact_area(idx, rect) {
-                                                        Ok(()) => {
-                                                            self.invalidate_textures();
-                                                            self.status_msg = Some((
-                                                                "Seçili alan ve altındaki metin kalıcı olarak silindi."
-                                                                    .into(),
-                                                                false,
-                                                            ));
-                                                        }
-                                                        Err(e) => {
-                                                            self.status_msg = Some((e, true))
-                                                        }
+                                                    let nr = [
+                                                        rect[0].min(rect[2]),
+                                                        rect[1].min(rect[3]),
+                                                        rect[0].max(rect[2]),
+                                                        rect[1].max(rect[3]),
+                                                    ];
+                                                    if (nr[2] - nr[0]) >= 0.005
+                                                        && (nr[3] - nr[1]) >= 0.005
+                                                    {
+                                                        self.redaction_state.rects.push(
+                                                            RedactionRect {
+                                                                page_index: idx,
+                                                                norm_rect: nr,
+                                                            },
+                                                        );
+                                                        self.status_msg = Some((
+                                                            format!(
+                                                                "Karartma kutusu eklendi (toplam {} alan). Uygulamak için Karartma Panelini açın.",
+                                                                self.redaction_state.rects.len()
+                                                            ),
+                                                            false,
+                                                        ));
                                                     }
                                                 }
                                                 ToolMode::EditText => {

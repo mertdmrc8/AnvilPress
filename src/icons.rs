@@ -46,6 +46,8 @@ pub enum Icon {
     CopyText,
     Compare,
     FormFill,
+    Bookmark,
+    Feedback,
 }
 
 fn fluent_glyph(icon: Icon) -> Option<&'static str> {
@@ -507,6 +509,27 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 egui::StrokeKind::Inside,
             );
             painter.line_segment([p(0.6, 3.1), p(3.5, 3.1)], st);
+        }
+        Icon::Bookmark => {
+            // Şerit yer imi vektör simgesi
+            painter.line_segment([p(-4.0, -5.6), p(4.0, -5.6)], st);
+            painter.line_segment([p(-4.0, -5.6), p(-4.0, 5.4)], st);
+            painter.line_segment([p(4.0, -5.6), p(4.0, 5.4)], st);
+            painter.line_segment([p(-4.0, 5.4), p(0.0, 2.2)], st);
+            painter.line_segment([p(4.0, 5.4), p(0.0, 2.2)], st);
+        }
+        Icon::Feedback => {
+            // Konuşma balonu + ünlem/geri bildirim vektör simgesi
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -5.2), p(5.8, 2.6)),
+                CornerRadius::same(2),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-2.4, 2.6), p(-4.0, 5.6)], st);
+            painter.line_segment([p(-4.0, 5.6), p(0.4, 2.6)], st);
+            painter.line_segment([p(0.0, -3.2), p(0.0, -0.4)], st);
+            painter.circle_filled(p(0.0, 1.1), 0.85 * u, color);
         }
     }
     let _ = Vec2::ZERO;

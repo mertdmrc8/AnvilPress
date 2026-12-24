@@ -446,6 +446,7 @@ impl PdfWorkspace {
     }
 
     /// Senkron tek sayfa çizimi (testler ve dışa aktarma için; UI bunu arka plan işçisinde çalıştırır).
+    #[allow(dead_code)]
     pub fn render_page_rgba(
         &self,
         page_idx: usize,
@@ -1231,6 +1232,7 @@ impl PdfWorkspace {
     /// Gerçek Kalıcı Karartma (True Redaction — KVKK/GDPR güvenli!):
     /// Sayfayı yüksek çözünürlükte düzleştirir, karartılan alanı piksel düzeyinde kalıcı siyaha boyar,
     /// altındaki TÜM seçilebilir metin/akış/XObject/notları tamamen kaldırır (asla kopyalanamaz!).
+    #[allow(dead_code)]
     pub fn redact_area(&mut self, page_idx: usize, norm_rect: [f32; 4]) -> Result<(), String> {
         let (rw, rh, mut rgba) = self.render_page_rgba(page_idx, 1800)?;
         let x0 = norm_rect[0].min(norm_rect[2]).clamp(0.0, 1.0);
@@ -4778,4 +4780,1313 @@ pub fn create_sample_acroform_pdf(dst: &Path) -> Result<(), String> {
 
     let out = save_doc_to_bytes(&mut doc)?;
     write_bytes_atomic(dst, &out)
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// AnvilPress v1.6.0 — Gerçek Kalıcı Karartma (True Redaction), İmza & Kaşe
+// Kitaplığı ve PDF Yer İmleri (/Outlines) Düzenleyici Motoru
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Normalleştirilmiş (`0.0..=1.0`, sol-üst köşe kaynaklı `[x0, y0, x1, y1]`) karartma kutusu.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedactionRect {
+    pub page_index: usize,
+    pub norm_rect: [f32; 4],
+}
+
+/// Kalıcı karartma işlemi özet raporu.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RedactionReport {
+    pub pages_modified: usize,
+    pub text_ops_removed: usize,
+    pub rects_drawn: usize,
+}
+
+fn boxes_intersect(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+fn decode_content_text_bytes(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes
+        .iter()
+        .map(|&b| match b {
+            0x80 => '€',
+            0x85 => '…',
+            0x91 => '‘',
+            0x92 => '’',
+            0x93 => '“',
+            0x94 => '”',
+            0x95 => '•',
+            0x96 => '–',
+            0x97 => '—',
+            0x99 => '™',
+            other => other as char,
+        })
+        .collect()
+}
+
+fn fold_single_turkish_char(ch: char) -> char {
+    match ch {
+        'İ' | 'I' | 'ı' => 'i',
+        'Ş' | 'ş' => 's',
+        'Ğ' | 'ğ' => 'g',
+        'Ç' | 'ç' => 'c',
+        'Ö' | 'ö' => 'o',
+        'Ü' | 'ü' => 'u',
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+/// Metin içerisindeki hassas veri aralıklarını (karakter indeksleri `[start, end)`) tespit eder:
+/// - 11 haneli Türk T.C. Kimlik Numaraları (`redact_tc`)
+/// - `TR` ile başlayan 26 karakterlik IBAN numaraları (boşluklu veya bitişik, `redact_iban`)
+/// - Kullanıcının belirttiği özel hassas kelime/kalıplar (`sensitive_patterns`)
+fn find_sensitive_char_spans(
+    chars: &[char],
+    sensitive_patterns: &[String],
+    redact_tc: bool,
+    redact_iban: bool,
+) -> Vec<(usize, usize)> {
+    let n = chars.len();
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+
+    if redact_tc {
+        let mut i = 0;
+        while i < n {
+            if chars[i].is_ascii_digit() {
+                let start = i;
+                while i < n && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let len = i - start;
+                if len == 11 && chars[start] != '0' {
+                    spans.push((start, i));
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    if redact_iban {
+        let mut i = 0;
+        while i + 2 <= n {
+            let is_tr = matches!(chars[i], 'T' | 't') && matches!(chars[i + 1], 'R' | 'r');
+            let boundary_before = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+            if is_tr && boundary_before {
+                let mut j = i + 2;
+                let mut digits = 0usize;
+                let mut last_sep = false;
+                while j < n && digits < 24 {
+                    if chars[j].is_ascii_digit() {
+                        digits += 1;
+                        last_sep = false;
+                        j += 1;
+                    } else if (chars[j] == ' ' || chars[j] == '-') && !last_sep {
+                        last_sep = true;
+                        j += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let boundary_after = j >= n || !chars[j].is_ascii_alphanumeric();
+                if digits == 24 && boundary_after {
+                    spans.push((i, j));
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if !sensitive_patterns.is_empty() && n > 0 {
+        let folded_text: Vec<char> = chars.iter().map(|&c| fold_single_turkish_char(c)).collect();
+        for pat in sensitive_patterns {
+            let trimmed = pat.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let folded_pat: Vec<char> = trimmed
+                .chars()
+                .filter(|&c| c != '\u{0307}')
+                .map(fold_single_turkish_char)
+                .collect();
+            let plen = folded_pat.len();
+            if plen == 0 || plen > folded_text.len() {
+                continue;
+            }
+            let mut idx = 0;
+            while idx + plen <= folded_text.len() {
+                if folded_text[idx..idx + plen] == folded_pat[..] {
+                    spans.push((idx, idx + plen));
+                    idx += plen;
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    }
+
+    if spans.is_empty() {
+        return spans;
+    }
+    spans.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+    for (s, e) in spans {
+        if let Some(last) = merged.last_mut() {
+            if s <= last.1 {
+                last.1 = last.1.max(e);
+                continue;
+            }
+        }
+        merged.push((s, e));
+    }
+    merged
+}
+
+fn text_span_bbox(total_mat: [f32; 6], font_size: f32, x0_local: f32, x1_local: f32) -> [f32; 4] {
+    let fs = font_size.abs().max(6.0);
+    let y0_local = -0.20 * fs;
+    let y1_local = 0.80 * fs;
+    let corners = [
+        mat_apply(total_mat, x0_local, y0_local),
+        mat_apply(total_mat, x1_local, y0_local),
+        mat_apply(total_mat, x0_local, y1_local),
+        mat_apply(total_mat, x1_local, y1_local),
+    ];
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for (cx, cy) in corners {
+        min_x = min_x.min(cx);
+        min_y = min_y.min(cy);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(cy);
+    }
+    [min_x, min_y, max_x.max(min_x + 4.0), max_y.max(min_y + 4.0)]
+}
+
+fn extract_op_text_and_advance(op: &Operation, font_size: f32) -> (String, f32) {
+    let fs = font_size.abs().max(6.0);
+    match op.operator.as_str() {
+        "Tj" | "'" => {
+            let txt = op
+                .operands
+                .first()
+                .and_then(|o| o.as_str().ok())
+                .map(decode_content_text_bytes)
+                .unwrap_or_default();
+            let adv = (txt.chars().count() as f32 * fs * 0.54).max(fs * 0.5);
+            (txt, adv)
+        }
+        "\"" => {
+            let txt = op
+                .operands
+                .get(2)
+                .and_then(|o| o.as_str().ok())
+                .map(decode_content_text_bytes)
+                .unwrap_or_default();
+            let adv = (txt.chars().count() as f32 * fs * 0.54).max(fs * 0.5);
+            (txt, adv)
+        }
+        "TJ" => {
+            let mut out = String::new();
+            let mut kern_units = 0.0_f32;
+            if let Some(Object::Array(arr)) = op.operands.first() {
+                for item in arr {
+                    match item {
+                        Object::String(bytes, _) => {
+                            out.push_str(&decode_content_text_bytes(bytes));
+                        }
+                        Object::Real(n) => kern_units -= *n as f32,
+                        Object::Integer(n) => kern_units -= *n as f32,
+                        _ => {}
+                    }
+                }
+            }
+            let adv = (out.chars().count() as f32 * fs * 0.54 + (kern_units / 1000.0) * fs)
+                .max(fs * 0.5);
+            (out, adv)
+        }
+        _ => (String::new(), 0.0),
+    }
+}
+
+/// PDF içeriğinde gerçek kalıcı karartma uygular (ayrıntılı seçenekli bellek içi yardımcı):
+/// - Sayfa içerik akışlarını `Content::decode` ile çözümler, metin matrisini (`cm`, `Tm`, `Td`, `TD`, `T*`) izler.
+/// - `RedactionRect` ile kesişen veya `sensitive_patterns` / TC Kimlik / IBAN eşleşen `Tj`/`TJ`/`'`/`"`
+///   metin operandlarını içerik akışından **kalıcı olarak siler/temizler**.
+/// - Karartılan tüm alanların üzerine opak siyah dikdörtgen (`0 0 0 rg x y w h re f`) çizer.
+/// - İstenirse `/Info` sözlüğündeki yazar/anahtar kelime üst verilerini temizler.
+pub fn apply_true_redaction_to_slice_ex(
+    raw: &[u8],
+    rects: &[RedactionRect],
+    sensitive_patterns: &[String],
+    redact_tc: bool,
+    redact_iban: bool,
+    scrub_metadata: bool,
+) -> Result<(Vec<u8>, RedactionReport), String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let mut report = RedactionReport::default();
+
+    let has_patterns = redact_tc
+        || redact_iban
+        || sensitive_patterns.iter().any(|p| !p.trim().is_empty());
+
+    let mut rects_by_page: HashMap<usize, Vec<[f32; 4]>> = HashMap::new();
+    for r in rects {
+        if let Some(&pid) = page_ids.get(r.page_index) {
+            if let Ok(pdf_box) = norm_rect_to_pdf_box(&doc, pid, r.norm_rect) {
+                let rw = (pdf_box[2] - pdf_box[0]).abs();
+                let rh = (pdf_box[3] - pdf_box[1]).abs();
+                if rw >= 1.0 && rh >= 1.0 {
+                    rects_by_page.entry(r.page_index).or_default().push(pdf_box);
+                }
+            }
+        }
+    }
+
+    for (page_idx, &pid) in page_ids.iter().enumerate() {
+        let manual_boxes = rects_by_page.get(&page_idx).cloned().unwrap_or_default();
+        if manual_boxes.is_empty() && !has_patterns {
+            continue;
+        }
+
+        let content_bytes = doc.get_page_content(pid);
+        let decoded = Content::decode(&content_bytes).unwrap_or(Content {
+            operations: Vec::new(),
+        });
+
+        let mut new_ops: Vec<Operation> = Vec::with_capacity(decoded.operations.len() + 16);
+        let mut ctm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut ctm_stack: Vec<[f32; 6]> = Vec::new();
+        let mut tm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut tlm: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        let mut font_size: f32 = 12.0;
+        let mut leading: f32 = 14.4;
+
+        let mut page_modified = false;
+        let mut auto_boxes: Vec<[f32; 4]> = Vec::new();
+
+        for op in decoded.operations {
+            match op.operator.as_str() {
+                "q" => {
+                    ctm_stack.push(ctm);
+                    new_ops.push(op);
+                }
+                "Q" => {
+                    if let Some(prev) = ctm_stack.pop() {
+                        ctm = prev;
+                    }
+                    new_ops.push(op);
+                }
+                "cm" => {
+                    if op.operands.len() >= 6 {
+                        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                            obj_to_f32(&op.operands[0]),
+                            obj_to_f32(&op.operands[1]),
+                            obj_to_f32(&op.operands[2]),
+                            obj_to_f32(&op.operands[3]),
+                            obj_to_f32(&op.operands[4]),
+                            obj_to_f32(&op.operands[5]),
+                        ) {
+                            ctm = mat_mul(ctm, [a, b, c, d, e, f]);
+                        }
+                    }
+                    new_ops.push(op);
+                }
+                "BT" => {
+                    tm = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+                    tlm = tm;
+                    new_ops.push(op);
+                }
+                "ET" => {
+                    new_ops.push(op);
+                }
+                "Tf" => {
+                    if let Some(sz) = op.operands.get(1).and_then(obj_to_f32) {
+                        if sz.abs() > 0.1 {
+                            font_size = sz.abs();
+                            if leading <= 0.1 {
+                                leading = font_size * 1.2;
+                            }
+                        }
+                    }
+                    new_ops.push(op);
+                }
+                "TL" => {
+                    if let Some(tl) = op.operands.first().and_then(obj_to_f32) {
+                        leading = tl;
+                    }
+                    new_ops.push(op);
+                }
+                "Tm" => {
+                    if op.operands.len() >= 6 {
+                        if let (Some(a), Some(b), Some(c), Some(d), Some(e), Some(f)) = (
+                            obj_to_f32(&op.operands[0]),
+                            obj_to_f32(&op.operands[1]),
+                            obj_to_f32(&op.operands[2]),
+                            obj_to_f32(&op.operands[3]),
+                            obj_to_f32(&op.operands[4]),
+                            obj_to_f32(&op.operands[5]),
+                        ) {
+                            tm = [a, b, c, d, e, f];
+                            tlm = tm;
+                        }
+                    }
+                    new_ops.push(op);
+                }
+                "Td" => {
+                    if op.operands.len() >= 2 {
+                        if let (Some(tx), Some(ty)) =
+                            (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
+                        {
+                            tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                            tm = tlm;
+                        }
+                    }
+                    new_ops.push(op);
+                }
+                "TD" => {
+                    if op.operands.len() >= 2 {
+                        if let (Some(tx), Some(ty)) =
+                            (obj_to_f32(&op.operands[0]), obj_to_f32(&op.operands[1]))
+                        {
+                            leading = -ty;
+                            tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, tx, ty]);
+                            tm = tlm;
+                        }
+                    }
+                    new_ops.push(op);
+                }
+                "T*" => {
+                    tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                    tm = tlm;
+                    new_ops.push(op);
+                }
+                "Tj" | "TJ" | "'" | "\"" => {
+                    let is_newline_op = op.operator == "'" || op.operator == "\"";
+                    if is_newline_op {
+                        tlm = mat_mul(tlm, [1.0, 0.0, 0.0, 1.0, 0.0, -leading]);
+                        tm = tlm;
+                    }
+                    let total_mat = mat_mul(ctm, tm);
+                    let (decoded_txt, est_adv) = extract_op_text_and_advance(&op, font_size);
+                    let chars: Vec<char> = decoded_txt.chars().collect();
+                    let full_bbox = text_span_bbox(total_mat, font_size, 0.0, est_adv);
+
+                    let hits_manual = manual_boxes.iter().any(|&mb| boxes_intersect(full_bbox, mb));
+                    if hits_manual {
+                        // Kutuyla kesişen metin operandını içerik akışından kalıcı olarak çıkar!
+                        if is_newline_op {
+                            new_ops.push(Operation::new("T*", vec![]));
+                        }
+                        report.text_ops_removed += 1;
+                        page_modified = true;
+                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+                        continue;
+                    }
+
+                    let spans = if has_patterns && !chars.is_empty() {
+                        find_sensitive_char_spans(&chars, sensitive_patterns, redact_tc, redact_iban)
+                    } else {
+                        Vec::new()
+                    };
+
+                    if !spans.is_empty() {
+                        let total_chars = chars.len().max(1) as f32;
+                        for &(s, e) in &spans {
+                            let x0 = (s as f32 / total_chars) * est_adv - 1.5;
+                            let x1 = (e as f32 / total_chars) * est_adv + 1.5;
+                            let mut sb = text_span_bbox(total_mat, font_size, x0, x1);
+                            sb[1] -= 1.0;
+                            sb[3] += 1.0;
+                            auto_boxes.push(sb);
+                        }
+                        let mut cleaned: Vec<char> = chars.clone();
+                        for &(s, e) in &spans {
+                            for ch in cleaned.iter_mut().take(e).skip(s) {
+                                *ch = ' ';
+                            }
+                        }
+                        let cleaned_str: String = cleaned.into_iter().collect();
+                        report.text_ops_removed += 1;
+                        page_modified = true;
+
+                        if cleaned_str.trim().is_empty() {
+                            if is_newline_op {
+                                new_ops.push(Operation::new("T*", vec![]));
+                            }
+                        } else {
+                            if is_newline_op {
+                                new_ops.push(Operation::new("T*", vec![]));
+                            }
+                            let enc = encode_winansi_turkish_safe(&cleaned_str);
+                            new_ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+                        }
+                        tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+                        continue;
+                    }
+
+                    tm = mat_mul(tm, [1.0, 0.0, 0.0, 1.0, est_adv, 0.0]);
+                    new_ops.push(op);
+                }
+                _ => {
+                    new_ops.push(op);
+                }
+            }
+        }
+
+        let mut all_black_boxes = manual_boxes;
+        all_black_boxes.extend(auto_boxes);
+
+        if !all_black_boxes.is_empty() {
+            new_ops.push(Operation::new("q", vec![]));
+            new_ops.push(Operation::new(
+                "rg",
+                vec![0.0_f32.into(), 0.0_f32.into(), 0.0_f32.into()],
+            ));
+            for b in &all_black_boxes {
+                let x = b[0].min(b[2]);
+                let y = b[1].min(b[3]);
+                let w = (b[2] - b[0]).abs().max(2.0);
+                let h = (b[3] - b[1]).abs().max(2.0);
+                new_ops.push(Operation::new(
+                    "re",
+                    vec![x.into(), y.into(), w.into(), h.into()],
+                ));
+                new_ops.push(Operation::new("f", vec![]));
+                report.rects_drawn += 1;
+                remove_intersecting_annots(&mut doc, pid, *b);
+            }
+            new_ops.push(Operation::new("Q", vec![]));
+            page_modified = true;
+        }
+
+        if page_modified {
+            let encoded = Content {
+                operations: new_ops,
+            }
+            .encode()
+            .map_err(|e| format!("Karartılmış sayfa içeriği kodlanamadı: {}", e))?;
+            let mut stream = Stream::new(dictionary! {}, encoded);
+            let _ = stream.compress();
+            let stream_id = doc.add_object(stream);
+            if let Ok(page_dict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                page_dict.set("Contents", Object::Reference(stream_id));
+            }
+            report.pages_modified += 1;
+        }
+    }
+
+    if scrub_metadata {
+        if let Ok(info_obj) = doc.trailer.get(b"Info").cloned() {
+            if let Some(mut info_dict) = resolve_dict_from_obj(&doc, &info_obj) {
+                info_dict.remove(b"Author");
+                info_dict.remove(b"Keywords");
+                info_dict.remove(b"Subject");
+                info_dict.remove(b"Creator");
+                let info_id = doc.add_object(Object::Dictionary(info_dict));
+                doc.trailer.set("Info", Object::Reference(info_id));
+            }
+        }
+    }
+
+    doc.prune_objects();
+    let out = save_doc_to_bytes(&mut doc)?;
+    Ok((out, report))
+}
+
+/// Bellek içi PDF bayt dilimi üzerinde gerçek kalıcı karartma (True Redaction) uygular.
+#[allow(dead_code)]
+pub fn apply_true_redaction_to_slice(
+    raw: &[u8],
+    rects: &[RedactionRect],
+    sensitive_patterns: &[String],
+    redact_tc_iban: bool,
+) -> Result<(Vec<u8>, RedactionReport), String> {
+    apply_true_redaction_to_slice_ex(
+        raw,
+        rects,
+        sensitive_patterns,
+        redact_tc_iban,
+        redact_tc_iban,
+        true,
+    )
+}
+
+/// Disk üzerindeki kaynak PDF'e gerçek kalıcı karartma uygular ve hedef PDF olarak atomik kaydeder.
+#[allow(dead_code)]
+pub fn apply_true_redaction(
+    src: &Path,
+    dst: &Path,
+    rects: &[RedactionRect],
+    sensitive_patterns: &[String],
+    redact_tc_iban: bool,
+) -> Result<RedactionReport, String> {
+    let raw = std::fs::read(src)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
+    let (out, report) = apply_true_redaction_to_slice(&raw, rects, sensitive_patterns, redact_tc_iban)?;
+    write_bytes_atomic(dst, &out)?;
+    Ok(report)
+}
+
+// ─── İmza & Kaşe Kitaplığı + Tarih/Saat Damgası Motoru ───
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum StampEntryKind {
+    HandwrittenSignature,
+    ImportedImage,
+    OfficeStamp,
+}
+
+impl StampEntryKind {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::HandwrittenSignature => "El Yazısı İmza",
+            Self::ImportedImage => "İçe Aktarılan PNG",
+            Self::OfficeStamp => "Ofis Kaşesi",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StampLibraryEntry {
+    pub id: String,
+    pub name: String,
+    pub kind: StampEntryKind,
+    pub file_name: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StampPlacement {
+    BottomRight,
+    BottomLeft,
+    BottomCenter,
+    TopRight,
+    Custom { x: f32, y: f32 },
+}
+
+impl StampPlacement {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::BottomRight => "Sağ Alt",
+            Self::BottomLeft => "Sol Alt",
+            Self::BottomCenter => "Orta Alt",
+            Self::TopRight => "Sağ Üst",
+            Self::Custom { .. } => "Özel X/Y",
+        }
+    }
+}
+
+/// Kullanıcının kalıcı imza ve kaşe kitaplığı klasörü (`%LOCALAPPDATA%\AnvilPress\stamps\`).
+pub fn default_stamps_dir() -> PathBuf {
+    crate::settings::local_app_data_root()
+        .join("AnvilPress")
+        .join("stamps")
+}
+
+/// Yerel tarih ve saati `GG.AA.YYYY HH:MM` biçiminde döndürür.
+pub fn format_local_timestamp_tr() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            milliseconds: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetLocalTime(lp_system_time: *mut SystemTimeWin);
+        }
+        let mut st = SystemTimeWin {
+            year: 2026,
+            month: 1,
+            day_of_week: 0,
+            day: 1,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            milliseconds: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut st);
+        }
+        format!(
+            "{:02}.{:02}.{:04} {:02}:{:02}",
+            st.day, st.month, st.year, st.hour, st.minute
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let days = secs.div_euclid(86_400);
+        let sod = secs.rem_euclid(86_400);
+        let hour = sod / 3600;
+        let minute = (sod % 3600) / 60;
+        // Howard Hinnant civil_from_days
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z - era * 146_097;
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = if m <= 2 { y + 1 } else { y };
+        format!("{:02}.{:02}.{:04} {:02}:{:02}", d, m, year, hour, minute)
+    }
+}
+
+pub fn format_signed_timestamp_label(ts: &str) -> String {
+    format!("İmzalandı: {}", ts.trim())
+}
+
+pub fn load_stamp_library_from_dir(dir: &Path) -> Vec<StampLibraryEntry> {
+    let manifest = dir.join("stamps.json");
+    let Ok(raw) = std::fs::read_to_string(&manifest) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<StampLibraryEntry> = serde_json::from_str(&raw).unwrap_or_default();
+    entries.retain(|e| dir.join(&e.file_name).is_file());
+    entries
+}
+
+pub fn save_stamp_library_to_dir(dir: &Path, entries: &[StampLibraryEntry]) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("İmza kitaplığı klasörü oluşturulamadı: {}", e))?;
+    let json = serde_json::to_string_pretty(entries)
+        .map_err(|e| format!("İmza kitaplığı serileştirilemedi: {}", e))?;
+    crate::settings::write_file_atomic(&dir.join("stamps.json"), &json)
+}
+
+pub fn add_stamp_png_to_library(
+    dir: &Path,
+    name: &str,
+    kind: StampEntryKind,
+    png_bytes: &[u8],
+) -> Result<StampLibraryEntry, String> {
+    let dyn_img = image::load_from_memory(png_bytes)
+        .map_err(|e| format!("Geçersiz görsel dosyası: {}", e))?;
+    let mut normalized_png = Vec::new();
+    {
+        let mut cur = Cursor::new(&mut normalized_png);
+        dyn_img
+            .write_to(&mut cur, image::ImageFormat::Png)
+            .map_err(|e| format!("PNG kaydedilemedi: {}", e))?;
+    }
+
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("İmza kitaplığı klasörü oluşturulamadı: {}", e))?;
+
+    static STAMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let seq = STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("stamp_{}_{}", ts_ms, seq);
+    let file_name = format!("{}.png", id);
+    write_bytes_atomic(&dir.join(&file_name), &normalized_png)?;
+
+    let clean_name = if name.trim().is_empty() {
+        kind.label_tr().to_string()
+    } else {
+        name.trim().to_string()
+    };
+    let entry = StampLibraryEntry {
+        id,
+        name: clean_name,
+        kind,
+        file_name,
+        created_at: format_local_timestamp_tr(),
+    };
+    let mut entries = load_stamp_library_from_dir(dir);
+    entries.insert(0, entry.clone());
+    save_stamp_library_to_dir(dir, &entries)?;
+    Ok(entry)
+}
+
+pub fn remove_stamp_from_library(dir: &Path, id: &str) -> Result<(), String> {
+    let mut entries = load_stamp_library_from_dir(dir);
+    let removed: Vec<StampLibraryEntry> = entries
+        .iter()
+        .filter(|e| e.id == id)
+        .cloned()
+        .collect();
+    entries.retain(|e| e.id != id);
+    for r in removed {
+        let _ = std::fs::remove_file(dir.join(&r.file_name));
+    }
+    save_stamp_library_to_dir(dir, &entries)
+}
+
+pub fn load_stamp_png_bytes(dir: &Path, entry: &StampLibraryEntry) -> Result<Vec<u8>, String> {
+    let p = dir.join(&entry.file_name);
+    std::fs::read(&p).map_err(|e| format!("İmza görseli okunamadı ({}): {}", p.display(), e))
+}
+
+/// Seçilen konum, ölçek ve en-boy oranından normalleştirilmiş sayfa dikdörtgeni hesaplar.
+pub fn compute_stamp_norm_rect(
+    placement: StampPlacement,
+    scale: f32,
+    aspect_ratio: f32,
+) -> [f32; 4] {
+    let w = scale.clamp(0.08, 0.70);
+    let ar = aspect_ratio.clamp(0.4, 5.0);
+    // Standart A4 oranı (~0.707) hesaba katılarak görsel oran korunur
+    let h = (w / ar * 0.72).clamp(0.04, 0.40);
+    let margin_x = 0.055_f32;
+    let margin_y = 0.065_f32;
+    let (x0, y0) = match placement {
+        StampPlacement::BottomRight => (1.0 - margin_x - w, 1.0 - margin_y - h),
+        StampPlacement::BottomLeft => (margin_x, 1.0 - margin_y - h),
+        StampPlacement::BottomCenter => ((1.0 - w) * 0.5, 1.0 - margin_y - h),
+        StampPlacement::TopRight => (1.0 - margin_x - w, margin_y),
+        StampPlacement::Custom { x, y } => (
+            x.clamp(0.02, (0.98 - w).max(0.02)),
+            y.clamp(0.02, (0.98 - h).max(0.02)),
+        ),
+    };
+    [
+        x0.clamp(0.01, 0.95),
+        y0.clamp(0.01, 0.95),
+        (x0 + w).clamp(0.05, 0.99),
+        (y0 + h).clamp(0.05, 0.99),
+    ]
+}
+
+/// İmza/kaşe PNG görselini (şeffaf alfa maskeli) ve isteğe bağlı tarih/saat damgasını doğrudan PDF sayfasına gömer.
+pub fn embed_signature_or_stamp_in_slice(
+    raw: &[u8],
+    page_idx: usize,
+    png_bytes: &[u8],
+    placement: StampPlacement,
+    scale: f32,
+    timestamp_text: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let dyn_img = image::load_from_memory(png_bytes)
+        .map_err(|e| format!("İmza/kaşe görseli okunamadı: {}", e))?;
+    let rgba = dyn_img.to_rgba8();
+    let (iw, ih) = rgba.dimensions();
+    if iw == 0 || ih == 0 {
+        return Err("İmza/kaşe görsel boyutu geçersiz.".to_string());
+    }
+    let aspect = iw as f32 / ih as f32;
+    let norm_rect = compute_stamp_norm_rect(placement, scale, aspect);
+
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let pid = *page_ids
+        .get(page_idx)
+        .ok_or_else(|| format!("Geçersiz sayfa indeksi: {}", page_idx + 1))?;
+    let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+    let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let w = (pdf_box[2] - pdf_box[0]).max(12.0);
+    let h = (pdf_box[3] - pdf_box[1]).max(8.0);
+
+    let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
+    let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
+    for px in rgba.pixels() {
+        rgb_raw.push(px[0]);
+        rgb_raw.push(px[1]);
+        rgb_raw.push(px[2]);
+        alpha_raw.push(px[3]);
+    }
+    let mut smask = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => iw as i64,
+            "Height" => ih as i64,
+            "ColorSpace" => "DeviceGray",
+            "BitsPerComponent" => 8,
+        },
+        alpha_raw,
+    );
+    let _ = smask.compress();
+    let smask_id = doc.add_object(smask);
+
+    let mut main_img = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => iw as i64,
+            "Height" => ih as i64,
+            "ColorSpace" => "DeviceRGB",
+            "BitsPerComponent" => 8,
+            "SMask" => smask_id,
+        },
+        rgb_raw,
+    );
+    let _ = main_img.compress();
+    let img_id = doc.add_object(main_img);
+    let xobj_name = format!("ApStamp{}", img_id.0);
+    register_page_resource(
+        &mut doc,
+        pid,
+        b"XObject",
+        xobj_name.as_bytes(),
+        Object::Reference(img_id),
+    )?;
+
+    let cm = upright_image_matrix(pdf_box, w, h, rot);
+    let mut ops = vec![
+        Operation::new("q", vec![]),
+        Operation::new("cm", cm.into_iter().map(Object::from).collect()),
+        Operation::new("Do", vec![Object::Name(xobj_name.into_bytes())]),
+        Operation::new("Q", vec![]),
+    ];
+
+    if let Some(ts_raw) = timestamp_text {
+        let ts_clean = ts_raw.trim();
+        if !ts_clean.is_empty() {
+            let font_name = ensure_helvetica_font(&mut doc, pid)?;
+            let enc = encode_winansi_turkish_safe(ts_clean);
+            let ts_box = [
+                pdf_box[0],
+                (pdf_box[1] - 13.0).max(8.0),
+                pdf_box[2].max(pdf_box[0] + 150.0),
+                pdf_box[1].max(20.0),
+            ];
+            let (tx, ty, a, b, c, d) = upright_text_matrix(ts_box, 8.5, rot);
+            ops.push(Operation::new("q", vec![]));
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new(
+                "rg",
+                vec![0.18_f32.into(), 0.22_f32.into(), 0.30_f32.into()],
+            ));
+            ops.push(Operation::new(
+                "Tf",
+                vec![Object::Name(font_name.into_bytes()), 8.5_f32.into()],
+            ));
+            ops.push(Operation::new(
+                "Tm",
+                vec![a.into(), b.into(), c.into(), d.into(), tx.into(), ty.into()],
+            ));
+            ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
+            ops.push(Operation::new("ET", vec![]));
+            ops.push(Operation::new("Q", vec![]));
+        }
+    }
+
+    append_page_operations(&mut doc, pid, ops)?;
+    save_doc_to_bytes(&mut doc)
+}
+
+#[allow(dead_code)]
+pub fn embed_signature_or_stamp_to_file(
+    src: &Path,
+    dst: &Path,
+    page_idx: usize,
+    png_bytes: &[u8],
+    placement: StampPlacement,
+    scale: f32,
+    timestamp_text: Option<&str>,
+) -> Result<(), String> {
+    let raw = std::fs::read(src)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
+    let out =
+        embed_signature_or_stamp_in_slice(&raw, page_idx, png_bytes, placement, scale, timestamp_text)?;
+    write_bytes_atomic(dst, &out)
+}
+
+// ─── PDF Yer İmleri (Bookmarks / /Outlines) Düzenleyici & Otomatik İçindekiler ───
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfBookmarkItem {
+    pub title: String,
+    pub page_index: usize,
+    pub level: u8,
+}
+
+fn walk_bookmarks_node(
+    doc: &Document,
+    mut node_id: ObjectId,
+    level: u8,
+    page_id_to_idx: &HashMap<ObjectId, usize>,
+    visited: &mut std::collections::HashSet<ObjectId>,
+    out: &mut Vec<PdfBookmarkItem>,
+) {
+    if level > 8 || out.len() >= 1000 {
+        return;
+    }
+    while visited.insert(node_id) && out.len() < 1000 {
+        let Ok(dict) = doc.get_object(node_id).and_then(Object::as_dict) else {
+            break;
+        };
+        if let Ok(title_raw) = dict.get(b"Title") {
+            let title_obj = deref_obj(doc, title_raw);
+            let title = title_obj
+                .as_str()
+                .ok()
+                .map(decode_pdf_text_string)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            if !title.is_empty() {
+                let mut target_page = dict
+                    .get(b"Dest")
+                    .ok()
+                    .and_then(|d| resolve_dest_page_idx(doc, d, page_id_to_idx));
+                if target_page.is_none() {
+                    if let Ok(act) = dict.get(b"A") {
+                        if let Some(adict) = resolve_dict_from_obj(doc, act) {
+                            target_page = adict
+                                .get(b"D")
+                                .ok()
+                                .and_then(|d| resolve_dest_page_idx(doc, d, page_id_to_idx));
+                        }
+                    }
+                }
+                if let Some(pg) = target_page {
+                    out.push(PdfBookmarkItem {
+                        title,
+                        page_index: pg,
+                        level,
+                    });
+                }
+            }
+        }
+        if let Ok(first_child) = dict.get(b"First").and_then(Object::as_reference) {
+            walk_bookmarks_node(
+                doc,
+                first_child,
+                level.saturating_add(1),
+                page_id_to_idx,
+                visited,
+                out,
+            );
+        }
+        match dict.get(b"Next").and_then(Object::as_reference) {
+            Ok(next_id) => node_id = next_id,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Bellek içi PDF bayt diliminden `/Outlines` yer imi ağacını okur.
+pub fn read_pdf_bookmarks_from_slice(raw: &[u8]) -> Result<Vec<PdfBookmarkItem>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let page_map: HashMap<ObjectId, usize> = page_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &pid)| (pid, i))
+        .collect();
+    let Ok(cat_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return Ok(Vec::new());
+    };
+    let Ok(cat_dict) = doc.get_object(cat_id).and_then(Object::as_dict) else {
+        return Ok(Vec::new());
+    };
+    let Ok(outlines_ref) = cat_dict.get(b"Outlines") else {
+        return Ok(Vec::new());
+    };
+    let Some(outlines_dict) = resolve_dict_from_obj(&doc, outlines_ref) else {
+        return Ok(Vec::new());
+    };
+    let Ok(first_id) = outlines_dict.get(b"First").and_then(Object::as_reference) else {
+        return Ok(Vec::new());
+    };
+    let mut visited = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    walk_bookmarks_node(&doc, first_id, 0, &page_map, &mut visited, &mut out);
+    Ok(out)
+}
+
+/// PDF dosyasındaki `/Outlines` (yer imleri) ağacını okur.
+#[allow(dead_code)]
+pub fn read_pdf_bookmarks(path: &Path) -> Result<Vec<PdfBookmarkItem>, String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", path.display(), e))?;
+    read_pdf_bookmarks_from_slice(&raw)
+}
+
+/// Verilen yer imlerini standart uyumlu `/Outlines` ağacı olarak PDF `/Catalog` köküne yazar.
+pub fn write_pdf_bookmarks_to_slice(
+    raw: &[u8],
+    items: &[PdfBookmarkItem],
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    if page_ids.is_empty() {
+        return Err("Belgede sayfa bulunamadı.".to_string());
+    }
+    let cat_id = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|_| "PDF /Catalog kökü bulunamadı.".to_string())?;
+
+    let valid_items: Vec<&PdfBookmarkItem> = items
+        .iter()
+        .filter(|it| !it.title.trim().is_empty())
+        .collect();
+
+    if valid_items.is_empty() {
+        if let Ok(cat) = doc.get_object_mut(cat_id).and_then(Object::as_dict_mut) {
+            cat.remove(b"Outlines");
+        }
+        doc.prune_objects();
+        return save_doc_to_bytes(&mut doc);
+    }
+
+    struct OutlineNode {
+        id: ObjectId,
+        title: String,
+        page_id: ObjectId,
+        children: Vec<usize>,
+    }
+
+    let outlines_root_id = doc.new_object_id();
+    let mut nodes: Vec<OutlineNode> = Vec::with_capacity(valid_items.len());
+    let mut root_children: Vec<usize> = Vec::new();
+    // (node_idx, effective_level)
+    let mut stack: Vec<(usize, u8)> = Vec::new();
+
+    for it in valid_items {
+        let clamped_page = it.page_index.min(page_ids.len() - 1);
+        let max_allowed_level = stack
+            .last()
+            .map(|&(_, lv)| lv.saturating_add(1).min(6))
+            .unwrap_or(0);
+        let eff_level = it.level.min(max_allowed_level);
+
+        while let Some(&(_, top_lv)) = stack.last() {
+            if top_lv >= eff_level {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        let node_idx = nodes.len();
+        let node_id = doc.new_object_id();
+        nodes.push(OutlineNode {
+            id: node_id,
+            title: it.title.trim().to_string(),
+            page_id: page_ids[clamped_page],
+            children: Vec::new(),
+        });
+
+        if let Some(&(parent_idx, _)) = stack.last() {
+            nodes[parent_idx].children.push(node_idx);
+        } else {
+            root_children.push(node_idx);
+        }
+        stack.push((node_idx, eff_level));
+    }
+
+    fn count_descendants(nodes: &[OutlineNode], idx: usize) -> usize {
+        let mut total = 0;
+        for &ch in &nodes[idx].children {
+            total += 1 + count_descendants(nodes, ch);
+        }
+        total
+    }
+
+    fn emit_siblings(
+        doc: &mut Document,
+        nodes: &[OutlineNode],
+        parent_id: ObjectId,
+        siblings: &[usize],
+    ) {
+        for (pos, &idx) in siblings.iter().enumerate() {
+            let node = &nodes[idx];
+            let mut dict = lopdf::Dictionary::new();
+            dict.set(
+                "Title",
+                Object::string_literal(encode_utf16be_pdf(&node.title)),
+            );
+            dict.set("Parent", Object::Reference(parent_id));
+            if pos > 0 {
+                dict.set("Prev", Object::Reference(nodes[siblings[pos - 1]].id));
+            }
+            if pos + 1 < siblings.len() {
+                dict.set("Next", Object::Reference(nodes[siblings[pos + 1]].id));
+            }
+            if !node.children.is_empty() {
+                let first_child_id = nodes[*node.children.first().unwrap()].id;
+                let last_child_id = nodes[*node.children.last().unwrap()].id;
+                let desc = count_descendants(nodes, idx);
+                dict.set("First", Object::Reference(first_child_id));
+                dict.set("Last", Object::Reference(last_child_id));
+                dict.set("Count", Object::Integer(desc as i64));
+            }
+            dict.set(
+                "Dest",
+                Object::Array(vec![
+                    Object::Reference(node.page_id),
+                    Object::Name(b"Fit".to_vec()),
+                ]),
+            );
+            doc.objects.insert(node.id, Object::Dictionary(dict));
+
+            if !node.children.is_empty() {
+                emit_siblings(doc, nodes, node.id, &node.children);
+            }
+        }
+    }
+
+    emit_siblings(&mut doc, &nodes, outlines_root_id, &root_children);
+
+    let first_root_id = nodes[*root_children.first().unwrap()].id;
+    let last_root_id = nodes[*root_children.last().unwrap()].id;
+    let root_dict = dictionary! {
+        "Type" => "Outlines",
+        "First" => Object::Reference(first_root_id),
+        "Last" => Object::Reference(last_root_id),
+        "Count" => Object::Integer(nodes.len() as i64),
+    };
+    doc.objects
+        .insert(outlines_root_id, Object::Dictionary(root_dict));
+
+    if let Ok(cat) = doc.get_object_mut(cat_id).and_then(Object::as_dict_mut) {
+        cat.set("Outlines", Object::Reference(outlines_root_id));
+    }
+
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Yer imlerini kaynak PDF'e gömüp hedef PDF dosyasına atomik olarak yazar.
+#[allow(dead_code)]
+pub fn write_pdf_bookmarks(
+    src: &Path,
+    dst: &Path,
+    items: &[PdfBookmarkItem],
+) -> Result<(), String> {
+    let raw = std::fs::read(src)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
+    let out = write_pdf_bookmarks_to_slice(&raw, items)?;
+    write_bytes_atomic(dst, &out)
+}
+
+fn is_page_number_noise(line: &str) -> bool {
+    let t = line.trim();
+    if t.is_empty() {
+        return true;
+    }
+    let stripped: String = t
+        .chars()
+        .filter(|c| !matches!(c, '-' | '–' | '—' | '/' | '|' | ' ' | '.'))
+        .collect();
+    if stripped.chars().all(|c| c.is_ascii_digit()) {
+        return true;
+    }
+    let low = fold_turkish(t);
+    (low.starts_with("sayfa ") || low.starts_with("page ")) && t.len() <= 20
+}
+
+fn detect_heading_level(line: &str) -> Option<u8> {
+    let t = line.trim();
+    let char_len = t.chars().count();
+    if !(3..=90).contains(&char_len) || is_page_number_noise(t) {
+        return None;
+    }
+    // Alt başlık kalıbı: "1.1 ...", "2.3.1 ..."
+    let bytes = t.as_bytes();
+    if bytes.first().map(|b| b.is_ascii_digit()).unwrap_or(false) {
+        let mut i = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i + 2 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+            return Some(1);
+        }
+        if i < bytes.len() && (bytes[i] == b'.' || bytes[i] == b')' || bytes[i] == b':') {
+            return Some(0);
+        }
+    }
+    let low = fold_turkish(t);
+    for kw in [
+        "bolum ", "kisim ", "madde ", "ek ", "chapter ", "section ", "appendix ",
+    ] {
+        if low.starts_with(kw) {
+            return Some(0);
+        }
+    }
+    // Çoğunlukla büyük harfli veya kısa noktasız açılış başlığı
+    let letters: Vec<char> = t.chars().filter(|c| c.is_alphabetic()).collect();
+    if letters.len() >= 3 {
+        let upper = letters.iter().filter(|c| c.is_uppercase()).count();
+        if upper * 100 / letters.len() >= 75 && !t.ends_with(',') {
+            return Some(0);
+        }
+    }
+    if char_len <= 64 && !t.ends_with('.') && !t.ends_with(',') && !t.ends_with(';') {
+        return Some(0);
+    }
+    None
+}
+
+/// Bellek içi PDF'in her sayfasının açılış metinlerini tarayarak otomatik yer imleri üretir.
+pub fn auto_generate_bookmarks_from_slice(raw: &[u8]) -> Result<Vec<PdfBookmarkItem>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let mut out = Vec::new();
+    for page_idx in 0..page_ids.len() {
+        let text = doc
+            .extract_text(&[(page_idx + 1) as u32])
+            .unwrap_or_default();
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|l| !l.is_empty())
+            .take(8)
+            .collect();
+        let mut chosen: Option<(String, u8)> = None;
+        for line in &lines {
+            if let Some(lv) = detect_heading_level(line) {
+                chosen = Some((line.clone(), lv));
+                break;
+            }
+        }
+        if chosen.is_none() {
+            if let Some(first) = lines.into_iter().find(|l| !is_page_number_noise(l)) {
+                let truncated: String = first.chars().take(72).collect();
+                chosen = Some((truncated, 0));
+            }
+        }
+        if let Some((title, level)) = chosen {
+            out.push(PdfBookmarkItem {
+                title,
+                page_index: page_idx,
+                level,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Disk üzerindeki PDF'ten başlık benzeri açılış satırlarını tarayarak otomatik içindekiler üretir.
+#[allow(dead_code)]
+pub fn auto_generate_bookmarks_from_headings(path: &Path) -> Result<Vec<PdfBookmarkItem>, String> {
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("PDF okunamadı ({}): {}", path.display(), e))?;
+    auto_generate_bookmarks_from_slice(&raw)
 }

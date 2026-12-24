@@ -110,3 +110,196 @@ impl PressSettings {
         }
     }
 }
+
+/// Kullanıcı bazlı (`HKCU`) Windows varsayılan PDF uygulaması kayıt defteri girdisi.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DefaultAppRegEntry {
+    pub subkey: String,
+    pub value_name: String,
+    pub value_data: String,
+}
+
+/// AnvilPress'i Windows'ta kullanıcı bazlı (UAC gerektirmeyen, resmi `HKCU` yollarıyla)
+/// varsayılan PDF görüntüleyici olarak kaydetmek için gereken tüm kayıt defteri girdilerini üretir.
+pub fn default_app_registry_entries(exe_path: &Path) -> Vec<DefaultAppRegEntry> {
+    let exe = exe_path.to_string_lossy();
+    let command = format!("\"{}\" \"%1\"", exe);
+    let icon = format!("\"{}\",0", exe);
+    vec![
+        DefaultAppRegEntry {
+            subkey: r"Software\Classes\AnvilPress.PDF".to_string(),
+            value_name: String::new(),
+            value_data: "AnvilPress PDF Belgesi".to_string(),
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\Classes\AnvilPress.PDF\DefaultIcon".to_string(),
+            value_name: String::new(),
+            value_data: icon,
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\Classes\AnvilPress.PDF\shell\open\command".to_string(),
+            value_name: String::new(),
+            value_data: command,
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\Classes\.pdf\OpenWithProgids".to_string(),
+            value_name: "AnvilPress.PDF".to_string(),
+            value_data: String::new(),
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\AnvilPress\Capabilities".to_string(),
+            value_name: "ApplicationName".to_string(),
+            value_data: "AnvilPress".to_string(),
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\AnvilPress\Capabilities".to_string(),
+            value_name: "ApplicationDescription".to_string(),
+            value_data: "AnvilPress — Yerel PDF Görüntüleyici, Düzenleyici ve Dönüştürücü"
+                .to_string(),
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\AnvilPress\Capabilities\FileAssociations".to_string(),
+            value_name: ".pdf".to_string(),
+            value_data: "AnvilPress.PDF".to_string(),
+        },
+        DefaultAppRegEntry {
+            subkey: r"Software\RegisteredApplications".to_string(),
+            value_name: "AnvilPress".to_string(),
+            value_data: r"Software\AnvilPress\Capabilities".to_string(),
+        },
+    ]
+}
+
+/// AnvilPress'i `HKCU` altına kaydeder ve Windows 10/11 resmi "Varsayılan Uygulamalar" ekranını açar.
+#[cfg(windows)]
+pub fn register_as_default_pdf_app() -> Result<(), String> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::process::CommandExt;
+
+    const HKEY_CURRENT_USER: isize = -2147483647_i32 as isize;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+    const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
+    const SHCNF_IDLIST: u32 = 0x0000;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const std::ffi::c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(
+            w_event_id: i32,
+            u_flags: u32,
+            dw_item1: *const std::ffi::c_void,
+            dw_item2: *const std::ffi::c_void,
+        );
+    }
+
+    let to_wide = |s: &str| -> Vec<u16> {
+        OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    };
+
+    let exe = std::env::current_exe()
+        .map_err(|e| format!("Uygulama yürütülebilir yolu alınamadı: {}", e))?;
+    let entries = default_app_registry_entries(&exe);
+
+    for entry in &entries {
+        let w_sub = to_wide(&entry.subkey);
+        let mut hkey: isize = 0;
+        let rc = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                w_sub.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            return Err(format!(
+                "Kayıt defteri anahtarı oluşturulamadı ({}, kod: {}).",
+                entry.subkey, rc
+            ));
+        }
+        let w_name = if entry.value_name.is_empty() {
+            None
+        } else {
+            Some(to_wide(&entry.value_name))
+        };
+        let name_ptr = w_name
+            .as_ref()
+            .map(|v| v.as_ptr())
+            .unwrap_or(std::ptr::null());
+        let w_data = to_wide(&entry.value_data);
+        let rc_set = unsafe {
+            RegSetValueExW(
+                hkey,
+                name_ptr,
+                0,
+                REG_SZ,
+                w_data.as_ptr() as *const u8,
+                (w_data.len() * 2) as u32,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if rc_set != 0 {
+            return Err(format!(
+                "Kayıt defteri değeri yazılamadı ({}, kod: {}).",
+                entry.subkey, rc_set
+            ));
+        }
+    }
+
+    unsafe {
+        SHChangeNotify(
+            SHCNE_ASSOCCHANGED,
+            SHCNF_IDLIST,
+            std::ptr::null(),
+            std::ptr::null(),
+        );
+    }
+
+    let _ = std::process::Command::new("cmd.exe")
+        .args(["/C", "start", "", "ms-settings:defaultapps"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+
+    Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn register_as_default_pdf_app() -> Result<(), String> {
+    Err("Varsayılan PDF programı kaydı yalnızca Windows'ta desteklenir.".to_string())
+}

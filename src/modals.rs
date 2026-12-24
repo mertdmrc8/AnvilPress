@@ -8,10 +8,13 @@ use egui::{Align2, Color32, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stro
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
-use crate::app::{AnvilPressApp, CommandModal, ToolMode};
+use crate::app::{AnvilPressApp, CommandModal, StampStudioTab, ToolMode};
 use crate::converter::ConversionKind;
 use crate::pdf_engine::{
-    parse_page_range, render_stamp_png, CompressionPreset, FormFieldKind, HeaderFooterPos,
+    add_stamp_png_to_library, default_stamps_dir, format_local_timestamp_tr,
+    format_signed_timestamp_label, load_stamp_png_bytes, parse_page_range,
+    remove_stamp_from_library, render_stamp_png, CompressionPreset, FormFieldKind, HeaderFooterPos,
+    PdfBookmarkItem, StampEntryKind, StampPlacement,
 };
 use crate::print::{dispatch_print_job, PrintRangeMode};
 use crate::theme::{
@@ -19,6 +22,128 @@ use crate::theme::{
     ThemeMode,
 };
 use crate::updater::{self, CURRENT_VERSION};
+
+/// Geri bildirim kategorileri (`FeedbackModal`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FeedbackCategory {
+    #[default]
+    Bug,
+    Feature,
+    Performance,
+    General,
+}
+
+impl FeedbackCategory {
+    pub const ALL: &'static [FeedbackCategory] = &[
+        Self::Bug,
+        Self::Feature,
+        Self::Performance,
+        Self::General,
+    ];
+
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Bug => "Hata Bildir",
+            Self::Feature => "Özellik Önerisi",
+            Self::Performance => "Performans / Çökme",
+            Self::General => "Genel Görüş",
+        }
+    }
+
+    pub fn github_label(self) -> &'static str {
+        match self {
+            Self::Bug => "bug",
+            Self::Feature => "enhancement",
+            Self::Performance => "performance",
+            Self::General => "feedback",
+        }
+    }
+}
+
+/// Geri bildirim raporuna eklenebilen sistem ortam özeti.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FeedbackSystemInfo {
+    pub app_version: String,
+    pub os_info: String,
+    pub theme_label: String,
+    pub ram_mb: f64,
+    pub multisampling: u16,
+}
+
+pub fn percent_encode_uri(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for &b in input.as_bytes() {
+        let is_unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~');
+        if is_unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Test edilebilir saf Markdown geri bildirim raporu üretici.
+pub fn build_feedback_markdown(
+    category: FeedbackCategory,
+    title: &str,
+    description: &str,
+    include_system_info: bool,
+    sys: &FeedbackSystemInfo,
+) -> String {
+    let clean_title = if title.trim().is_empty() {
+        "(Başlık belirtilmedi)"
+    } else {
+        title.trim()
+    };
+    let clean_desc = if description.trim().is_empty() {
+        "(Açıklama girilmedi)"
+    } else {
+        description.trim()
+    };
+    let mut md = format!(
+        "# {}\n\n- **Kategori:** {}\n\n## Açıklama\n\n{}\n",
+        clean_title,
+        category.label_tr(),
+        clean_desc
+    );
+    if include_system_info {
+        md.push_str(&format!(
+            "\n## Sistem Bilgileri\n\n- **Uygulama:** AnvilPress v{}\n- **İşletim Sistemi:** {}\n- **Tema:** {}\n- **Bellek (RAM):** {:.1} MB\n- **GPU Örnekleme:** multisampling={}\n",
+            sys.app_version,
+            sys.os_info,
+            sys.theme_label,
+            sys.ram_mb,
+            sys.multisampling
+        ));
+    }
+    md
+}
+
+/// GitHub Issues yeni sorun bağlantısını (URL kodlanmış title, body, labels) üretir.
+pub fn build_github_issue_url(
+    category: FeedbackCategory,
+    title: &str,
+    description: &str,
+    include_system_info: bool,
+    sys: &FeedbackSystemInfo,
+) -> String {
+    let clean_title = if title.trim().is_empty() {
+        format!("[{}] AnvilPress Geri Bildirim", category.label_tr())
+    } else {
+        title.trim().to_string()
+    };
+    let body = build_feedback_markdown(category, &clean_title, description, include_system_info, sys);
+    format!(
+        "https://github.com/mertdmrc8/AnvilPress/issues/new?title={}&body={}&labels={}",
+        percent_encode_uri(&clean_title),
+        percent_encode_uri(&body),
+        percent_encode_uri(category.github_label())
+    )
+}
 
 pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     if app.signature_modal_open {
@@ -50,6 +175,15 @@ pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
     }
     if app.form_fill_state.open {
         draw_form_fill_modal(app, ctx, pal);
+    }
+    if app.redaction_state.open {
+        draw_redaction_modal(app, ctx, pal);
+    }
+    if app.bookmarks_state.open {
+        draw_bookmarks_modal(app, ctx, pal);
+    }
+    if app.feedback_state.open {
+        draw_feedback_modal(app, ctx, pal);
     }
 }
 
@@ -152,158 +286,768 @@ fn draw_confirm_close_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &
     }
 }
 
+const OFFICE_STAMP_PRESETS: &[(&str, [u8; 3], &str)] = &[
+    ("ONAYLANDI", [22, 163, 74], "Onay mührü (Yeşil)"),
+    ("GİZLİ", [220, 38, 38], "Gizlilik damgası (Kırmızı)"),
+    ("ASLI GİBİDİR", [29, 78, 216], "Resmi onay kaşesi (Lacivert)"),
+    ("TASLAK", [180, 83, 9], "Taslak uyarısı (Kehribar)"),
+];
+
 fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     let mut open = true;
     let mut close_now = false;
-    let mut apply_sig = false;
+    let mut apply_png_direct: Option<Vec<u8>> = None;
+    let mut place_interactive_png: Option<(Vec<u8>, bool)> = None;
+    let mut save_handwritten_to_lib = false;
+    let mut import_png_to_lib = false;
+    let mut delete_lib_id: Option<String> = None;
 
-    egui::Window::new("İmzanızı Çizin")
+    let total_pages = app.ws.page_count().max(1);
+    if app.stamp_studio.target_page >= total_pages {
+        app.stamp_studio.target_page = total_pages.saturating_sub(1);
+    }
+    let live_ts = format_local_timestamp_tr();
+    let live_ts_label = format_signed_timestamp_label(&live_ts);
+
+    egui::Window::new("İmza & Kaşe Kitaplığı")
         .open(&mut open)
         .collapsible(false)
-        .resizable(false)
+        .resizable(true)
+        .default_size([590.0, 560.0])
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_width(520.0);
-            ui.label(
-                egui::RichText::new("Fare veya kalem ile imzanızı çizin; ardından sayfada yerleştirmek istediğiniz noktaya sürükleyin.")
-                    .font(regular_font(11.2))
-                    .color(pal.text_muted),
-            );
-            ui.add_space(8.0);
+            ui.set_min_width(540.0);
 
+            // Üst sekme çubuğu
             ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("Mürekkep:").font(bold_font(11.0)));
-                for (name, rgb) in [
-                    ("Siyah", [15u8, 23, 42]),
-                    ("Lacivert", [20, 48, 138]),
-                    ("Kırmızı", [185, 28, 28]),
+                for (tab, label) in [
+                    (StampStudioTab::DrawSignature, "El Yazısı İmza"),
+                    (StampStudioTab::Library, "Kitaplığım & PNG İçe Aktar"),
+                    (StampStudioTab::OfficeStamps, "Hazır Ofis Kaşeleri"),
                 ] {
-                    let selected = app.sig_color == rgb;
-                    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
-                    let (r, resp) = ui.allocate_exact_size(Vec2::new(66.0, 24.0), Sense::click());
-                    if resp.hovered() {
+                    let active = app.stamp_studio.tab == tab;
+                    let r = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(label)
+                                .font(if active {
+                                    bold_font(11.3)
+                                } else {
+                                    regular_font(11.2)
+                                })
+                                .color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    pal.text_primary
+                                }),
+                        )
+                        .fill(if active { pal.accent } else { pal.input_bg })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent_bright } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .min_size(Vec2::new(130.0, 28.0)),
+                    );
+                    if r.hovered() {
                         ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
-                    ui.painter().rect_filled(
-                        r,
-                        CornerRadius::same(6),
-                        if selected { pal.btn_active_bg } else { pal.input_bg },
-                    );
-                    ui.painter().rect_stroke(
-                        r,
-                        CornerRadius::same(6),
-                        Stroke::new(
-                            if selected { 1.5_f32 } else { 1.0_f32 },
-                            if selected { pal.accent_bright } else { pal.border },
-                        ),
-                        egui::StrokeKind::Inside,
-                    );
-                    ui.painter()
-                        .circle_filled(Pos2::new(r.min.x + 11.0, r.center().y), 4.5, col);
-                    ui.painter().text(
-                        Pos2::new(r.min.x + 20.0, r.center().y),
-                        Align2::LEFT_CENTER,
-                        name,
-                        regular_font(10.5),
-                        pal.text_primary,
-                    );
-                    if resp.clicked() {
-                        app.sig_color = rgb;
+                    if r.clicked() {
+                        app.stamp_studio.tab = tab;
+                        app.stamp_studio.error = None;
                     }
                 }
-                ui.add_space(10.0);
-                ui.label(egui::RichText::new("Kalınlık:").font(bold_font(11.0)));
-                ui.add(egui::Slider::new(&mut app.sig_width, 1.5..=6.0).show_value(false));
             });
             ui.add_space(8.0);
 
-            let pad_size = Vec2::new(504.0, 176.0);
-            let (pad_rect, pad_resp) = ui.allocate_exact_size(pad_size, Sense::drag());
-            if pad_resp.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+            if let Some(ref err) = app.stamp_studio.error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular_font(10.8))
+                        .color(pal.danger),
+                );
+                ui.add_space(4.0);
             }
-            ui.painter()
-                .rect_filled(pad_rect, CornerRadius::same(8), Color32::WHITE);
-            ui.painter().rect_stroke(
-                pad_rect,
-                CornerRadius::same(8),
-                Stroke::new(1.0_f32, pal.border),
-                egui::StrokeKind::Inside,
-            );
-            let guide_y = pad_rect.max.y - 36.0;
-            ui.painter().line_segment(
-                [
-                    Pos2::new(pad_rect.min.x + 24.0, guide_y),
-                    Pos2::new(pad_rect.max.x - 24.0, guide_y),
-                ],
-                Stroke::new(1.0_f32, Color32::from_rgb(220, 226, 236)),
-            );
 
-            if pad_resp.drag_started() {
-                app.sig_strokes.push(Vec::new());
-            }
-            if pad_resp.dragged() {
-                if let Some(pos) = pad_resp.interact_pointer_pos() {
-                    let nx = ((pos.x - pad_rect.min.x) / pad_rect.width()).clamp(0.0, 1.0);
-                    let ny = ((pos.y - pad_rect.min.y) / pad_rect.height()).clamp(0.0, 1.0);
-                    if let Some(last) = app.sig_strokes.last_mut() {
-                        last.push([nx, ny]);
+            let mut can_apply = false;
+
+            match app.stamp_studio.tab {
+                StampStudioTab::DrawSignature => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Fare veya kalem ile imzanızı çizin; şeffaf PNG olarak kitaplığınıza kaydedin veya doğrudan sayfaya uygulayın.",
+                        )
+                        .font(regular_font(11.0))
+                        .color(pal.text_muted),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Mürekkep:").font(bold_font(11.0)));
+                        for (name, rgb) in [
+                            ("Siyah", [15u8, 23, 42]),
+                            ("Lacivert", [20, 48, 138]),
+                            ("Kırmızı", [185, 28, 28]),
+                        ] {
+                            let selected = app.sig_color == rgb;
+                            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(68.0, 24.0), Sense::click());
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            ui.painter().rect_filled(
+                                r,
+                                CornerRadius::same(6),
+                                if selected {
+                                    pal.btn_active_bg
+                                } else {
+                                    pal.input_bg
+                                },
+                            );
+                            ui.painter().rect_stroke(
+                                r,
+                                CornerRadius::same(6),
+                                Stroke::new(
+                                    if selected { 1.5_f32 } else { 1.0_f32 },
+                                    if selected {
+                                        pal.accent_bright
+                                    } else {
+                                        pal.border
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().circle_filled(
+                                Pos2::new(r.min.x + 11.0, r.center().y),
+                                4.5,
+                                col,
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.min.x + 20.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                name,
+                                regular_font(10.5),
+                                pal.text_primary,
+                            );
+                            if resp.clicked() {
+                                app.sig_color = rgb;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new("Kalınlık:").font(bold_font(11.0)));
+                        ui.add(egui::Slider::new(&mut app.sig_width, 1.5..=6.0).show_value(false));
+                    });
+                    ui.add_space(6.0);
+
+                    let pad_w = ui.available_width().clamp(420.0, 560.0);
+                    let pad_size = Vec2::new(pad_w, 162.0);
+                    let (pad_rect, pad_resp) = ui.allocate_exact_size(pad_size, Sense::drag());
+                    if pad_resp.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                    }
+                    ui.painter()
+                        .rect_filled(pad_rect, CornerRadius::same(8), Color32::WHITE);
+                    ui.painter().rect_stroke(
+                        pad_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, pal.border),
+                        egui::StrokeKind::Inside,
+                    );
+                    let guide_y = pad_rect.max.y - 32.0;
+                    ui.painter().line_segment(
+                        [
+                            Pos2::new(pad_rect.min.x + 24.0, guide_y),
+                            Pos2::new(pad_rect.max.x - 24.0, guide_y),
+                        ],
+                        Stroke::new(1.0_f32, Color32::from_rgb(220, 226, 236)),
+                    );
+
+                    if pad_resp.drag_started() {
+                        app.sig_strokes.push(Vec::new());
+                    }
+                    if pad_resp.dragged() {
+                        if let Some(pos) = pad_resp.interact_pointer_pos() {
+                            let nx = ((pos.x - pad_rect.min.x) / pad_rect.width()).clamp(0.0, 1.0);
+                            let ny = ((pos.y - pad_rect.min.y) / pad_rect.height()).clamp(0.0, 1.0);
+                            if let Some(last) = app.sig_strokes.last_mut() {
+                                last.push([nx, ny]);
+                            }
+                        }
+                    }
+
+                    let ink_col =
+                        Color32::from_rgb(app.sig_color[0], app.sig_color[1], app.sig_color[2]);
+                    let stroke = Stroke::new(app.sig_width, ink_col);
+                    for path in &app.sig_strokes {
+                        let pts: Vec<Pos2> = path
+                            .iter()
+                            .map(|p| {
+                                Pos2::new(
+                                    pad_rect.min.x + p[0] * pad_rect.width(),
+                                    pad_rect.min.y + p[1] * pad_rect.height(),
+                                )
+                            })
+                            .collect();
+                        for w in pts.windows(2) {
+                            ui.painter().line_segment([w[0], w[1]], stroke);
+                        }
+                        if pts.len() == 1 {
+                            ui.painter()
+                                .circle_filled(pts[0], app.sig_width * 0.5, ink_col);
+                        }
+                    }
+
+                    ui.add_space(6.0);
+                    let has_ink = app.sig_strokes.iter().any(|s| !s.is_empty());
+                    can_apply = has_ink;
+                    ui.horizontal(|ui| {
+                        if fluent_secondary_btn(ui, pal, "Temizle", 82.0).clicked() {
+                            app.sig_strokes.clear();
+                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("Ad:").font(bold_font(10.8)));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.stamp_studio.sig_name_buf)
+                                .desired_width(150.0)
+                                .hint_text("ör. Resmi İmzam"),
+                        );
+                        ui.add_enabled_ui(has_ink, |ui| {
+                            if fluent_secondary_btn(ui, pal, "Kitaplığa Kaydet", 132.0).clicked() {
+                                save_handwritten_to_lib = true;
+                            }
+                        });
+                    });
+                }
+                StampStudioTab::Library => {
+                    ui.horizontal(|ui| {
+                        if fluent_primary_btn(
+                            ui,
+                            pal.accent,
+                            "PNG İmza / Şirket Kaşesi İçe Aktar...",
+                            240.0,
+                        )
+                        .clicked()
+                        {
+                            import_png_to_lib = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} kayıtlı öğe",
+                                app.stamp_studio.library.len()
+                            ))
+                            .font(regular_font(10.8))
+                            .color(pal.text_muted),
+                        );
+                    });
+                    ui.add_space(8.0);
+
+                    if app.stamp_studio.library.is_empty() {
+                        Frame::new()
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(Margin::same(14))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width() - 4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Henüz kayıtlı imza veya şirket kaşesi yok. El yazısı sekmesinden çizip 'Kitaplığa Kaydet' diyebilir veya şeffaf bir PNG kaşe dosyası içe aktarabilirsiniz.",
+                                        )
+                                        .font(regular_font(11.0))
+                                        .color(pal.text_muted),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                    } else {
+                        let stamps_dir = default_stamps_dir();
+                        let entries = app.stamp_studio.library.clone();
+                        egui::ScrollArea::vertical()
+                            .id_salt("ap_stamp_lib_scroll")
+                            .max_height(195.0)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                for entry in &entries {
+                                    let is_sel = app
+                                        .stamp_studio
+                                        .selected_entry_id
+                                        .as_deref()
+                                        == Some(entry.id.as_str());
+                                    // Önizleme dokusu yükle (önbellekli)
+                                    if !app.stamp_studio.thumb_cache.contains_key(&entry.id) {
+                                        if let Ok(bytes) = load_stamp_png_bytes(&stamps_dir, entry) {
+                                            if let Ok(img) = image::load_from_memory(&bytes) {
+                                                let rgba = img.to_rgba8();
+                                                let (w, h) = rgba.dimensions();
+                                                let ci = egui::ColorImage::from_rgba_unmultiplied(
+                                                    [w as usize, h as usize],
+                                                    &rgba,
+                                                );
+                                                let tex = ctx.load_texture(
+                                                    format!("ap_st_{}", entry.id),
+                                                    ci,
+                                                    egui::TextureOptions::LINEAR,
+                                                );
+                                                app.stamp_studio
+                                                    .thumb_cache
+                                                    .insert(entry.id.clone(), tex);
+                                            }
+                                        }
+                                    }
+
+                                    Frame::new()
+                                        .fill(if is_sel {
+                                            pal.btn_active_bg
+                                        } else {
+                                            pal.input_bg
+                                        })
+                                        .stroke(Stroke::new(
+                                            if is_sel { 1.5_f32 } else { 1.0_f32 },
+                                            if is_sel {
+                                                pal.accent_bright
+                                            } else {
+                                                pal.border
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_min_width(ui.available_width() - 4.0);
+                                            ui.horizontal(|ui| {
+                                                let (prev_r, prev_resp) = ui.allocate_exact_size(
+                                                    Vec2::new(88.0, 38.0),
+                                                    Sense::click(),
+                                                );
+                                                if prev_resp.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                ui.painter().rect_filled(
+                                                    prev_r,
+                                                    CornerRadius::same(4),
+                                                    Color32::WHITE,
+                                                );
+                                                if let Some(tex) =
+                                                    app.stamp_studio.thumb_cache.get(&entry.id)
+                                                {
+                                                    let sz = tex.size_vec2();
+                                                    let sc = ((prev_r.width() - 4.0)
+                                                        / sz.x.max(1.0))
+                                                    .min(
+                                                        (prev_r.height() - 4.0) / sz.y.max(1.0),
+                                                    );
+                                                    let dr = Rect::from_center_size(
+                                                        prev_r.center(),
+                                                        sz * sc,
+                                                    );
+                                                    ui.painter().image(
+                                                        tex.id(),
+                                                        dr,
+                                                        Rect::from_min_max(
+                                                            Pos2::ZERO,
+                                                            Pos2::new(1.0, 1.0),
+                                                        ),
+                                                        Color32::WHITE,
+                                                    );
+                                                }
+                                                if prev_resp.clicked() {
+                                                    app.stamp_studio.selected_entry_id =
+                                                        Some(entry.id.clone());
+                                                }
+
+                                                ui.vertical(|ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(&entry.name)
+                                                            .font(bold_font(11.3))
+                                                            .color(pal.text_primary),
+                                                    );
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "{} • {}",
+                                                            entry.kind.label_tr(),
+                                                            entry.created_at
+                                                        ))
+                                                        .font(regular_font(9.8))
+                                                        .color(pal.text_muted),
+                                                    );
+                                                });
+
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if fluent_secondary_btn(ui, pal, "Sil", 44.0)
+                                                            .clicked()
+                                                        {
+                                                            delete_lib_id = Some(entry.id.clone());
+                                                        }
+                                                        let sel_lbl =
+                                                            if is_sel { "Seçili" } else { "Seç" };
+                                                        if fluent_secondary_btn(
+                                                            ui, pal, sel_lbl, 56.0,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            app.stamp_studio.selected_entry_id =
+                                                                Some(entry.id.clone());
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        });
+                                    ui.add_space(5.0);
+                                }
+                            });
+                        can_apply = app.stamp_studio.selected_entry_id.is_some();
                     }
                 }
+                StampStudioTab::OfficeStamps => {
+                    ui.label(
+                        egui::RichText::new(
+                            "Hazır vektörel ofis kaşelerinden birini seçin veya kendi özel kaşe metninizi yazın.",
+                        )
+                        .font(regular_font(11.0))
+                        .color(pal.text_muted),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal_wrapped(|ui| {
+                        for (idx, &(lbl, rgb, tip)) in OFFICE_STAMP_PRESETS.iter().enumerate() {
+                            let active = app.stamp_studio.office_preset == idx
+                                && app.stamp_studio.custom_stamp_label.trim().is_empty();
+                            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let r = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(lbl)
+                                            .font(bold_font(11.5))
+                                            .color(col),
+                                    )
+                                    .fill(if active {
+                                        pal.btn_active_bg
+                                    } else {
+                                        pal.input_bg
+                                    })
+                                    .stroke(Stroke::new(
+                                        if active { 2.0_f32 } else { 1.2_f32 },
+                                        col,
+                                    ))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(124.0, 38.0)),
+                                )
+                                .on_hover_text(tip);
+                            if r.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if r.clicked() {
+                                app.stamp_studio.office_preset = idx;
+                                app.stamp_studio.custom_stamp_label.clear();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Özel kaşe metni:").font(bold_font(10.8)));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.stamp_studio.custom_stamp_label)
+                                .desired_width(220.0)
+                                .hint_text("Boş bırakılırsa seçili kaşe kullanılır"),
+                        );
+                    });
+
+                    let &(preset_lbl, preset_rgb, _) = OFFICE_STAMP_PRESETS
+                        .get(app.stamp_studio.office_preset)
+                        .unwrap_or(&OFFICE_STAMP_PRESETS[0]);
+                    let eff_label = if app.stamp_studio.custom_stamp_label.trim().is_empty() {
+                        preset_lbl
+                    } else {
+                        app.stamp_studio.custom_stamp_label.trim()
+                    };
+                    let col = Color32::from_rgb(preset_rgb[0], preset_rgb[1], preset_rgb[2]);
+                    ui.add_space(6.0);
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(2.0_f32, col))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(16, 10))
+                        .show(ui, |ui| {
+                            ui.set_min_width(240.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    egui::RichText::new(eff_label.to_uppercase())
+                                        .font(bold_font(16.0))
+                                        .color(col),
+                                );
+                                if app.stamp_studio.add_timestamp {
+                                    ui.label(
+                                        egui::RichText::new(&live_ts_label)
+                                            .font(regular_font(10.2))
+                                            .color(col),
+                                    );
+                                }
+                            });
+                        });
+                    can_apply = true;
+                }
             }
 
-            let ink_col = Color32::from_rgb(app.sig_color[0], app.sig_color[1], app.sig_color[2]);
-            let stroke = Stroke::new(app.sig_width, ink_col);
-            for path in &app.sig_strokes {
-                let pts: Vec<Pos2> = path
-                    .iter()
-                    .map(|p| {
-                        Pos2::new(
-                            pad_rect.min.x + p[0] * pad_rect.width(),
-                            pad_rect.min.y + p[1] * pad_rect.height(),
-                        )
-                    })
-                    .collect();
-                for w in pts.windows(2) {
-                    ui.painter().line_segment([w[0], w[1]], stroke);
-                }
-                if pts.len() == 1 {
-                    ui.painter().circle_filled(pts[0], app.sig_width * 0.5, ink_col);
-                }
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Tarih/Saat damgası + Konum + Ölçek ayarları
+            let ts_cb = ui.checkbox(
+                &mut app.stamp_studio.add_timestamp,
+                format!("Tarih/Saat Damgası Ekle ({})", live_ts_label),
+            );
+            if ts_cb.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("Konum:").font(bold_font(10.8)));
+                let presets = [
+                    StampPlacement::BottomRight,
+                    StampPlacement::BottomLeft,
+                    StampPlacement::BottomCenter,
+                    StampPlacement::TopRight,
+                    StampPlacement::Custom {
+                        x: app.stamp_studio.custom_x,
+                        y: app.stamp_studio.custom_y,
+                    },
+                ];
+                for p in presets {
+                    let is_active = std::mem::discriminant(&app.stamp_studio.placement)
+                        == std::mem::discriminant(&p);
+                    let r = ui.selectable_label(is_active, p.label_tr());
+                    if r.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        app.stamp_studio.placement = p;
+                    }
+                }
+            });
+
+            if matches!(app.stamp_studio.placement, StampPlacement::Custom { .. }) {
+                ui.horizontal(|ui| {
+                    ui.label("X (%):");
+                    let mut xp = app.stamp_studio.custom_x * 100.0;
+                    if ui
+                        .add(egui::Slider::new(&mut xp, 2.0..=85.0).max_decimals(0))
+                        .changed()
+                    {
+                        app.stamp_studio.custom_x = xp / 100.0;
+                    }
+                    ui.label("Y (%):");
+                    let mut yp = app.stamp_studio.custom_y * 100.0;
+                    if ui
+                        .add(egui::Slider::new(&mut yp, 2.0..=88.0).max_decimals(0))
+                        .changed()
+                    {
+                        app.stamp_studio.custom_y = yp / 100.0;
+                    }
+                    app.stamp_studio.placement = StampPlacement::Custom {
+                        x: app.stamp_studio.custom_x,
+                        y: app.stamp_studio.custom_y,
+                    };
+                });
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Ölçek:").font(bold_font(10.8)));
+                let mut pct = app.stamp_studio.scale * 100.0;
+                if ui
+                    .add(
+                        egui::Slider::new(&mut pct, 12.0..=55.0)
+                            .suffix("%")
+                            .max_decimals(0),
+                    )
+                    .changed()
+                {
+                    app.stamp_studio.scale = pct / 100.0;
+                }
+                ui.add_space(10.0);
+                ui.label(egui::RichText::new("Sayfa:").font(bold_font(10.8)));
+                let mut p1 = app.stamp_studio.target_page + 1;
+                if ui
+                    .add(egui::DragValue::new(&mut p1).range(1..=total_pages))
+                    .changed()
+                {
+                    app.stamp_studio.target_page = p1.saturating_sub(1);
+                }
+            });
 
             ui.add_space(10.0);
-            let has_ink = app.sig_strokes.iter().any(|s| !s.is_empty());
+            let doc_ready = app.ws.is_open() && can_apply;
             ui.horizontal(|ui| {
-                if fluent_secondary_btn(ui, pal, "Temizle", 88.0).clicked() {
-                    app.sig_strokes.clear();
-                }
-                ui.add_space(6.0);
-                if fluent_secondary_btn(ui, pal, "Vazgeç", 84.0).clicked() {
-                    close_now = true;
-                }
-                ui.add_space(6.0);
-                ui.add_enabled_ui(has_ink, |ui| {
-                    if fluent_primary_btn(ui, pal.accent, "İmzayı Kullan", 122.0).clicked() {
-                        apply_sig = true;
+                ui.add_enabled_ui(doc_ready, |ui| {
+                    if fluent_primary_btn(ui, pal.accent, "Sayfaya Uygula", 136.0).clicked() {
+                        let resolved = resolve_current_stamp_png(app, &live_ts);
+                        match resolved {
+                            Ok(png) => apply_png_direct = Some(png),
+                            Err(e) => app.stamp_studio.error = Some(e),
+                        }
+                    }
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(ui, pal, "Sürükleyerek Yerleştir", 152.0).clicked() {
+                        let is_sig = app.stamp_studio.tab == StampStudioTab::DrawSignature;
+                        match resolve_current_stamp_png(app, &live_ts) {
+                            Ok(png) => place_interactive_png = Some((png, is_sig)),
+                            Err(e) => app.stamp_studio.error = Some(e),
+                        }
                     }
                 });
+                ui.add_space(4.0);
+                if fluent_secondary_btn(ui, pal, "Kapat", 74.0).clicked() {
+                    close_now = true;
+                }
             });
         });
 
-    if apply_sig {
-        if let Ok(png) = rasterize_signature_png(&app.sig_strokes, app.sig_color, app.sig_width) {
-            app.set_pending_image_bytes(ctx, png, true, [0.62, 0.76, 0.88, 0.86]);
-            app.status_msg = Some((
-                "İmza hazır — sayfada sürükleyip boyutlandırın, yerleştirmek için Enter'a basın."
-                    .into(),
-                false,
-            ));
+    if save_handwritten_to_lib {
+        match rasterize_signature_png(&app.sig_strokes, app.sig_color, app.sig_width) {
+            Ok(png) => {
+                let dir = default_stamps_dir();
+                match add_stamp_png_to_library(
+                    &dir,
+                    &app.stamp_studio.sig_name_buf,
+                    StampEntryKind::HandwrittenSignature,
+                    &png,
+                ) {
+                    Ok(entry) => {
+                        app.refresh_stamp_library();
+                        app.stamp_studio.selected_entry_id = Some(entry.id);
+                        app.stamp_studio.error = None;
+                        app.status_msg = Some((
+                            format!("'{}' imza kitaplığına kaydedildi.", entry.name),
+                            false,
+                        ));
+                    }
+                    Err(e) => app.stamp_studio.error = Some(e),
+                }
+            }
+            Err(e) => app.stamp_studio.error = Some(e),
         }
+    }
+
+    if import_png_to_lib {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("PNG İmza veya Şirket Kaşesi Seçin")
+            .add_filter("PNG Görseli (*.png)", &["png"])
+            .pick_file()
+        {
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let name = path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("İçe Aktarılan Kaşe");
+                    let dir = default_stamps_dir();
+                    match add_stamp_png_to_library(
+                        &dir,
+                        name,
+                        StampEntryKind::ImportedImage,
+                        &bytes,
+                    ) {
+                        Ok(entry) => {
+                            app.refresh_stamp_library();
+                            app.stamp_studio.selected_entry_id = Some(entry.id);
+                            app.stamp_studio.error = None;
+                            app.status_msg = Some((
+                                format!("'{}' kitaplığa eklendi.", entry.name),
+                                false,
+                            ));
+                        }
+                        Err(e) => app.stamp_studio.error = Some(e),
+                    }
+                }
+                Err(e) => app.stamp_studio.error = Some(format!("Dosya okunamadı: {}", e)),
+            }
+        }
+    }
+
+    if let Some(del_id) = delete_lib_id {
+        let dir = default_stamps_dir();
+        if let Err(e) = remove_stamp_from_library(&dir, &del_id) {
+            app.stamp_studio.error = Some(e);
+        } else {
+            if app.stamp_studio.selected_entry_id.as_deref() == Some(del_id.as_str()) {
+                app.stamp_studio.selected_entry_id = None;
+            }
+            app.refresh_stamp_library();
+        }
+    }
+
+    if let Some(png) = apply_png_direct {
+        let ts_opt = if app.stamp_studio.add_timestamp {
+            Some(live_ts_label.as_str())
+        } else {
+            None
+        };
+        let target_page = app.stamp_studio.target_page;
+        let placement = app.stamp_studio.placement;
+        let scale = app.stamp_studio.scale;
+        match app.apply_stamp_png_to_page(target_page, &png, placement, scale, ts_opt) {
+            Ok(()) => close_now = true,
+            Err(e) => app.stamp_studio.error = Some(e),
+        }
+    } else if let Some((png, is_sig)) = place_interactive_png {
+        app.set_pending_image_bytes(ctx, png, is_sig, [0.58, 0.74, 0.88, 0.86]);
+        app.status_msg = Some((
+            "İmza/kaşe hazır — sayfada sürükleyip boyutlandırın, yerleştirmek için Enter'a basın."
+                .into(),
+            false,
+        ));
         close_now = true;
     }
+
     if !open || close_now {
         app.signature_modal_open = false;
+    }
+}
+
+fn resolve_current_stamp_png(app: &AnvilPressApp, live_ts: &str) -> Result<Vec<u8>, String> {
+    match app.stamp_studio.tab {
+        StampStudioTab::DrawSignature => {
+            rasterize_signature_png(&app.sig_strokes, app.sig_color, app.sig_width)
+        }
+        StampStudioTab::Library => {
+            let sel_id = app
+                .stamp_studio
+                .selected_entry_id
+                .as_deref()
+                .ok_or_else(|| "Lütfen kitaplıktan bir imza veya kaşe seçin.".to_string())?;
+            let entry = app
+                .stamp_studio
+                .library
+                .iter()
+                .find(|e| e.id == sel_id)
+                .ok_or_else(|| "Seçili kitaplık öğesi bulunamadı.".to_string())?;
+            load_stamp_png_bytes(&default_stamps_dir(), entry)
+        }
+        StampStudioTab::OfficeStamps => {
+            let &(preset_lbl, preset_rgb, _) = OFFICE_STAMP_PRESETS
+                .get(app.stamp_studio.office_preset)
+                .unwrap_or(&OFFICE_STAMP_PRESETS[0]);
+            let eff_label = if app.stamp_studio.custom_stamp_label.trim().is_empty() {
+                preset_lbl
+            } else {
+                app.stamp_studio.custom_stamp_label.trim()
+            };
+            let sub = if app.stamp_studio.add_timestamp {
+                live_ts
+            } else {
+                ""
+            };
+            render_stamp_png(eff_label, preset_rgb, sub)
+        }
     }
 }
 
@@ -842,16 +1586,79 @@ fn draw_settings_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
 
             ui.add_space(10.0);
             ui.separator();
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Varsayılan PDF Programı")
+                    .font(bold_font(12.2))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(4.0);
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width() - 4.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(
+                                "AnvilPress'i kullanıcı hesabınız için (.pdf) kayıtlı uygulamalar listesine ekler ve Windows Varsayılan Uygulamalar ekranını açar.",
+                            )
+                            .font(regular_font(10.5))
+                            .color(pal.text_muted),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                    if fluent_primary_btn(
+                        ui,
+                        pal.accent,
+                        "AnvilPress'i Varsayılan PDF Görüntüleyici Yap",
+                        286.0,
+                    )
+                    .clicked()
+                    {
+                        match crate::settings::register_as_default_pdf_app() {
+                            Ok(()) => {
+                                let msg = "AnvilPress kaydedildi — açılan Windows Varsayılan Uygulamalar penceresinde .pdf için AnvilPress'i seçin.".to_string();
+                                app.default_app_status = Some((msg.clone(), false));
+                                app.status_msg = Some((msg, false));
+                            }
+                            Err(err) => {
+                                app.default_app_status = Some((err.clone(), true));
+                                app.status_msg = Some((err, true));
+                            }
+                        }
+                    }
+                    if let Some((ref msg, is_err)) = app.default_app_status {
+                        ui.add_space(5.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(msg)
+                                    .font(regular_font(10.3))
+                                    .color(if is_err { pal.danger } else { pal.success }),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+
+            ui.add_space(10.0);
+            ui.separator();
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(format!("AnvilPress v{}", CURRENT_VERSION))
                         .font(bold_font(12.0))
                         .color(pal.accent_bright),
                 );
-                ui.add_space(8.0);
-                if fluent_secondary_btn(ui, pal, "Güncellemeleri Denetle", 156.0).clicked() {
+                ui.add_space(6.0);
+                if fluent_secondary_btn(ui, pal, "Güncellemeleri Denetle", 148.0).clicked() {
                     app.trigger_update_check(ctx);
+                }
+                if fluent_secondary_btn(ui, pal, "Sorun Bildir", 96.0).clicked() {
+                    app.open_feedback_modal();
                 }
                 if let Some(ref rel) = app.available_update.clone() {
                     if let Some(ref dl) = rel.download_url {
@@ -903,7 +1710,6 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         }
         CommandModal::StickyNote { .. } => "Sayfa Notu Ekle",
         CommandModal::EditImage { .. } => "Görseli Düzenle",
-        CommandModal::Stamp { .. } => "Damga Ekle",
         CommandModal::Watermark { .. } => "Filigran (Watermark) Ekle",
         CommandModal::PageNumbers { .. } => "Sayfa Numarası / Üst-Alt Bilgi",
         CommandModal::DocProperties { .. } => "Belge Özellikleri (Ctrl+D)",
@@ -1354,81 +2160,6 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     }
                                     Err(e) => app.modal_error = Some(e),
                                 }
-                            }
-                        }
-                    });
-                }
-                CommandModal::Stamp {
-                    label,
-                    subtext,
-                    color,
-                } => {
-                    ui.label("Hazır damga seçin veya kendi metninizi yazın:");
-                    ui.add_space(6.0);
-                    ui.horizontal_wrapped(|ui| {
-                        for (preset_txt, col) in [
-                            ("ONAYLANDI", [22u8, 163, 74]),
-                            ("TASLAK", [37, 99, 235]),
-                            ("GİZLİ", [220, 38, 38]),
-                            ("İNCELENDİ", [124, 58, 237]),
-                            ("ACİL", [217, 119, 6]),
-                            ("KOPYA", [71, 85, 105]),
-                        ] {
-                            let selected = label.eq_ignore_ascii_case(preset_txt);
-                            let btn = egui::Button::new(
-                                egui::RichText::new(preset_txt)
-                                    .font(bold_font(10.5))
-                                    .color(if selected { Color32::WHITE } else { pal.text_primary }),
-                            )
-                            .fill(if selected {
-                                Color32::from_rgb(col[0], col[1], col[2])
-                            } else {
-                                pal.input_bg
-                            })
-                            .stroke(Stroke::new(
-                                1.2_f32,
-                                Color32::from_rgb(col[0], col[1], col[2]),
-                            ))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui.add(btn).clicked() {
-                                *label = preset_txt.to_string();
-                                *color = col;
-                            }
-                        }
-                    });
-                    ui.add_space(8.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Damga metni:");
-                        ui.add(egui::TextEdit::singleline(label).desired_width(220.0));
-                    });
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Alt yazı / Tarih:");
-                        ui.add(
-                            egui::TextEdit::singleline(subtext)
-                                .desired_width(205.0)
-                                .hint_text("ör. 23.12.2026 (isteğe bağlı)"),
-                        );
-                    });
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
-                            close_now = true;
-                        }
-                        if fluent_primary_btn(ui, pal.accent, "Sayfaya Yerleştir", 136.0).clicked()
-                        {
-                            match render_stamp_png(label, *color, subtext) {
-                                Ok(png) => {
-                                    app.set_pending_image_bytes(
-                                        ctx,
-                                        png,
-                                        false,
-                                        [0.25, 0.25, 0.70, 0.40],
-                                    );
-                                    app.modal_error = None;
-                                    close_now = true;
-                                }
-                                Err(e) => app.modal_error = Some(e),
                             }
                         }
                     });
@@ -2432,5 +3163,756 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
 
     if !open || close_now {
         app.form_fill_state.open = false;
+    }
+}
+
+/// Hassas Veri Kalıcı Karartma (True Redaction) penceresi (v1.6.0).
+fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut enter_canvas_drag = false;
+    let mut do_apply_memory = false;
+    let mut do_apply_and_save = false;
+    let mut remove_rect_idx: Option<usize> = None;
+
+    egui::Window::new("Kalıcı Karartma (True Redaction)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([510.0, 500.0])
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(460.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Seçilen kutular, T.C. Kimlik, IBAN ve hassas kelimeler PDF içerik akışından kalıcı olarak silinir ve üzeri opak siyah bloklarla kapatılır.",
+                    )
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            if let Some(ref err) = app.redaction_state.error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular_font(10.8))
+                        .color(pal.danger),
+                );
+                ui.add_space(4.0);
+            }
+
+            // 1) Tuvalde karartma kutusu seçimi
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width() - 4.0);
+                    ui.horizontal(|ui| {
+                        paint_badge(
+                            ui,
+                            &format!("{} kutu seçildi", app.redaction_state.rects.len()),
+                            if app.redaction_state.rects.is_empty() {
+                                pal.card_bg
+                            } else {
+                                Color32::from_rgb(127, 29, 29)
+                            },
+                            if app.redaction_state.rects.is_empty() {
+                                pal.text_muted
+                            } else {
+                                Color32::from_rgb(254, 202, 202)
+                            },
+                        );
+                        if fluent_secondary_btn(ui, pal, "Tuvalde Alan Seç (Sürükle)", 182.0)
+                            .clicked()
+                        {
+                            enter_canvas_drag = true;
+                        }
+                        if !app.redaction_state.rects.is_empty()
+                            && fluent_secondary_btn(ui, pal, "Temizle", 68.0).clicked()
+                        {
+                            app.redaction_state.rects.clear();
+                        }
+                    });
+                    if !app.redaction_state.rects.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ap_redact_rects_scroll")
+                            .max_height(88.0)
+                            .show(ui, |ui| {
+                                for (i, r) in app.redaction_state.rects.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "#{}: Sayfa {}  ({:.0}%, {:.0}% → {:.0}%, {:.0}%)",
+                                                i + 1,
+                                                r.page_index + 1,
+                                                r.norm_rect[0] * 100.0,
+                                                r.norm_rect[1] * 100.0,
+                                                r.norm_rect[2] * 100.0,
+                                                r.norm_rect[3] * 100.0,
+                                            ))
+                                            .font(regular_font(10.5))
+                                            .color(pal.text_primary),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let rb = ui.small_button("Kaldır");
+                                                if rb.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if rb.clicked() {
+                                                    remove_rect_idx = Some(i);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
+
+            ui.add_space(8.0);
+
+            // 2) Otomatik KVKK / Hassas Veri Tarama Seçenekleri
+            ui.label(
+                egui::RichText::new("Otomatik Hassas Veri Algılama")
+                    .font(bold_font(11.3))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(4.0);
+            let cb_tc = ui.checkbox(
+                &mut app.redaction_state.redact_tc,
+                "TC Kimlik No Otomatik Karart (11 haneli)",
+            );
+            if cb_tc.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let cb_iban = ui.checkbox(
+                &mut app.redaction_state.redact_iban,
+                "IBAN Otomatik Karart (TR + 24 rakam, boşluklu/bitişik)",
+            );
+            if cb_iban.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let cb_meta = ui.checkbox(
+                &mut app.redaction_state.scrub_metadata,
+                "Belge Üst Verisini Temizle (/Info Yazar, Konu, Anahtar Kelimeler)",
+            );
+            if cb_meta.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Özel Hassas Kelimeler / İfadeler (her satıra veya virgülle ayırarak):")
+                    .font(bold_font(11.0))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(3.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut app.redaction_state.custom_words_text)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("ör. Gizli Proje Adı, 0532 000 00 00, Kişi Adı"),
+            );
+
+            if let Some(ref rep) = app.redaction_state.last_report {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Son işlem: {} sayfa, {} metin bloğu silindi, {} siyah kutu çizildi.",
+                        rep.pages_modified, rep.text_ops_removed, rep.rects_drawn
+                    ))
+                    .font(regular_font(10.5))
+                    .color(pal.success),
+                );
+            }
+
+            ui.add_space(10.0);
+            let can_run = app.ws.is_open();
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(can_run, |ui| {
+                    if fluent_primary_btn(ui, pal.danger, "Kalıcı Karart ve Kaydet", 172.0)
+                        .clicked()
+                    {
+                        do_apply_and_save = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(ui, pal, "Belgeye Uygula", 118.0).clicked() {
+                        do_apply_memory = true;
+                    }
+                });
+                ui.add_space(4.0);
+                if fluent_secondary_btn(ui, pal, "Kapat", 74.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if let Some(idx) = remove_rect_idx {
+        if idx < app.redaction_state.rects.len() {
+            app.redaction_state.rects.remove(idx);
+        }
+    }
+
+    if enter_canvas_drag {
+        app.tool_mode = ToolMode::Redact;
+        app.redaction_state.open = false;
+        app.status_msg = Some((
+            "Tuvalde karartmak istediğiniz alanların üzerine sürükleyerek kutu çizin.".into(),
+            false,
+        ));
+        return;
+    }
+
+    if do_apply_memory {
+        match app.apply_true_redaction_in_memory() {
+            Ok(_) => {
+                app.redaction_state.error = None;
+                close_now = true;
+            }
+            Err(e) => app.redaction_state.error = Some(e),
+        }
+    } else if do_apply_and_save {
+        let base_stem = app
+            .ws
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("AnvilPress_Belge");
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Kalıcı Karartılmış PDF Kaydet")
+            .set_file_name(&format!("{}_karartilmis.pdf", base_stem))
+            .add_filter("PDF (*.pdf)", &["pdf"]);
+        if let Some(dir) = app.ws.source_path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(dst) = dlg.save_file() {
+            match app.apply_true_redaction_and_save(dst) {
+                Ok(_) => {
+                    app.redaction_state.error = None;
+                    close_now = true;
+                }
+                Err(e) => app.redaction_state.error = Some(e),
+            }
+        }
+    }
+
+    if !open || close_now {
+        app.redaction_state.open = false;
+    }
+}
+
+/// PDF Yer İmleri (/Outlines) Düzenleyici & Otomatik İçindekiler penceresi (v1.6.0).
+fn draw_bookmarks_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut jump_target: Option<usize> = None;
+    let mut move_up_idx: Option<usize> = None;
+    let mut move_down_idx: Option<usize> = None;
+    let mut delete_idx: Option<usize> = None;
+    let mut do_auto_gen = false;
+    let mut do_apply_ws = false;
+    let mut do_save_pdf = false;
+
+    let total_pages = app.ws.page_count().max(1);
+
+    egui::Window::new("Yer İmleri Düzenleyici (/Outlines)")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([560.0, 520.0])
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(500.0);
+
+            ui.horizontal_wrapped(|ui| {
+                paint_badge(
+                    ui,
+                    &format!("{} yer imi", app.bookmarks_state.items.len()),
+                    pal.btn_active_bg,
+                    pal.accent_bright,
+                );
+                if fluent_secondary_btn(ui, pal, "Otomatik İçindekiler Üret", 180.0).clicked() {
+                    do_auto_gen = true;
+                }
+                if !app.bookmarks_state.items.is_empty()
+                    && fluent_secondary_btn(ui, pal, "Tümünü Temizle", 118.0).clicked()
+                {
+                    app.bookmarks_state.items.clear();
+                }
+            });
+            ui.add_space(8.0);
+
+            if let Some(ref err) = app.bookmarks_state.error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular_font(10.8))
+                        .color(pal.danger),
+                );
+                ui.add_space(4.0);
+            }
+
+            // Yeni yer imi ekleme satırı
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 7))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width() - 4.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut app.bookmarks_state.new_title)
+                                .desired_width(220.0)
+                                .hint_text("Yeni yer imi başlığı..."),
+                        );
+                        ui.label("Sayfa:");
+                        app.bookmarks_state.new_page_1based =
+                            app.bookmarks_state.new_page_1based.clamp(1, total_pages);
+                        ui.add(
+                            egui::DragValue::new(&mut app.bookmarks_state.new_page_1based)
+                                .range(1..=total_pages),
+                        );
+                        ui.label("Düzey:");
+                        ui.add(
+                            egui::DragValue::new(&mut app.bookmarks_state.new_level).range(0..=3),
+                        );
+                        let can_add = !app.bookmarks_state.new_title.trim().is_empty();
+                        ui.add_enabled_ui(can_add, |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "Ekle", 58.0).clicked() {
+                                let title = app.bookmarks_state.new_title.trim().to_string();
+                                let pg = app
+                                    .bookmarks_state
+                                    .new_page_1based
+                                    .saturating_sub(1)
+                                    .min(total_pages.saturating_sub(1));
+                                let lv = app.bookmarks_state.new_level;
+                                app.bookmarks_state.items.push(PdfBookmarkItem {
+                                    title,
+                                    page_index: pg,
+                                    level: lv,
+                                });
+                                app.bookmarks_state.new_title.clear();
+                            }
+                        });
+                    });
+                });
+
+            ui.add_space(8.0);
+
+            if app.bookmarks_state.items.is_empty() {
+                Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width() - 4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Henüz yer imi yok. Yukarıdan geçerli sayfaya yeni yer imi ekleyebilir veya 'Otomatik İçindekiler Üret' düğmesiyle sayfa başlıklarını tarayabilirsiniz.",
+                                )
+                                .font(regular_font(11.0))
+                                .color(pal.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+            } else {
+                let len = app.bookmarks_state.items.len();
+                let scroll_h = (ui.available_height() - 56.0).clamp(180.0, 320.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ap_bookmarks_editor_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, item) in app.bookmarks_state.items.iter_mut().enumerate() {
+                            let indent = (item.level as f32 * 16.0).min(48.0);
+                            Frame::new()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(6))
+                                .inner_margin(Margin::symmetric(8, 5))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width() - 4.0);
+                                    ui.horizontal(|ui| {
+                                        if indent > 0.0 {
+                                            ui.add_space(indent);
+                                        }
+                                        ui.push_id(("bm_title", idx), |ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(&mut item.title)
+                                                    .desired_width((220.0 - indent).max(120.0)),
+                                            );
+                                        });
+                                        let mut pg1 = item.page_index + 1;
+                                        ui.push_id(("bm_pg", idx), |ui| {
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut pg1)
+                                                        .prefix("s.")
+                                                        .range(1..=total_pages),
+                                                )
+                                                .changed()
+                                            {
+                                                item.page_index = pg1.saturating_sub(1);
+                                            }
+                                        });
+
+                                        let go_r = ui.small_button("Git");
+                                        if go_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if go_r.on_hover_text("Bu sayfaya atla").clicked() {
+                                            jump_target = Some(item.page_index);
+                                        }
+
+                                        let out_r = ui.small_button("←");
+                                        if out_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if out_r.on_hover_text("Düzeyi azalt").clicked() {
+                                            item.level = item.level.saturating_sub(1);
+                                        }
+
+                                        let ind_r = ui.small_button("→");
+                                        if ind_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if ind_r.on_hover_text("Alt başlık yap").clicked() {
+                                            item.level = (item.level + 1).min(4);
+                                        }
+
+                                        let up_r = ui
+                                            .add_enabled(idx > 0, egui::Button::new("↑").small());
+                                        if up_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if up_r.on_hover_text("Yukarı taşı").clicked() {
+                                            move_up_idx = Some(idx);
+                                        }
+
+                                        let dn_r = ui.add_enabled(
+                                            idx + 1 < len,
+                                            egui::Button::new("↓").small(),
+                                        );
+                                        if dn_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if dn_r.on_hover_text("Aşağı taşı").clicked() {
+                                            move_down_idx = Some(idx);
+                                        }
+
+                                        let del_r = ui.small_button("Sil");
+                                        if del_r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if del_r.clicked() {
+                                            delete_idx = Some(idx);
+                                        }
+                                    });
+                                });
+                            ui.add_space(4.0);
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(app.ws.is_open(), |ui| {
+                    if fluent_primary_btn(ui, pal.accent, "Yer İmlerini PDF'e Kaydet", 184.0)
+                        .clicked()
+                    {
+                        do_save_pdf = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(ui, pal, "Belgeye Uygula", 118.0).clicked() {
+                        do_apply_ws = true;
+                    }
+                });
+                ui.add_space(4.0);
+                if fluent_secondary_btn(ui, pal, "Kapat", 74.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if let Some(pg) = jump_target {
+        app.jump_to_page(pg);
+    }
+    if let Some(i) = move_up_idx {
+        if i > 0 && i < app.bookmarks_state.items.len() {
+            app.bookmarks_state.items.swap(i - 1, i);
+        }
+    }
+    if let Some(i) = move_down_idx {
+        if i + 1 < app.bookmarks_state.items.len() {
+            app.bookmarks_state.items.swap(i, i + 1);
+        }
+    }
+    if let Some(i) = delete_idx {
+        if i < app.bookmarks_state.items.len() {
+            app.bookmarks_state.items.remove(i);
+        }
+    }
+    if do_auto_gen {
+        app.auto_generate_bookmarks();
+    }
+    if do_apply_ws {
+        match app.apply_bookmarks_to_workspace() {
+            Ok(()) => app.bookmarks_state.error = None,
+            Err(e) => app.bookmarks_state.error = Some(e),
+        }
+    } else if do_save_pdf {
+        let base_stem = app
+            .ws
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("AnvilPress_Belge");
+        let mut dlg = rfd::FileDialog::new()
+            .set_title("Yer İmleri Eklenmiş PDF Kaydet")
+            .set_file_name(&format!("{}_yerimleri.pdf", base_stem))
+            .add_filter("PDF (*.pdf)", &["pdf"]);
+        if let Some(dir) = app.ws.source_path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(dst) = dlg.save_file() {
+            match app.save_bookmarks_to_file(dst) {
+                Ok(()) => {
+                    app.bookmarks_state.error = None;
+                    close_now = true;
+                }
+                Err(e) => app.bookmarks_state.error = Some(e),
+            }
+        }
+    }
+
+    if !open || close_now {
+        app.bookmarks_state.open = false;
+    }
+}
+
+/// Sorun Bildir / Geri Bildirim penceresi (v1.6.0).
+fn draw_feedback_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut open_github = false;
+    let mut copy_report = false;
+    let mut save_md = false;
+
+    let sys_info = FeedbackSystemInfo {
+        app_version: CURRENT_VERSION.to_string(),
+        os_info: if cfg!(windows) {
+            "Windows".to_string()
+        } else {
+            std::env::consts::OS.to_string()
+        },
+        theme_label: app.settings.theme.label_tr().to_string(),
+        ram_mb: app.ram_mb,
+        multisampling: 0,
+    };
+
+    egui::Window::new("Sorun Bildir / Geri Bildirim")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(500.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "Karşılaştığınız hataları, performans gözlemlerinizi veya yeni özellik önerilerinizi paylaşın.",
+                    )
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+
+            ui.label(egui::RichText::new("Kategori").font(bold_font(11.2)));
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                for &cat in FeedbackCategory::ALL {
+                    let active = app.feedback_state.category == cat;
+                    let r = ui.add(
+                        egui::Button::new(
+                            egui::RichText::new(cat.label_tr())
+                                .font(if active {
+                                    bold_font(10.8)
+                                } else {
+                                    regular_font(10.8)
+                                })
+                                .color(if active {
+                                    Color32::WHITE
+                                } else {
+                                    pal.text_primary
+                                }),
+                        )
+                        .fill(if active { pal.accent } else { pal.input_bg })
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if active { pal.accent_bright } else { pal.border },
+                        ))
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(86.0, 26.0)),
+                    );
+                    if r.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    if r.clicked() {
+                        app.feedback_state.category = cat;
+                    }
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Başlık").font(bold_font(11.2)));
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut app.feedback_state.title)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Kısa ve açıklayıcı bir başlık yazın..."),
+            );
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Açıklama").font(bold_font(11.2)));
+            ui.add_space(2.0);
+            ui.add(
+                egui::TextEdit::multiline(&mut app.feedback_state.description)
+                    .desired_rows(5)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Adımları, beklenen davranışı veya önerinizi ayrıntılı açıklayın..."),
+            );
+
+            ui.add_space(8.0);
+            let cb_sys = ui.checkbox(
+                &mut app.feedback_state.include_system_info,
+                "Sistem bilgilerini otomatik ekle",
+            );
+            if cb_sys.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if app.feedback_state.include_system_info {
+                Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(6))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.set_min_width(ui.available_width() - 4.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "AnvilPress v{} • {} • {} • RAM: {:.1} MB • multisampling={}",
+                                sys_info.app_version,
+                                sys_info.os_info,
+                                sys_info.theme_label,
+                                sys_info.ram_mb,
+                                sys_info.multisampling
+                            ))
+                            .font(regular_font(10.0))
+                            .color(pal.text_muted),
+                        );
+                    });
+            }
+
+            if let Some((ref msg, is_err)) = app.feedback_state.status {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(msg)
+                        .font(regular_font(10.5))
+                        .color(if is_err { pal.danger } else { pal.success }),
+                );
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal_wrapped(|ui| {
+                if fluent_primary_btn(ui, pal.accent, "GitHub'da Sorun Aç", 142.0).clicked() {
+                    open_github = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Raporu Kopyala", 118.0).clicked() {
+                    copy_report = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Dosyaya Kaydet (.md)", 142.0).clicked() {
+                    save_md = true;
+                }
+                if fluent_secondary_btn(ui, pal, "Kapat", 68.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if open_github {
+        let url = build_github_issue_url(
+            app.feedback_state.category,
+            &app.feedback_state.title,
+            &app.feedback_state.description,
+            app.feedback_state.include_system_info,
+            &sys_info,
+        );
+        crate::win_chrome::open_url(&url);
+        let msg = "GitHub sorun bildirim sayfası tarayıcıda açıldı.".to_string();
+        app.feedback_state.status = Some((msg.clone(), false));
+        app.status_msg = Some((msg, false));
+    } else if copy_report {
+        let md = build_feedback_markdown(
+            app.feedback_state.category,
+            &app.feedback_state.title,
+            &app.feedback_state.description,
+            app.feedback_state.include_system_info,
+            &sys_info,
+        );
+        ctx.copy_text(md);
+        let msg = "Geri bildirim raporu panoya kopyalandı.".to_string();
+        app.feedback_state.status = Some((msg.clone(), false));
+        app.status_msg = Some((msg, false));
+    } else if save_md {
+        let md = build_feedback_markdown(
+            app.feedback_state.category,
+            &app.feedback_state.title,
+            &app.feedback_state.description,
+            app.feedback_state.include_system_info,
+            &sys_info,
+        );
+        if let Some(dst) = rfd::FileDialog::new()
+            .set_title("Geri Bildirim Raporunu Kaydet")
+            .set_file_name("AnvilPress_GeriBildirim.md")
+            .add_filter("Markdown (*.md)", &["md"])
+            .save_file()
+        {
+            match std::fs::write(&dst, md) {
+                Ok(()) => {
+                    let msg = format!(
+                        "Rapor kaydedildi: {}",
+                        dst.file_name().and_then(|s| s.to_str()).unwrap_or("rapor.md")
+                    );
+                    app.feedback_state.status = Some((msg.clone(), false));
+                    app.status_msg = Some((msg, false));
+                }
+                Err(e) => {
+                    let msg = format!("Rapor kaydedilemedi: {}", e);
+                    app.feedback_state.status = Some((msg.clone(), true));
+                    app.status_msg = Some((msg, true));
+                }
+            }
+        }
+    }
+
+    if !open || close_now {
+        app.feedback_state.open = false;
     }
 }

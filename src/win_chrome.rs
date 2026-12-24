@@ -751,6 +751,21 @@ mod imp {
         }
     }
 
+    pub fn open_url(url: &str) {
+        let op = to_wide("open");
+        let target = to_wide(url);
+        unsafe {
+            let _ = ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+    }
+
     pub fn reveal_in_explorer(path: &std::path::Path) {
         let arg = format!("/select,\"{}\"", path.to_string_lossy());
         let _ = std::process::Command::new("explorer.exe")
@@ -790,15 +805,16 @@ mod imp {
     }
     pub fn restart_explorer_shell() {}
     pub fn open_file_default(_: &Path) {}
+    pub fn open_url(_: &str) {}
     pub fn reveal_in_explorer(_: &Path) {}
 }
 
 pub use imp::{
     cursor_centered_window_pos, ensure_icon_applied, ensure_safe_file_drop_registered, init_aumid,
     is_desktop_context_menu_registered, is_win11_classic_context_menu_enabled, open_file_default,
-    prepare_transparent_wheel_window, register_desktop_context_menu, restart_explorer_shell,
-    reveal_in_explorer, set_win11_classic_context_menu, sync_window_frame, take_dropped_files,
-    unregister_desktop_context_menu,
+    open_url, prepare_transparent_wheel_window, register_desktop_context_menu,
+    restart_explorer_shell, reveal_in_explorer, set_win11_classic_context_menu, sync_window_frame,
+    take_dropped_files, unregister_desktop_context_menu,
 };
 
 pub fn draw_window_control_buttons(

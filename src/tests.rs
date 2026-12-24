@@ -1183,3 +1183,330 @@ fn test_v150_batch_wheel_pdf_compare_and_acroform_fill_flatten() {
     app.form_fill_state.fields = fields;
     run_frame(&mut app, &ui_ctx, Vec2::new(1340.0, 820.0), Vec::new());
 }
+
+#[test]
+fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
+    use std::path::Path;
+
+    use crate::app::StampStudioTab;
+    use crate::modals::{
+        build_feedback_markdown, build_github_issue_url, FeedbackCategory, FeedbackSystemInfo,
+    };
+    use crate::pdf_engine::{
+        add_stamp_png_to_library, apply_true_redaction, auto_generate_bookmarks_from_headings,
+        embed_signature_or_stamp_to_file, extract_single_page_text_from_slice,
+        format_local_timestamp_tr, format_signed_timestamp_label, load_stamp_library_from_dir,
+        load_stamp_png_bytes, read_metadata_from_slice, read_pdf_bookmarks,
+        remove_stamp_from_library, render_stamp_png, update_metadata_in_slice, write_pdf_bookmarks,
+        PdfBookmarkItem, RedactionRect, StampEntryKind, StampPlacement,
+    };
+    use crate::settings::default_app_registry_entries;
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── 1) Hassas Veri Kalıcı Karartma (True Redaction) ───
+    let raw_sensitive = create_sample_pdf(&[
+        "Sozlesme No: 42\nTC Kimlik: 12345678901\nIBAN: TR330006100519786457841326\nGizli Musteri: ACME-SECRET-99\nAcik Bilgi: Herkese Acik",
+        "Kutudaki Gizli Satir\nAlt Satir Korunmali",
+    ])
+    .unwrap();
+    // /Info üst verisine hassas yazar/anahtar kelime ekle (karartmada silinmeli!)
+    let with_meta = update_metadata_in_slice(
+        &raw_sensitive,
+        "Gizli Rapor",
+        "Gizli Yazar",
+        "Personel Dosyasi",
+        "tc, iban, gizli",
+    )
+    .unwrap();
+    let redact_src = dir.path().join("hassas_belge.pdf");
+    let redact_dst = dir.path().join("karartilmis_belge.pdf");
+    std::fs::write(&redact_src, &with_meta).unwrap();
+
+    // Sayfa 2'nin ilk satırını (y=760pt -> top-left norm y ≈ 0.08..0.11) kaplayan karartma kutusu
+    let rects = vec![RedactionRect {
+        page_index: 1,
+        norm_rect: [0.05, 0.075, 0.85, 0.105],
+    }];
+    let patterns = vec!["ACME-SECRET-99".to_string()];
+    let rep = apply_true_redaction(&redact_src, &redact_dst, &rects, &patterns, true).unwrap();
+    assert_eq!(rep.pages_modified, 2);
+    assert!(
+        rep.text_ops_removed >= 4,
+        "En az 4 metin bloğu kalıcı silinmeli, bulunan: {}",
+        rep.text_ops_removed
+    );
+    assert!(
+        rep.rects_drawn >= 4,
+        "En az 4 opak siyah kutu çizilmeli, bulunan: {}",
+        rep.rects_drawn
+    );
+
+    // lopdf::Document::extract_text karartılan HİÇBİR hassas veriyi geri DÖNDÜRMEMELİ!
+    let redacted_doc = lopdf::Document::load(&redact_dst).unwrap();
+    let extracted_p1 = redacted_doc.extract_text(&[1]).unwrap_or_default();
+    let extracted_p2 = redacted_doc.extract_text(&[2]).unwrap_or_default();
+    let extracted_all = format!("{}\n{}", extracted_p1, extracted_p2);
+    assert!(
+        !extracted_all.contains("12345678901"),
+        "TC Kimlik kalıcı olarak silinmedi: {}",
+        extracted_all
+    );
+    assert!(
+        !extracted_all.contains("TR330006100519786457841326"),
+        "IBAN kalıcı olarak silinmedi: {}",
+        extracted_all
+    );
+    assert!(
+        !extracted_all.contains("ACME-SECRET-99"),
+        "Özel hassas kalıp kalıcı olarak silinmedi: {}",
+        extracted_all
+    );
+    assert!(
+        !extracted_p2.contains("Kutudaki Gizli Satir"),
+        "Kutu altındaki metin kalıcı olarak silinmedi: {}",
+        extracted_p2
+    );
+    // Hassas olmayan metinler korunmalı!
+    assert!(extracted_p1.contains("Acik Bilgi"), "Açık metin bozuldu: {}", extracted_p1);
+    assert!(
+        extracted_p2.contains("Alt Satir Korunmali"),
+        "Kutu dışındaki satır bozuldu: {}",
+        extracted_p2
+    );
+
+    // /Info yazar ve anahtar kelimeler temizlenmiş olmalı
+    let redacted_bytes = std::fs::read(&redact_dst).unwrap();
+    let meta_after = read_metadata_from_slice(&redacted_bytes).unwrap();
+    assert!(meta_after.author.is_empty());
+    assert!(meta_after.keywords.is_empty());
+
+    // hayro ile sıfır hatayla çizilebilmeli
+    let mut rws = PdfWorkspace::default();
+    rws.open_bytes(redacted_bytes, Some(redact_dst)).unwrap();
+    let (rw, rh, rgba) = rws.render_page_rgba(0, 600).unwrap();
+    assert!(rw > 100 && rh > 100 && rgba.len() == rw * rh * 4);
+
+    // ─── 2) İmza Çizim + Kalıcı Kitaplık + Ofis Kaşeleri + Tarih/Saat Damgası Gömme ───
+    let stamps_dir = dir.path().join("stamps");
+    let sig_png = rasterize_signature_png(
+        &[
+            vec![[0.10, 0.65], [0.30, 0.25], [0.55, 0.72], [0.85, 0.35]],
+            vec![[0.15, 0.80], [0.80, 0.80]],
+        ],
+        [15, 23, 42],
+        3.2,
+    )
+    .unwrap();
+    let sig_img = image::load_from_memory(&sig_png).unwrap().to_rgba8();
+    assert!(sig_img.pixels().any(|p| p[3] == 0), "İmza arka planı şeffaf olmalı");
+    assert!(sig_img.pixels().any(|p| p[3] > 200), "İmza mürekkep pikselleri olmalı");
+
+    let e1 = add_stamp_png_to_library(
+        &stamps_dir,
+        "Resmi Imzam",
+        StampEntryKind::HandwrittenSignature,
+        &sig_png,
+    )
+    .unwrap();
+    let office_png = render_stamp_png("ASLI GİBİDİR", [29, 78, 216], "24.12.2026 14:30").unwrap();
+    let e2 = add_stamp_png_to_library(
+        &stamps_dir,
+        "Asli Gibidir Kase",
+        StampEntryKind::OfficeStamp,
+        &office_png,
+    )
+    .unwrap();
+
+    let loaded_lib = load_stamp_library_from_dir(&stamps_dir);
+    assert_eq!(loaded_lib.len(), 2);
+    assert!(stamps_dir.join("stamps.json").is_file());
+    assert!(stamps_dir.join(&e1.file_name).is_file());
+    let reloaded_png = load_stamp_png_bytes(&stamps_dir, &e1).unwrap();
+    assert!(reloaded_png.starts_with(b"\x89PNG"));
+
+    let ts_now = format_local_timestamp_tr();
+    assert_eq!(ts_now.len(), 16, "GG.AA.YYYY HH:MM biçimi bekleniyor: {}", ts_now);
+    let ts_lbl = format_signed_timestamp_label("24.12.2026 14:30");
+    assert_eq!(ts_lbl, "İmzalandı: 24.12.2026 14:30");
+
+    let signed_pdf = dir.path().join("imzali_belge.pdf");
+    embed_signature_or_stamp_to_file(
+        &redact_src,
+        &signed_pdf,
+        0,
+        &reloaded_png,
+        StampPlacement::BottomRight,
+        0.26,
+        Some(&ts_lbl),
+    )
+    .unwrap();
+    let signed_bytes = std::fs::read(&signed_pdf).unwrap();
+    let signed_text = extract_single_page_text_from_slice(&signed_bytes, 0).unwrap();
+    assert!(
+        signed_text.contains("24.12.2026 14:30"),
+        "Tarih/saat damgası PDF sayfasında bulunamadı: {}",
+        signed_text
+    );
+    let mut sws = PdfWorkspace::default();
+    sws.open_bytes(signed_bytes, Some(signed_pdf)).unwrap();
+    let (sw, sh, srgba) = sws.render_page_rgba(0, 600).unwrap();
+    assert!(sw > 100 && sh > 100 && srgba.len() == sw * sh * 4);
+
+    // Kitaplıktan silme doğrulaması
+    remove_stamp_from_library(&stamps_dir, &e2.id).unwrap();
+    assert_eq!(load_stamp_library_from_dir(&stamps_dir).len(), 1);
+    assert!(!stamps_dir.join(&e2.file_name).exists());
+
+    // ─── 3) PDF Yer İmleri (/Outlines) Yazma, Okuma & Otomatik İçindekiler ───
+    let bm_src = dir.path().join("kitap_taslak.pdf");
+    let bm_dst = dir.path().join("kitap_yerimleri.pdf");
+    std::fs::write(
+        &bm_src,
+        create_sample_pdf(&[
+            "1. GIRIS VE AMAC\nBu belge otomatik icindekiler testi icindir.",
+            "1.1 Teknik Mimari\nSaf Native Rust PDF motoru ayrintilari.",
+            "2. SONUC\nTum kontroller basariyla tamamlandi.",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let auto_bm = auto_generate_bookmarks_from_headings(&bm_src).unwrap();
+    assert_eq!(auto_bm.len(), 3);
+    assert_eq!(auto_bm[0].page_index, 0);
+    assert!(auto_bm[0].title.contains("GIRIS"));
+    assert_eq!(auto_bm[1].page_index, 1);
+    assert_eq!(auto_bm[1].level, 1);
+    assert!(auto_bm[1].title.contains("1.1"));
+    assert_eq!(auto_bm[2].page_index, 2);
+    assert!(auto_bm[2].title.contains("SONUC"));
+
+    let custom_bm = vec![
+        PdfBookmarkItem {
+            title: "Bölüm 1: Giriş".to_string(),
+            page_index: 0,
+            level: 0,
+        },
+        PdfBookmarkItem {
+            title: "1.1 Şirket Özeti".to_string(),
+            page_index: 1,
+            level: 1,
+        },
+        PdfBookmarkItem {
+            title: "Bölüm 2: Değerlendirme".to_string(),
+            page_index: 2,
+            level: 0,
+        },
+    ];
+    write_pdf_bookmarks(&bm_src, &bm_dst, &custom_bm).unwrap();
+    let roundtrip_bm = read_pdf_bookmarks(&bm_dst).unwrap();
+    assert_eq!(roundtrip_bm, custom_bm);
+
+    // /Catalog altında /Outlines kökü ve /Count doğrulaması
+    let bm_doc = lopdf::Document::load(&bm_dst).unwrap();
+    let root_id = bm_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let cat_dict = bm_doc.get_object(root_id).unwrap().as_dict().unwrap();
+    let out_id = cat_dict.get(b"Outlines").unwrap().as_reference().unwrap();
+    let out_dict = bm_doc.get_object(out_id).unwrap().as_dict().unwrap();
+    assert!(out_dict.has(b"First") && out_dict.has(b"Last"));
+    assert_eq!(out_dict.get(b"Count").unwrap().as_i64().unwrap(), 3);
+
+    // ─── 4) Sorun Bildir / Geri Bildirim Yardımcıları ───
+    let sys = FeedbackSystemInfo {
+        app_version: crate::updater::CURRENT_VERSION.to_string(),
+        os_info: "Windows".to_string(),
+        theme_label: ThemeMode::Dark.label_tr().to_string(),
+        ram_mb: 64.5,
+        multisampling: 0,
+    };
+    assert_eq!(sys.app_version, "1.6.0");
+
+    let md_with_sys = build_feedback_markdown(
+        FeedbackCategory::Bug,
+        "Karartma testi başlığı",
+        "Türkçe karakterli açıklama: şğüöçıİ.",
+        true,
+        &sys,
+    );
+    assert!(md_with_sys.contains("AnvilPress v1.6.0"));
+    assert!(md_with_sys.contains("Windows"));
+    assert!(md_with_sys.contains("multisampling=0"));
+    assert!(md_with_sys.contains("64.5 MB"));
+    assert!(md_with_sys.contains("Hata Bildir"));
+    for forbidden in ["Anvil Office Suite", "MS Word", "MS Excel", "MS Office", "Tugbay"] {
+        assert!(!md_with_sys.contains(forbidden));
+    }
+
+    let md_no_sys = build_feedback_markdown(
+        FeedbackCategory::Feature,
+        "Yeni özellik",
+        "Kısa öneri",
+        false,
+        &sys,
+    );
+    assert!(!md_no_sys.contains("multisampling=0"));
+    assert!(md_no_sys.contains("Özellik Önerisi"));
+
+    let gh_url = build_github_issue_url(
+        FeedbackCategory::Performance,
+        "Büyük PDF açılış hızı",
+        "Detay metni",
+        true,
+        &sys,
+    );
+    assert!(gh_url.starts_with("https://github.com/mertdmrc8/AnvilPress/issues/new?title="));
+    assert!(gh_url.contains("&body="));
+    assert!(gh_url.ends_with("&labels=performance"));
+    assert!(!gh_url.contains(' '), "URL boşluk içermemeli");
+
+    // ─── 5) Varsayılan PDF Programı Kayıt Defteri Girdileri (Saf Test, Host Registry Değişmez) ───
+    let reg_entries =
+        default_app_registry_entries(Path::new(r"C:\Program Files\AnvilPress\AnvilPress.exe"));
+    assert!(reg_entries.iter().any(|e| {
+        e.subkey == r"Software\Classes\AnvilPress.PDF\shell\open\command"
+            && e.value_data == r#""C:\Program Files\AnvilPress\AnvilPress.exe" "%1""#
+    }));
+    assert!(reg_entries.iter().any(|e| {
+        e.subkey == r"Software\Classes\AnvilPress.PDF\DefaultIcon"
+            && e.value_data == r#""C:\Program Files\AnvilPress\AnvilPress.exe",0"#
+    }));
+    assert!(reg_entries.iter().any(|e| {
+        e.subkey == r"Software\Classes\.pdf\OpenWithProgids" && e.value_name == "AnvilPress.PDF"
+    }));
+    assert!(reg_entries.iter().any(|e| {
+        e.subkey == r"Software\AnvilPress\Capabilities\FileAssociations"
+            && e.value_name == ".pdf"
+            && e.value_data == "AnvilPress.PDF"
+    }));
+    assert!(reg_entries.iter().any(|e| {
+        e.subkey == r"Software\RegisteredApplications"
+            && e.value_name == "AnvilPress"
+            && e.value_data == r"Software\AnvilPress\Capabilities"
+    }));
+
+    // ─── 6) Başsız UI Render Testi (Tüm 4 Yeni Modal + Ayarlar + 5 Tema) ───
+    let ui_ctx = egui::Context::default();
+    let mut app = crate::app::AnvilPressApp::new(&ui_ctx, None);
+    app.ws.open_file(&bm_dst).unwrap();
+    app.redaction_state.open = true;
+    app.redaction_state.rects.push(RedactionRect {
+        page_index: 0,
+        norm_rect: [0.1, 0.1, 0.5, 0.2],
+    });
+    app.signature_modal_open = true;
+    app.bookmarks_state.open = true;
+    app.bookmarks_state.items = custom_bm;
+    app.feedback_state.open = true;
+    app.settings_modal_open = true;
+
+    for (ti, &mode) in ThemeMode::ALL.iter().enumerate() {
+        app.settings.theme = mode;
+        app.stamp_studio.tab = match ti % 3 {
+            0 => StampStudioTab::DrawSignature,
+            1 => StampStudioTab::Library,
+            _ => StampStudioTab::OfficeStamps,
+        };
+        run_frame(&mut app, &ui_ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    }
+}
