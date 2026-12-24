@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilPress (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.0"
+  #define MyAppVersion "1.4.1"
 #endif
 
 #define MyAppName "AnvilPress"
@@ -48,6 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Masaüstü kısayolu oluştur"; GroupDescription: "Ek Kısayollar:"
 Name: "associate_pdf"; Description: ".pdf dosyalarını AnvilPress ile ilişkilendir"; GroupDescription: "Dosya İlişkilendirmeleri:"
 Name: "context_menu_convert"; Description: "Masaüstü ve klasör sağ tık menüsüne 'AnvilPress ile Dönüştür' çarkını ekle"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
+Name: "win11_primary_menu"; Description: "Windows 11'de 'Daha fazla seçenek göster' olmadan doğrudan ana sağ tık menüsünde göster"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -59,6 +60,7 @@ Source: "anvilpress.ico"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilpress.ico"
 Name: "{group}\{#MyAppName} Kaldır"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilpress.ico"; Tasks: desktopicon
+Name: "{usersendto}\AnvilPress ile Dönüştür"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--quick-convert"; IconFilename: "{app}\anvilpress.ico"; Tasks: context_menu_convert
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "AnvilPress.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate_pdf
@@ -69,6 +71,7 @@ Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: stri
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "MUIVerb"; ValueData: "AnvilPress ile Dönüştür"; Tasks: context_menu_convert
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\anvilpress.ico,0"; Tasks: context_menu_convert
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-convert ""%1"""; Tasks: context_menu_convert
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: ""; Tasks: win11_primary_menu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını başlat"; Flags: nowait postinstall skipifsilent

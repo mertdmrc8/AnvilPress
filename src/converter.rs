@@ -340,9 +340,16 @@ pub enum QuickTargetKind {
     TextToDocx,
     TextToTxt,
     TextToHtml,
+    CsvToXlsx,
     DocxToPdf,
     DocxToTxt,
     DocxToHtml,
+    XlsxToPdf,
+    XlsxToCsv,
+    XlsxToHtml,
+    XlsxToDocx,
+    XlsxToTxt,
+    XlsxToJson,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -354,6 +361,7 @@ pub enum QuickIconKind {
     Compress,
     Ocr,
     Html,
+    Table,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -513,6 +521,110 @@ pub fn quick_convert_targets_for_path(path: &Path) -> Vec<QuickTarget> {
             out.truncate(6);
             out
         }
+        "xlsx" | "xlsm" => vec![
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToPdf,
+                short_label: "PDF",
+                title_tr: "PDF Tablosuna",
+                desc_tr: "Stilli A4 tablo PDF",
+                accent_rgb: [124, 58, 237], // #7C3AED
+                output_ext: "pdf",
+                suffix: "",
+                icon: QuickIconKind::Pdf,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToCsv,
+                short_label: "CSV",
+                title_tr: "CSV Tablosuna",
+                desc_tr: "UTF-8 virgüllü tablo",
+                accent_rgb: [22, 163, 74], // #16A34A
+                output_ext: "csv",
+                suffix: "",
+                icon: QuickIconKind::Table,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToHtml,
+                short_label: "HTML",
+                title_tr: "HTML Tablosuna",
+                desc_tr: "Tarayıcı uyumlu tablo",
+                accent_rgb: [234, 88, 12], // #EA580C
+                output_ext: "html",
+                suffix: "",
+                icon: QuickIconKind::Html,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToDocx,
+                short_label: "DOCX",
+                title_tr: "Belge Tablosuna",
+                desc_tr: "Tablolu .docx belgesi",
+                accent_rgb: [37, 99, 235], // #2563EB
+                output_ext: "docx",
+                suffix: "",
+                icon: QuickIconKind::Docx,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToTxt,
+                short_label: "TXT",
+                title_tr: "Düz Metne",
+                desc_tr: "Sekmeli UTF-8 metin",
+                accent_rgb: [8, 145, 178], // #0891B2
+                output_ext: "txt",
+                suffix: "",
+                icon: QuickIconKind::Text,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::XlsxToJson,
+                short_label: "JSON",
+                title_tr: "JSON Verisine",
+                desc_tr: "Yapılandırılmış JSON",
+                accent_rgb: [217, 119, 6], // #D97706
+                output_ext: "json",
+                suffix: "",
+                icon: QuickIconKind::Html,
+            },
+        ],
+        "csv" | "tsv" => vec![
+            QuickTarget {
+                kind: QuickTargetKind::CsvToXlsx,
+                short_label: "XLSX",
+                title_tr: "Çalışma Kitabına",
+                desc_tr: "Standart .xlsx tablo",
+                accent_rgb: [22, 163, 74], // #16A34A
+                output_ext: "xlsx",
+                suffix: "",
+                icon: QuickIconKind::Table,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::TextToPdf,
+                short_label: "PDF",
+                title_tr: "PDF Tablosuna",
+                desc_tr: "Stilli A4 tablo PDF",
+                accent_rgb: [124, 58, 237],
+                output_ext: "pdf",
+                suffix: "",
+                icon: QuickIconKind::Pdf,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::TextToDocx,
+                short_label: "DOCX",
+                title_tr: "Belgeye Dönüştür",
+                desc_tr: "Düzenlenebilir .docx",
+                accent_rgb: [37, 99, 235],
+                output_ext: "docx",
+                suffix: "",
+                icon: QuickIconKind::Docx,
+            },
+            QuickTarget {
+                kind: QuickTargetKind::TextToHtml,
+                short_label: "HTML",
+                title_tr: "Web Sayfasına",
+                desc_tr: "Tarayıcı uyumlu HTML",
+                accent_rgb: [234, 88, 12],
+                output_ext: "html",
+                suffix: "",
+                icon: QuickIconKind::Html,
+            },
+        ],
         "docx" => vec![
             QuickTarget {
                 kind: QuickTargetKind::DocxToPdf,
@@ -545,7 +657,7 @@ pub fn quick_convert_targets_for_path(path: &Path) -> Vec<QuickTarget> {
                 icon: QuickIconKind::Html,
             },
         ],
-        "txt" | "md" | "csv" | "log" | "json" | "xml" | "ini" | "yaml" | "yml" | "toml"
+        "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml" | "toml"
         | "html" | "htm" | "rtf" => {
             let mut out = vec![
                 QuickTarget {
@@ -1333,5 +1445,914 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             export_plain_text_to_html(&text, title, &out)?;
             Ok(out)
         }
+        QuickTargetKind::CsvToXlsx => {
+            let raw = std::fs::read_to_string(source)
+                .map_err(|e| format!("CSV/TSV dosyası okunamadı: {}", e))?;
+            let rows = parse_delimited_text(&raw);
+            let out = unique_output_path(source, "", "xlsx");
+            export_rows_to_xlsx(title, &rows, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToPdf => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "pdf");
+            export_sheets_to_pdf(&sheets, title, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToCsv => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "csv");
+            export_sheets_to_csv(&sheets, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToHtml => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "html");
+            export_sheets_to_html(&sheets, title, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToDocx => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "docx");
+            export_sheets_to_docx(&sheets, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToTxt => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "txt");
+            export_sheets_to_txt(&sheets, &out)?;
+            Ok(out)
+        }
+        QuickTargetKind::XlsxToJson => {
+            let sheets = read_xlsx_sheets(source)?;
+            let out = unique_output_path(source, "", "json");
+            export_sheets_to_json(&sheets, &out)?;
+            Ok(out)
+        }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Saf Native Rust XLSX / XLSM Okuyucu & Çoklu Biçim Tablo Dönüştürücüsü (v1.4.1)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+fn xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
+    let needle = format!("{}=\"", attr);
+    if let Some(pos) = tag.find(&needle) {
+        let rest = &tag[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            return Some(&rest[..end]);
+        }
+    }
+    let needle_sq = format!("{}='", attr);
+    if let Some(pos) = tag.find(&needle_sq) {
+        let rest = &tag[pos + needle_sq.len()..];
+        if let Some(end) = rest.find('\'') {
+            return Some(&rest[..end]);
+        }
+    }
+    None
+}
+
+fn parse_col_ref(cell_ref: &str) -> Option<usize> {
+    let mut col: usize = 0;
+    let mut found = false;
+    for b in cell_ref.bytes() {
+        if b.is_ascii_alphabetic() {
+            let v = (b.to_ascii_uppercase() - b'A') as usize + 1;
+            col = col.checked_mul(26)?.checked_add(v)?;
+            found = true;
+        } else {
+            break;
+        }
+    }
+    if found { Some(col - 1) } else { None }
+}
+
+fn col_index_to_excel_letters(mut col: usize) -> String {
+    let mut chars = Vec::new();
+    loop {
+        chars.push((b'A' + (col % 26) as u8) as char);
+        if col < 26 {
+            break;
+        }
+        col = col / 26 - 1;
+    }
+    chars.into_iter().rev().collect()
+}
+
+fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(si_start) = rest.find("<si") {
+        let after_si = &rest[si_start..];
+        let Some(tag_end) = after_si.find('>') else { break };
+        let body = &after_si[tag_end + 1..];
+        let Some(si_end) = body.find("</si>") else { break };
+        let si_chunk = &body[..si_end];
+
+        // <rPh> fonetik bloklarını hariç tut, tüm <t ...>...</t> parçalarını birleştir
+        let mut item = String::new();
+        let mut scan = si_chunk;
+        while let Some(t_pos) = scan.find("<t") {
+            let candidate = &scan[t_pos..];
+            let next_ch = candidate.as_bytes().get(2).copied().unwrap_or(b' ');
+            if next_ch != b'>' && next_ch != b' ' && next_ch != b'/' {
+                scan = &candidate[2..];
+                continue;
+            }
+            let Some(gt) = candidate.find('>') else { break };
+            if candidate[..gt].ends_with('/') {
+                scan = &candidate[gt + 1..];
+                continue;
+            }
+            let inner = &candidate[gt + 1..];
+            let Some(t_close) = inner.find("</t>") else { break };
+            item.push_str(&decode_xml_entities(&inner[..t_close]));
+            scan = &inner[t_close + 4..];
+        }
+        out.push(item);
+        rest = &body[si_end + 5..];
+    }
+    out
+}
+
+fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut rest = xml;
+
+    while let Some(row_pos) = rest.find("<row") {
+        let after_row = &rest[row_pos..];
+        let next_b = after_row.as_bytes().get(4).copied().unwrap_or(b' ');
+        if next_b != b'>' && next_b != b' ' && next_b != b'/' {
+            rest = &after_row[4..];
+            continue;
+        }
+        let Some(row_gt) = after_row.find('>') else { break };
+        if after_row[..row_gt].ends_with('/') {
+            rest = &after_row[row_gt + 1..];
+            continue;
+        }
+        let row_body = &after_row[row_gt + 1..];
+        let Some(row_end) = row_body.find("</row>") else { break };
+        let row_chunk = &row_body[..row_end];
+
+        let mut row_cells: Vec<String> = Vec::new();
+        let mut c_scan = row_chunk;
+        let mut seq_col = 0usize;
+
+        while let Some(c_pos) = c_scan.find("<c") {
+            let cand = &c_scan[c_pos..];
+            let nb = cand.as_bytes().get(2).copied().unwrap_or(b' ');
+            if nb != b'>' && nb != b' ' && nb != b'/' {
+                c_scan = &cand[2..];
+                continue;
+            }
+            let Some(c_gt) = cand.find('>') else { break };
+            let c_tag = &cand[..c_gt];
+            let self_closing = c_tag.ends_with('/');
+            let col_idx = xml_attr(c_tag, "r")
+                .and_then(parse_col_ref)
+                .unwrap_or(seq_col);
+            seq_col = col_idx + 1;
+            let cell_type = xml_attr(c_tag, "t").unwrap_or("n");
+
+            if self_closing {
+                c_scan = &cand[c_gt + 1..];
+                continue;
+            }
+            let c_inner_all = &cand[c_gt + 1..];
+            let Some(c_close) = c_inner_all.find("</c>") else { break };
+            let c_inner = &c_inner_all[..c_close];
+
+            let value = if cell_type == "inlineStr" {
+                let mut text = String::new();
+                let mut ts = c_inner;
+                while let Some(tp) = ts.find("<t") {
+                    let tc = &ts[tp..];
+                    let tb = tc.as_bytes().get(2).copied().unwrap_or(b' ');
+                    if tb != b'>' && tb != b' ' && tb != b'/' {
+                        ts = &tc[2..];
+                        continue;
+                    }
+                    let Some(tgt) = tc.find('>') else { break };
+                    if tc[..tgt].ends_with('/') {
+                        ts = &tc[tgt + 1..];
+                        continue;
+                    }
+                    let t_rest = &tc[tgt + 1..];
+                    let Some(tend) = t_rest.find("</t>") else { break };
+                    text.push_str(&decode_xml_entities(&t_rest[..tend]));
+                    ts = &t_rest[tend + 4..];
+                }
+                text
+            } else {
+                let raw_v = c_inner.find("<v").and_then(|vp| {
+                    let vc = &c_inner[vp..];
+                    let vgt = vc.find('>')?;
+                    let vrest = &vc[vgt + 1..];
+                    let vend = vrest.find("</v>")?;
+                    Some(decode_xml_entities(&vrest[..vend]))
+                });
+                match (cell_type, raw_v) {
+                    ("s", Some(idx_s)) => idx_s
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| shared.get(i).cloned())
+                        .unwrap_or_default(),
+                    ("b", Some(b)) => {
+                        if b.trim() == "1" {
+                            "DOĞRU".to_string()
+                        } else {
+                            "YANLIŞ".to_string()
+                        }
+                    }
+                    (_, Some(v)) => v,
+                    _ => String::new(),
+                }
+            };
+
+            if !value.is_empty() {
+                if row_cells.len() <= col_idx {
+                    row_cells.resize(col_idx + 1, String::new());
+                }
+                row_cells[col_idx] = value;
+            }
+            c_scan = &c_inner_all[c_close + 4..];
+        }
+
+        if row_cells.iter().any(|c| !c.is_empty()) {
+            rows.push(row_cells);
+        }
+        rest = &row_body[row_end + 6..];
+    }
+
+    let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    for r in &mut rows {
+        if r.len() < max_cols {
+            r.resize(max_cols, String::new());
+        }
+    }
+    rows
+}
+
+pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
+    let file = std::fs::File::open(path).map_err(|e| format!("XLSX açılamadı: {}", e))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| format!("Geçersiz XLSX arşivi: {}", e))?;
+
+    let shared = {
+        let mut ss_xml = String::new();
+        if let Ok(mut f) = archive.by_name("xl/sharedStrings.xml") {
+            let _ = f.read_to_string(&mut ss_xml);
+            parse_shared_strings_xml(&ss_xml)
+        } else {
+            Vec::new()
+        }
+    };
+
+    // İlişki haritası (rId -> target path)
+    let mut rel_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    {
+        let mut rels_xml = String::new();
+        if let Ok(mut f) = archive.by_name("xl/_rels/workbook.xml.rels") {
+            let _ = f.read_to_string(&mut rels_xml);
+            let mut scan = rels_xml.as_str();
+            while let Some(pos) = scan.find("<Relationship") {
+                let cand = &scan[pos..];
+                let Some(gt) = cand.find('>') else { break };
+                let tag = &cand[..gt];
+                if let (Some(id), Some(target)) = (xml_attr(tag, "Id"), xml_attr(tag, "Target")) {
+                    let norm = target.trim_start_matches('/');
+                    let full = if norm.starts_with("xl/") {
+                        norm.to_string()
+                    } else {
+                        format!("xl/{}", norm)
+                    };
+                    rel_map.insert(id.to_string(), full);
+                }
+                scan = &cand[gt + 1..];
+            }
+        }
+    }
+
+    // Çalışma sayfası sırası (xl/workbook.xml)
+    let mut sheet_entries: Vec<(String, String)> = Vec::new();
+    {
+        let mut wb_xml = String::new();
+        if let Ok(mut f) = archive.by_name("xl/workbook.xml") {
+            let _ = f.read_to_string(&mut wb_xml);
+            let mut scan = wb_xml.as_str();
+            while let Some(pos) = scan.find("<sheet") {
+                let cand = &scan[pos..];
+                let nb = cand.as_bytes().get(6).copied().unwrap_or(b' ');
+                if nb != b' ' && nb != b'>' && nb != b'/' {
+                    scan = &cand[6..];
+                    continue;
+                }
+                let Some(gt) = cand.find('>') else { break };
+                let tag = &cand[..gt];
+                if let Some(name) = xml_attr(tag, "name") {
+                    let rid = xml_attr(tag, "r:id").or_else(|| xml_attr(tag, "id"));
+                    if let Some(target) = rid.and_then(|r| rel_map.get(r)) {
+                        sheet_entries.push((decode_xml_entities(name), target.clone()));
+                    }
+                }
+                scan = &cand[gt + 1..];
+            }
+        }
+    }
+
+    // Yedek: doğrudan xl/worksheets/sheet*.xml taraması
+    if sheet_entries.is_empty() {
+        let mut names: Vec<String> = (0..archive.len())
+            .filter_map(|i| archive.by_index(i).ok().map(|f| f.name().to_string()))
+            .filter(|n| n.starts_with("xl/worksheets/sheet") && n.ends_with(".xml"))
+            .collect();
+        names.sort();
+        for (idx, p) in names.into_iter().enumerate() {
+            sheet_entries.push((format!("Sayfa{}", idx + 1), p));
+        }
+    }
+
+    if sheet_entries.is_empty() {
+        return Err("XLSX içinde okunabilir çalışma sayfası bulunamadı.".to_string());
+    }
+
+    let mut out = Vec::with_capacity(sheet_entries.len());
+    for (sheet_name, zip_path) in sheet_entries {
+        let mut xml = String::new();
+        if let Ok(mut f) = archive.by_name(&zip_path) {
+            f.read_to_string(&mut xml)
+                .map_err(|e| format!("Sayfa okunamadı ({}): {}", sheet_name, e))?;
+            let rows = parse_xlsx_sheet_xml(&xml, &shared);
+            out.push((sheet_name, rows));
+        }
+    }
+    if out.is_empty() {
+        return Err("XLSX sayfaları okunamadı.".to_string());
+    }
+    Ok(out)
+}
+
+fn escape_csv_cell(cell: &str) -> String {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\n') || cell.contains('\r') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+fn export_sheets_to_csv(sheets: &[(String, Vec<Vec<String>>)], target: &Path) -> Result<(), String> {
+    let mut out = String::from("\u{FEFF}");
+    let multi = sheets.len() > 1;
+    for (idx, (name, rows)) in sheets.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        if multi {
+            out.push_str(&format!("# {}\n", name));
+        }
+        for row in rows {
+            for (c, cell) in row.iter().enumerate() {
+                if c > 0 {
+                    out.push(',');
+                }
+                out.push_str(&escape_csv_cell(cell));
+            }
+            out.push_str("\r\n");
+        }
+    }
+    std::fs::write(target, out.as_bytes()).map_err(|e| format!("CSV kaydedilemedi: {}", e))
+}
+
+fn export_sheets_to_txt(sheets: &[(String, Vec<Vec<String>>)], target: &Path) -> Result<(), String> {
+    let mut out = String::from("\u{FEFF}");
+    let multi = sheets.len() > 1;
+    for (idx, (name, rows)) in sheets.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\n\n");
+        }
+        if multi {
+            out.push_str(&format!("=== {} ===\n", name));
+        }
+        for row in rows {
+            out.push_str(&row.join("\t"));
+            out.push('\n');
+        }
+    }
+    std::fs::write(target, out.as_bytes()).map_err(|e| format!("TXT kaydedilemedi: {}", e))
+}
+
+fn export_sheets_to_html(
+    sheets: &[(String, Vec<Vec<String>>)],
+    title: &str,
+    target: &Path,
+) -> Result<(), String> {
+    let mut sections = String::new();
+    for (name, rows) in sheets {
+        sections.push_str(&format!("<h2>{}</h2>\n<div class=\"wrap\"><table>\n", xml_escape(name)));
+        for (r_idx, row) in rows.iter().enumerate() {
+            let tag = if r_idx == 0 { "th" } else { "td" };
+            sections.push_str("<tr>");
+            for cell in row {
+                sections.push_str(&format!("<{}>{}</{}>", tag, xml_escape(cell), tag));
+            }
+            sections.push_str("</tr>\n");
+        }
+        sections.push_str("</table></div>\n");
+    }
+    let html = format!(
+        "<!DOCTYPE html>\n<html lang=\"tr\">\n<head>\n<meta charset=\"utf-8\">\n<title>{}</title>\n\
+         <style>body{{font-family:'Segoe UI',system-ui,sans-serif;margin:28px;background:#f8fafc;color:#0f172a;}}\
+         h1{{font-size:1.35rem;margin:0 0 18px;}}h2{{font-size:1.05rem;margin:22px 0 8px;color:#334155;}}\
+         .wrap{{overflow-x:auto;background:#fff;border:1px solid #e2e8f0;border-radius:10px;}}\
+         table{{border-collapse:collapse;width:100%;font-size:0.9rem;}}\
+         th,td{{border:1px solid #e2e8f0;padding:7px 11px;text-align:left;white-space:nowrap;}}\
+         th{{background:#f1f5f9;font-weight:600;}}tr:nth-child(even) td{{background:#f8fafc;}}</style>\n\
+         </head>\n<body><h1>{}</h1>\n{}</body>\n</html>\n",
+        xml_escape(title),
+        xml_escape(title),
+        sections
+    );
+    std::fs::write(target, html.as_bytes()).map_err(|e| format!("HTML kaydedilemedi: {}", e))
+}
+
+fn export_sheets_to_docx(
+    sheets: &[(String, Vec<Vec<String>>)],
+    target: &Path,
+) -> Result<(), String> {
+    let mut body = String::new();
+    for (idx, (name, rows)) in sheets.iter().enumerate() {
+        if idx > 0 {
+            body.push_str("<w:p><w:r><w:br w:type=\"page\"/></w:r></w:p>");
+        }
+        body.push_str(&format!(
+            "<w:p><w:r><w:rPr><w:b/><w:sz w:val=\"28\"/></w:rPr><w:t>{}</w:t></w:r></w:p>",
+            xml_escape(name)
+        ));
+        if rows.is_empty() {
+            continue;
+        }
+        body.push_str(
+            "<w:tbl><w:tblPr><w:tblBorders>\
+             <w:top w:val=\"single\" w:sz=\"4\" w:color=\"CBD5E1\"/>\
+             <w:left w:val=\"single\" w:sz=\"4\" w:color=\"CBD5E1\"/>\
+             <w:bottom w:val=\"single\" w:sz=\"4\" w:color=\"CBD5E1\"/>\
+             <w:right w:val=\"single\" w:sz=\"4\" w:color=\"CBD5E1\"/>\
+             <w:insideH w:val=\"single\" w:sz=\"4\" w:color=\"E2E8F0\"/>\
+             <w:insideV w:val=\"single\" w:sz=\"4\" w:color=\"E2E8F0\"/>\
+             </w:tblBorders></w:tblPr>",
+        );
+        for (r_idx, row) in rows.iter().enumerate() {
+            body.push_str("<w:tr>");
+            for cell in row {
+                let shd = if r_idx == 0 {
+                    "<w:tcPr><w:shd w:val=\"clear\" w:color=\"auto\" w:fill=\"F1F5F9\"/></w:tcPr>"
+                } else {
+                    ""
+                };
+                let bld = if r_idx == 0 { "<w:rPr><w:b/></w:rPr>" } else { "" };
+                body.push_str(&format!(
+                    "<w:tc>{}<w:p><w:r>{}<w:t xml:space=\"preserve\">{}</w:t></w:r></w:p></w:tc>",
+                    shd,
+                    bld,
+                    xml_escape(cell)
+                ));
+            }
+            body.push_str("</w:tr>");
+        }
+        body.push_str("</w:tbl>");
+    }
+
+    let doc_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">\
+         <w:body>{}<w:sectPr><w:pgSz w:w=\"11906\" w:h=\"16838\"/></w:sectPr></w:body></w:document>",
+        body
+    );
+    let types_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+        <Override PartName=\"/word/document.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml\"/>\
+        </Types>";
+    let rels_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/>\
+        </Relationships>";
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in [
+            ("[Content_Types].xml", types_xml.as_bytes()),
+            ("_rels/.rels", rels_xml.as_bytes()),
+            ("word/document.xml", doc_xml.as_bytes()),
+        ] {
+            zip.start_file(name, opts)
+                .map_err(|e| format!("DOCX paketi hatası: {}", e))?;
+            zip.write_all(data)
+                .map_err(|e| format!("DOCX yazma hatası: {}", e))?;
+        }
+        zip.finish().map_err(|e| format!("DOCX kapatılamadı: {}", e))?;
+    }
+    std::fs::write(target, buf.into_inner()).map_err(|e| format!("DOCX kaydedilemedi: {}", e))
+}
+
+fn export_sheets_to_json(
+    sheets: &[(String, Vec<Vec<String>>)],
+    target: &Path,
+) -> Result<(), String> {
+    let sheet_to_val = |rows: &[Vec<String>]| -> serde_json::Value {
+        if rows.is_empty() {
+            return serde_json::Value::Array(Vec::new());
+        }
+        let headers: Vec<String> = rows[0]
+            .iter()
+            .enumerate()
+            .map(|(i, h)| {
+                let t = h.trim();
+                if t.is_empty() {
+                    format!("Sutun_{}", i + 1)
+                } else {
+                    t.to_string()
+                }
+            })
+            .collect();
+        let mut arr = Vec::new();
+        for row in rows.iter().skip(1) {
+            let mut obj = serde_json::Map::new();
+            for (i, key) in headers.iter().enumerate() {
+                let v = row.get(i).cloned().unwrap_or_default();
+                obj.insert(key.clone(), serde_json::Value::String(v));
+            }
+            arr.push(serde_json::Value::Object(obj));
+        }
+        serde_json::Value::Array(arr)
+    };
+
+    let root = if sheets.len() == 1 {
+        sheet_to_val(&sheets[0].1)
+    } else {
+        let mut map = serde_json::Map::new();
+        for (name, rows) in sheets {
+            map.insert(name.clone(), sheet_to_val(rows));
+        }
+        serde_json::Value::Object(map)
+    };
+    let pretty = serde_json::to_string_pretty(&root)
+        .map_err(|e| format!("JSON oluşturulamadı: {}", e))?;
+    std::fs::write(target, pretty.as_bytes()).map_err(|e| format!("JSON kaydedilemedi: {}", e))
+}
+
+/// XLSX çalışma sayfalarını ızgara çizgili, başlıklı, otomatik dikey/yatay A4 PDF 1.4 olarak dışa aktarır.
+fn export_sheets_to_pdf(
+    sheets: &[(String, Vec<Vec<String>>)],
+    title: &str,
+    target: &Path,
+) -> Result<(), String> {
+    let mut doc = Document::with_version("1.4");
+    let pages_id = doc.new_object_id();
+
+    let encoding_id = doc.add_object(dictionary! {
+        "Type" => "Encoding",
+        "BaseEncoding" => "WinAnsiEncoding",
+        "Differences" => vec![
+            Object::Integer(0xD0), Object::Name(b"Gbreve".to_vec()),
+            Object::Integer(0xDD), Object::Name(b"Idotaccent".to_vec()),
+            Object::Integer(0xDE), Object::Name(b"Scedilla".to_vec()),
+            Object::Integer(0xF0), Object::Name(b"gbreve".to_vec()),
+            Object::Integer(0xFD), Object::Name(b"dotlessi".to_vec()),
+            Object::Integer(0xFE), Object::Name(b"scedilla".to_vec()),
+        ],
+    });
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => encoding_id,
+    });
+    let font_bold_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica-Bold",
+        "Encoding" => encoding_id,
+    });
+
+    let mut page_specs: Vec<(f32, f32, Vec<Operation>)> = Vec::new();
+    for (sheet_name, rows) in sheets {
+        let ncols = rows.iter().map(Vec::len).max().unwrap_or(1).max(1);
+        let landscape = ncols > 5;
+        let (pw, ph) = if landscape {
+            (841.89_f32, 595.28_f32)
+        } else {
+            (595.28_f32, 841.89_f32)
+        };
+        let margin = 36.0_f32;
+        let usable_w = pw - margin * 2.0;
+
+        // Sütun genişliklerini içerik uzunluğuna göre orantılı paylaştır
+        let mut weights = vec![6.0_f32; ncols];
+        for row in rows.iter().take(200) {
+            for (c, cell) in row.iter().enumerate() {
+                if c < ncols {
+                    let len = cell.chars().count().clamp(4, 34) as f32;
+                    if len > weights[c] {
+                        weights[c] = len;
+                    }
+                }
+            }
+        }
+        let sum_w: f32 = weights.iter().sum::<f32>().max(1.0);
+        let col_widths: Vec<f32> = weights
+            .iter()
+            .map(|w| (w / sum_w) * usable_w)
+            .collect();
+
+        let row_h = 18.0_f32;
+        let top_y = ph - margin - 24.0;
+        let usable_h = top_y - (margin + 22.0);
+        let rows_per_page = (usable_h / row_h).floor().max(1.0) as usize;
+        let header_row = rows.first().cloned().unwrap_or_default();
+        let data_rows: &[Vec<String>] = if rows.len() > 1 { &rows[1..] } else { &[] };
+        let data_per_page = rows_per_page.saturating_sub(1).max(1);
+
+        let chunks: Vec<&[Vec<String>]> = if data_rows.is_empty() {
+            vec![&[][..]]
+        } else {
+            data_rows.chunks(data_per_page).collect()
+        };
+
+        for chunk in chunks {
+            let mut ops = Vec::new();
+            let heading = if sheets.len() > 1 {
+                format!("{} — {}", title, sheet_name)
+            } else {
+                title.to_string()
+            };
+            ops.push(Operation::new("rg", vec![0.06_f32.into(), 0.09_f32.into(), 0.16_f32.into()]));
+            ops.push(Operation::new("BT", vec![]));
+            ops.push(Operation::new("Tf", vec![Object::Name(b"F2".to_vec()), 11.5_f32.into()]));
+            ops.push(Operation::new("Td", vec![margin.into(), (ph - margin - 6.0).into()]));
+            ops.push(Operation::new("Tj", vec![Object::string_literal(encode_pdf_turkish_winansi(&heading))]));
+            ops.push(Operation::new("ET", vec![]));
+
+            let mut all_page_rows: Vec<(&[String], bool)> = Vec::with_capacity(chunk.len() + 1);
+            if !header_row.is_empty() {
+                all_page_rows.push((&header_row, true));
+            }
+            for dr in chunk {
+                all_page_rows.push((dr, false));
+            }
+
+            let font_sz = if ncols > 10 { 7.2_f32 } else if ncols > 7 { 8.0_f32 } else { 8.8_f32 };
+            let mut y = top_y;
+            for (r_i, (cells, is_hdr)) in all_page_rows.iter().enumerate() {
+                let y_bot = y - row_h;
+                // Satır arka planı (başlık veya zebra)
+                if *is_hdr {
+                    ops.push(Operation::new("rg", vec![0.91_f32.into(), 0.94_f32.into(), 0.97_f32.into()]));
+                    ops.push(Operation::new("re", vec![margin.into(), y_bot.into(), usable_w.into(), row_h.into()]));
+                    ops.push(Operation::new("f", vec![]));
+                } else if r_i % 2 == 0 {
+                    ops.push(Operation::new("rg", vec![0.975_f32.into(), 0.985_f32.into(), 0.995_f32.into()]));
+                    ops.push(Operation::new("re", vec![margin.into(), y_bot.into(), usable_w.into(), row_h.into()]));
+                    ops.push(Operation::new("f", vec![]));
+                }
+                // Hücre metinleri + kenarlıklar
+                ops.push(Operation::new("RG", vec![0.80_f32.into(), 0.84_f32.into(), 0.89_f32.into()]));
+                ops.push(Operation::new("w", vec![0.5_f32.into()]));
+                let mut x = margin;
+                for (c, &cw) in col_widths.iter().enumerate() {
+                    ops.push(Operation::new("re", vec![x.into(), y_bot.into(), cw.into(), row_h.into()]));
+                    ops.push(Operation::new("S", vec![]));
+                    if let Some(txt) = cells.get(c) {
+                        if !txt.is_empty() {
+                            let max_chars = ((cw - 6.0) / (font_sz * 0.54)).floor().max(2.0) as usize;
+                            let clipped = if txt.chars().count() > max_chars {
+                                let mut s: String = txt.chars().take(max_chars.saturating_sub(1)).collect();
+                                s.push('…');
+                                s
+                            } else {
+                                txt.clone()
+                            };
+                            ops.push(Operation::new("rg", vec![0.08_f32.into(), 0.11_f32.into(), 0.18_f32.into()]));
+                            ops.push(Operation::new("BT", vec![]));
+                            ops.push(Operation::new(
+                                "Tf",
+                                vec![
+                                    Object::Name(if *is_hdr { b"F2".to_vec() } else { b"F1".to_vec() }),
+                                    font_sz.into(),
+                                ],
+                            ));
+                            ops.push(Operation::new(
+                                "Td",
+                                vec![(x + 3.5).into(), (y_bot + 5.5).into()],
+                            ));
+                            ops.push(Operation::new(
+                                "Tj",
+                                vec![Object::string_literal(encode_pdf_turkish_winansi(&clipped))],
+                            ));
+                            ops.push(Operation::new("ET", vec![]));
+                        }
+                    }
+                    x += cw;
+                }
+                y = y_bot;
+            }
+            page_specs.push((pw, ph, ops));
+        }
+    }
+
+    let total_pages = page_specs.len().max(1);
+    let mut kids: Vec<Object> = Vec::with_capacity(total_pages);
+    for (p_idx, (pw, ph, mut ops)) in page_specs.into_iter().enumerate() {
+        let footer = format!("Sayfa {} / {}", p_idx + 1, total_pages);
+        ops.push(Operation::new("rg", vec![0.42_f32.into(), 0.46_f32.into(), 0.54_f32.into()]));
+        ops.push(Operation::new("BT", vec![]));
+        ops.push(Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 8.5_f32.into()]));
+        ops.push(Operation::new("Td", vec![(pw * 0.5 - 24.0).into(), 18.0_f32.into()]));
+        ops.push(Operation::new("Tj", vec![Object::string_literal(encode_pdf_turkish_winansi(&footer))]));
+        ops.push(Operation::new("ET", vec![]));
+
+        let content_bytes = Content { operations: ops }
+            .encode()
+            .map_err(|e| format!("PDF içeriği kodlanamadı: {}", e))?;
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+        let res_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id, "F2" => font_bold_id },
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), pw.into(), ph.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+        kids.push(page_id.into());
+    }
+
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => kids,
+            "Count" => total_pages as i64,
+        }),
+    );
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let mut out = Vec::new();
+    doc.save_to(&mut out)
+        .map_err(|e| format!("PDF oluşturulamadı: {}", e))?;
+    std::fs::write(target, out).map_err(|e| format!("PDF yazılamadı: {}", e))
+}
+
+fn parse_delimited_text(raw: &str) -> Vec<Vec<String>> {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let first_line = text.lines().next().unwrap_or("");
+    let tabs = first_line.matches('\t').count();
+    let semis = first_line.matches(';').count();
+    let commas = first_line.matches(',').count();
+    let sep = if tabs > semis && tabs > commas {
+        '\t'
+    } else if semis > commas {
+        ';'
+    } else {
+        ','
+    };
+
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_quotes {
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    cell.push('"');
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            } else {
+                cell.push(ch);
+            }
+        } else if ch == '"' && cell.is_empty() {
+            in_quotes = true;
+        } else if ch == sep {
+            row.push(std::mem::take(&mut cell));
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 1;
+            }
+            row.push(std::mem::take(&mut cell));
+            if row.iter().any(|c| !c.is_empty()) {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+        } else {
+            cell.push(ch);
+        }
+        i += 1;
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        if row.iter().any(|c| !c.is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) -> Result<(), String> {
+    let safe_name: String = sheet_name
+        .chars()
+        .filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']'))
+        .take(31)
+        .collect();
+    let sname = if safe_name.is_empty() { "Sayfa1" } else { &safe_name };
+
+    let mut sheet_data = String::new();
+    for (r_idx, row) in rows.iter().enumerate() {
+        let r_num = r_idx + 1;
+        sheet_data.push_str(&format!("<row r=\"{}\">", r_num));
+        for (c_idx, val) in row.iter().enumerate() {
+            if val.is_empty() {
+                continue;
+            }
+            let coord = format!("{}{}", col_index_to_excel_letters(c_idx), r_num);
+            if let Ok(num) = val.trim().parse::<f64>() {
+                if num.is_finite() {
+                    sheet_data.push_str(&format!("<c r=\"{}\"><v>{}</v></c>", coord, num));
+                    continue;
+                }
+            }
+            sheet_data.push_str(&format!(
+                "<c r=\"{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
+                coord,
+                xml_escape(val)
+            ));
+        }
+        sheet_data.push_str("</row>");
+    }
+
+    let sheet_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+         <sheetData>{}</sheetData></worksheet>",
+        sheet_data
+    );
+    let wb_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+         <sheets><sheet name=\"{}\" sheetId=\"1\" r:id=\"rId1\"/></sheets></workbook>",
+        xml_escape(sname)
+    );
+    let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+        </Relationships>";
+    let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
+        <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>\
+        </Relationships>";
+    let types_xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+        <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+        <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+        <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+        <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+        <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+        </Types>";
+
+    let mut buf = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut buf);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        for (name, data) in [
+            ("[Content_Types].xml", types_xml.as_bytes()),
+            ("_rels/.rels", root_rels.as_bytes()),
+            ("xl/workbook.xml", wb_xml.as_bytes()),
+            ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
+            ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+        ] {
+            zip.start_file(name, opts)
+                .map_err(|e| format!("XLSX paketi hatası: {}", e))?;
+            zip.write_all(data)
+                .map_err(|e| format!("XLSX yazma hatası: {}", e))?;
+        }
+        zip.finish().map_err(|e| format!("XLSX kapatılamadı: {}", e))?;
+    }
+    std::fs::write(target, buf.into_inner()).map_err(|e| format!("XLSX kaydedilemedi: {}", e))
 }

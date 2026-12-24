@@ -843,6 +843,38 @@ fn test_quick_convert_targets_and_end_to_end_formats() {
     assert!(img_ico.is_file());
     let img_pdf = execute_quick_convert(&single_png, QuickTargetKind::ImageToPdf).unwrap();
     assert!(std::fs::read(&img_pdf).unwrap().starts_with(b"%PDF-"));
+
+    // 6) CSV -> XLSX -> PDF / CSV / HTML / DOCX / TXT / JSON tam gidiş-dönüş (Türkçe karakterli!)
+    let csv_src = dir.path().join("satis_raporu.csv");
+    std::fs::write(
+        &csv_src,
+        "Ürün;Şehir;Adet;Tutar\nEşarp İpek;İstanbul;12;4800\nŞal Kaşmir;İzmir;8;3200\n",
+    )
+    .unwrap();
+    let csv_t = quick_convert_targets_for_path(&csv_src);
+    assert!(csv_t.iter().any(|t| t.kind == QuickTargetKind::CsvToXlsx));
+    let xlsx_out = execute_quick_convert(&csv_src, QuickTargetKind::CsvToXlsx).unwrap();
+    assert!(xlsx_out.is_file());
+
+    let xlsx_t = quick_convert_targets_for_path(&xlsx_out);
+    assert_eq!(xlsx_t.len(), 6);
+    assert_eq!(xlsx_t[0].short_label, "PDF");
+    assert_eq!(xlsx_t[1].short_label, "CSV");
+
+    let x_pdf = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToPdf).unwrap();
+    assert!(std::fs::read(&x_pdf).unwrap().starts_with(b"%PDF-"));
+    let x_csv = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToCsv).unwrap();
+    let csv_back = std::fs::read_to_string(&x_csv).unwrap();
+    assert!(csv_back.contains("İstanbul") && csv_back.contains("4800"));
+    let x_html = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToHtml).unwrap();
+    assert!(std::fs::read_to_string(&x_html).unwrap().contains("<table>"));
+    let x_docx = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToDocx).unwrap();
+    assert!(x_docx.is_file());
+    let x_txt = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToTxt).unwrap();
+    assert!(std::fs::read_to_string(&x_txt).unwrap().contains("İzmir"));
+    let x_json = execute_quick_convert(&xlsx_out, QuickTargetKind::XlsxToJson).unwrap();
+    let json_txt = std::fs::read_to_string(&x_json).unwrap();
+    assert!(json_txt.contains("Eşarp İpek") && json_txt.contains("4800"));
 }
 
 #[test]

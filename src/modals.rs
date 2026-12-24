@@ -801,6 +801,38 @@ fn draw_settings_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
                 }
             }
 
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let mut classic_on = crate::win_chrome::is_win11_classic_context_menu_enabled();
+                let cb_w11 = ui
+                    .checkbox(
+                        &mut classic_on,
+                        "Windows 11'de ana sağ tık menüsünde doğrudan göster",
+                    )
+                    .on_hover_text(
+                        "Windows 11 masaüstü uygulamalarını varsayılan olarak 'Daha fazla seçenek göster' altına koyar. \
+                         Bunu açtığınızda 'AnvilPress ile Dönüştür' ilk sağ tıkta doğrudan görünür.",
+                    );
+                if cb_w11.changed() {
+                    match crate::win_chrome::set_win11_classic_context_menu(classic_on) {
+                        Ok(()) => {
+                            crate::win_chrome::restart_explorer_shell();
+                            app.status_msg = Some((
+                                if classic_on {
+                                    "Windows 11 ana sağ tık menüsü etkinleştirildi (Explorer yenilendi).".into()
+                                } else {
+                                    "Windows 11 varsayılan sağ tık menüsüne dönüldü (Explorer yenilendi).".into()
+                                },
+                                false,
+                            ));
+                        }
+                        Err(err) => {
+                            app.status_msg = Some((err, true));
+                        }
+                    }
+                }
+            });
+
             ui.add_space(10.0);
             ui.separator();
             ui.add_space(6.0);

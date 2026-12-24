@@ -994,14 +994,14 @@ impl QuickConvertWheelApp {
         painter.text(
             Pos2::new(card.center().x, card.min.y + 88.0),
             Align2::CENTER_CENTER,
-            "Desteklenenler: PDF, PNG, JPG, WEBP, BMP,",
+            "Desteklenenler: PDF, XLSX, XLSM, CSV, DOCX,",
             regular_font(10.0),
             pal.text_muted,
         );
         painter.text(
             Pos2::new(card.center().x, card.min.y + 104.0),
             Align2::CENTER_CENTER,
-            "GIF, ICO, DOCX, TXT, MD, CSV, HTML, RTF",
+            "PNG, JPG, WEBP, BMP, GIF, ICO, TXT, MD, HTML, RTF",
             regular_font(10.0),
             pal.text_muted,
         );
@@ -1236,6 +1236,16 @@ fn paint_quick_icon(painter: &Painter, rect: Rect, kind: QuickIconKind, col: Col
             painter.line_segment([Pos2::new(c.x + 7.0, c.y), Pos2::new(c.x + 3.5, c.y - 4.0)], st);
             painter.line_segment([Pos2::new(c.x + 7.0, c.y), Pos2::new(c.x + 3.5, c.y + 4.0)], st);
             painter.line_segment([Pos2::new(c.x + 1.5, c.y - 5.0), Pos2::new(c.x - 1.5, c.y + 5.0)], thin);
+        }
+        QuickIconKind::Table => {
+            let tbl = Rect::from_center_size(c, Vec2::new(s * 0.84, s * 0.72));
+            painter.rect_stroke(tbl, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+            let y1 = tbl.min.y + tbl.height() * 0.36;
+            let y2 = tbl.min.y + tbl.height() * 0.68;
+            painter.line_segment([Pos2::new(tbl.min.x, y1), Pos2::new(tbl.max.x, y1)], thin);
+            painter.line_segment([Pos2::new(tbl.min.x, y2), Pos2::new(tbl.max.x, y2)], thin);
+            let x1 = tbl.min.x + tbl.width() * 0.38;
+            painter.line_segment([Pos2::new(x1, tbl.min.y), Pos2::new(x1, tbl.max.y)], thin);
         }
     }
 }

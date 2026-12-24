@@ -670,6 +670,72 @@ mod imp {
         false
     }
 
+    const WIN11_CLASSIC_MENU_ROOT: &str = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
+    const WIN11_CLASSIC_MENU_INPROC: &str = r"Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32";
+
+    /// Windows 11'de tüm sağ tık öğelerinin "Daha fazla seçenek göster" olmadan doğrudan ana menüde gösterilme durumunu okur.
+    pub fn is_win11_classic_context_menu_enabled() -> bool {
+        let w_key = to_wide(WIN11_CLASSIC_MENU_INPROC);
+        let mut h: isize = 0;
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, w_key.as_ptr(), 0, KEY_READ, &mut h) } == 0 {
+            unsafe {
+                RegCloseKey(h);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Windows 11'de ana sağ tık menüsü tercihini (kullanıcı profili HKCU) güvenli şekilde açar veya eski haline döndürür.
+    pub fn set_win11_classic_context_menu(enable: bool) -> Result<(), String> {
+        if enable {
+            let w_key = to_wide(WIN11_CLASSIC_MENU_INPROC);
+            let mut h: isize = 0;
+            let rc = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    w_key.as_ptr(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    KEY_WRITE,
+                    std::ptr::null(),
+                    &mut h,
+                    std::ptr::null_mut(),
+                )
+            };
+            if rc != 0 {
+                return Err(format!("Ana sağ tık menü tercihi yazılamadı (kod: {}).", rc));
+            }
+            let r = reg_set_sz(h, None, "");
+            unsafe {
+                RegCloseKey(h);
+            }
+            r?;
+        } else {
+            let w_root = to_wide(WIN11_CLASSIC_MENU_ROOT);
+            let rc = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w_root.as_ptr()) };
+            if rc != 0 && rc != 2 {
+                return Err(format!("Menü tercihi sıfırlanamadı (kod: {}).", rc));
+            }
+        }
+        unsafe {
+            SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, std::ptr::null(), std::ptr::null());
+        }
+        Ok(())
+    }
+
+    /// Değişikliğin hemen görünmesi için Windows Explorer kabuğunu nazikçe yeniler.
+    pub fn restart_explorer_shell() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new("cmd.exe")
+            .args(["/C", "taskkill /F /IM explorer.exe >nul 2>&1 & start explorer.exe"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+
     pub fn open_file_default(path: &std::path::Path) {
         let op = to_wide("open");
         let file = to_wide(&path.to_string_lossy());
@@ -716,14 +782,22 @@ mod imp {
     pub fn is_desktop_context_menu_registered() -> bool {
         false
     }
+    pub fn is_win11_classic_context_menu_enabled() -> bool {
+        false
+    }
+    pub fn set_win11_classic_context_menu(_: bool) -> Result<(), String> {
+        Err("Yalnızca Windows'ta desteklenir.".to_string())
+    }
+    pub fn restart_explorer_shell() {}
     pub fn open_file_default(_: &Path) {}
     pub fn reveal_in_explorer(_: &Path) {}
 }
 
 pub use imp::{
     cursor_centered_window_pos, ensure_icon_applied, ensure_safe_file_drop_registered, init_aumid,
-    is_desktop_context_menu_registered, open_file_default, prepare_transparent_wheel_window,
-    register_desktop_context_menu, reveal_in_explorer, sync_window_frame, take_dropped_files,
+    is_desktop_context_menu_registered, is_win11_classic_context_menu_enabled, open_file_default,
+    prepare_transparent_wheel_window, register_desktop_context_menu, restart_explorer_shell,
+    reveal_in_explorer, set_win11_classic_context_menu, sync_window_frame, take_dropped_files,
     unregister_desktop_context_menu,
 };
 
