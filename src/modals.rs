@@ -17,7 +17,7 @@ use crate::pdf_engine::{
     CompressionPreset, FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind,
     StampPlacement,
 };
-use crate::print::{dispatch_print_job, PrintRangeMode};
+use crate::print::PrintRangeMode;
 use crate::theme::{
     bold_font, fluent_primary_btn, fluent_secondary_btn, paint_badge, regular_font, PressPalette,
     ThemeMode,
@@ -124,7 +124,35 @@ pub fn build_feedback_markdown(
     md
 }
 
-/// GitHub Issues yeni sorun bağlantısını (URL kodlanmış title, body, labels) üretir.
+const MAX_GITHUB_ISSUE_URL_BYTES: usize = 1900;
+
+fn truncate_to_encoded_budget(input: &str, max_encoded_bytes: usize) -> String {
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in input.chars() {
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        let enc_len: usize = s
+            .as_bytes()
+            .iter()
+            .map(|&b| {
+                if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                    1
+                } else {
+                    3
+                }
+            })
+            .sum();
+        if used + enc_len > max_encoded_bytes {
+            break;
+        }
+        out.push(ch);
+        used += enc_len;
+    }
+    out
+}
+
+/// GitHub Issues yeni sorun bağlantısını (URL kodlanmış title, body, labels; <= 1900 bayt) üretir.
 pub fn build_github_issue_url(
     category: FeedbackCategory,
     title: &str,
@@ -132,18 +160,34 @@ pub fn build_github_issue_url(
     include_system_info: bool,
     sys: &FeedbackSystemInfo,
 ) -> String {
-    let clean_title = if title.trim().is_empty() {
+    let raw_title = if title.trim().is_empty() {
         format!("[{}] AnvilPress Geri Bildirim", category.label_tr())
     } else {
         title.trim().to_string()
     };
+    let clean_title = truncate_to_encoded_budget(&raw_title, 240);
     let body = build_feedback_markdown(category, &clean_title, description, include_system_info, sys);
-    format!(
-        "https://github.com/mertdmrc8/AnvilPress/issues/new?title={}&body={}&labels={}",
-        percent_encode_uri(&clean_title),
-        percent_encode_uri(&body),
-        percent_encode_uri(category.github_label())
-    )
+    let prefix = format!(
+        "https://github.com/mertdmrc8/AnvilPress/issues/new?title={}&body=",
+        percent_encode_uri(&clean_title)
+    );
+    let suffix = format!("&labels={}", percent_encode_uri(category.github_label()));
+    let body_budget = MAX_GITHUB_ISSUE_URL_BYTES.saturating_sub(prefix.len() + suffix.len());
+    let enc_body_full = percent_encode_uri(&body);
+    let final_enc_body = if enc_body_full.len() <= body_budget {
+        enc_body_full
+    } else {
+        let ellipsis = "\n...(kisaltildi)";
+        let ell_enc = percent_encode_uri(ellipsis);
+        if body_budget > ell_enc.len() {
+            let trimmed = truncate_to_encoded_budget(&body, body_budget - ell_enc.len());
+            format!("{}{}", percent_encode_uri(&trimmed), ell_enc)
+        } else {
+            let trimmed = truncate_to_encoded_budget(&body, body_budget);
+            percent_encode_uri(&trimmed)
+        }
+    };
+    format!("{}{}{}", prefix, final_enc_body, suffix)
 }
 
 pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
@@ -1318,29 +1362,17 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
                     ui.add_space(16.0);
                     ui.horizontal(|ui| {
                         let ok_pages = resolved.as_ref().ok().cloned();
-                        ui.add_enabled_ui(ok_pages.is_some(), |ui| {
-                            if fluent_primary_btn(ui, pal.accent, "Yazdır", 104.0).clicked() {
-                                if let Some(pages) = ok_pages {
-                                    match dispatch_print_job(
-                                        &app.ws,
-                                        &pages,
-                                        &app.print_state.selected_printer,
-                                        app.print_state.copies,
-                                    ) {
-                                        Ok(()) => {
-                                            app.status_msg = Some((
-                                                format!(
-                                                    "Yazdırma işi gönderildi ({} sayfa).",
-                                                    pages.len()
-                                                ),
-                                                false,
-                                            ));
-                                            close_now = true;
-                                        }
-                                        Err(e) => {
-                                            app.print_state.status_msg = Some(e);
-                                        }
-                                    }
+                        let can_print = ok_pages.is_some() && !app.print_state.printing && app.ws.bytes.is_some();
+                        ui.add_enabled_ui(can_print, |ui| {
+                            let lbl = if app.print_state.printing {
+                                "Yazdırılıyor..."
+                            } else {
+                                "Yazdır"
+                            };
+                            if fluent_primary_btn(ui, pal.accent, lbl, 114.0).clicked() {
+                                if let (Some(pages), Some(data)) = (ok_pages, app.ws.bytes.as_ref()) {
+                                    app.print_state
+                                        .start_print_job_async(Arc::clone(data), pages, ctx);
                                 }
                             }
                         });
@@ -4469,10 +4501,17 @@ fn draw_feedback_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
             app.feedback_state.include_system_info,
             &sys_info,
         );
-        crate::win_chrome::open_url(&url);
-        let msg = "GitHub sorun bildirim sayfası tarayıcıda açıldı.".to_string();
-        app.feedback_state.status = Some((msg.clone(), false));
-        app.status_msg = Some((msg, false));
+        match crate::win_chrome::open_url(&url) {
+            Ok(()) => {
+                let msg = "GitHub sorun bildirim sayfası tarayıcıda açıldı.".to_string();
+                app.feedback_state.status = Some((msg.clone(), false));
+                app.status_msg = Some((msg, false));
+            }
+            Err(e) => {
+                app.feedback_state.status = Some((e.clone(), true));
+                app.status_msg = Some((e, true));
+            }
+        }
     } else if copy_report {
         let md = build_feedback_markdown(
             app.feedback_state.category,

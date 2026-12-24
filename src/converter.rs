@@ -1,23 +1,141 @@
 //! AnvilPress yerel biçim dönüştürücü (`O(1)` tek ayrıştırma + şeffaf PNG beyaz arka planlı birleştirme):
 //! `PDF → DOCX`, `PDF → TXT`, `PDF → PNG (.zip)`, `PDF → JPEG (.zip)` ve `PNG/JPEG → PDF`.
 
+use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ColorType, ImageEncoder, ImageFormat};
+use image::{ColorType, DynamicImage, ImageEncoder, ImageFormat};
 use lopdf::content::{Content, Operation};
 use lopdf::{dictionary, Document, Object, Stream};
+use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::pdf_engine::{
-    compress_pdf_bytes, compress_pdf_bytes_batch, extract_all_pages_text_from_slice,
-    merge_pdf_files_to_path, run_windows_ocr_on_bytes, CompressionPreset, PdfWorkspace,
-    RenderEngine,
+    checked_rgb_len, compress_pdf_bytes, compress_pdf_bytes_batch,
+    extract_all_pages_text_from_slice, merge_pdf_files_to_path, pdf_page_count_from_slice,
+    run_windows_ocr_on_bytes, safe_image_limits, CompressionPreset, PdfWorkspace, RenderEngine,
 };
+
+const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_XLSX_COLS: usize = 16_384;
+const MAX_XLSX_CELLS: usize = 2_000_000;
+static MERGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn open_image_safe(src: &Path) -> Result<DynamicImage, String> {
+    let mut dim_reader = image::ImageReader::open(src)
+        .map_err(|e| format!("Görsel açılamadı ({}): {}", src.display(), e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Görsel biçimi belirlenemedi ({}): {}", src.display(), e))?;
+    dim_reader.limits(safe_image_limits());
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Görsel boyutları okunamadı ({}): {}", src.display(), e))?;
+    let _ = checked_rgb_len(w, h)?;
+
+    let mut reader = image::ImageReader::open(src)
+        .map_err(|e| format!("Görsel açılamadı ({}): {}", src.display(), e))?
+        .with_guessed_format()
+        .map_err(|e| format!("Görsel biçimi belirlenemedi ({}): {}", src.display(), e))?;
+    reader.limits(safe_image_limits());
+    reader
+        .decode()
+        .map_err(|e| format!("Görsel çözümlenemedi ({}): {}", src.display(), e))
+}
+
+fn read_zip_entry_to_string_capped<R: Read>(mut reader: R, label: &str) -> Result<String, String> {
+    let mut buf = Vec::new();
+    reader
+        .by_ref()
+        .take(MAX_XML_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("{} okunamadı: {}", label, e))?;
+    if buf.len() as u64 > MAX_XML_BYTES {
+        return Err(format!(
+            "{} maksimum güvenli boyutu (32 MiB) aşıyor.",
+            label
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("{} geçersiz UTF-8: {}", label, e))
+}
+
+fn cp1254_byte_to_char(b: u8) -> char {
+    match b {
+        0x00..=0x7F => b as char,
+        0x80 => '\u{20AC}', // €
+        0x82 => '\u{201A}', // ‚
+        0x83 => '\u{0192}', // ƒ
+        0x84 => '\u{201E}', // „
+        0x85 => '\u{2026}', // …
+        0x86 => '\u{2020}', // †
+        0x87 => '\u{2021}', // ‡
+        0x88 => '\u{02C6}', // ˆ
+        0x89 => '\u{2030}', // ‰
+        0x8A => '\u{0160}', // Š
+        0x8B => '\u{2039}', // ‹
+        0x8C => '\u{0152}', // Œ
+        0x91 => '\u{2018}', // ‘
+        0x92 => '\u{2019}', // ’
+        0x93 => '\u{201C}', // “
+        0x94 => '\u{201D}', // ”
+        0x95 => '\u{2022}', // •
+        0x96 => '\u{2013}', // –
+        0x97 => '\u{2014}', // —
+        0x98 => '\u{02DC}', // ˜
+        0x99 => '\u{2122}', // ™
+        0x9A => '\u{0161}', // š
+        0x9B => '\u{203A}', // ›
+        0x9C => '\u{0153}', // œ
+        0x9F => '\u{0178}', // Ÿ
+        0x81 | 0x8D | 0x8E | 0x8F | 0x90 | 0x9D | 0x9E => '\u{FFFD}',
+        0xD0 => 'Ğ',
+        0xDD => 'İ',
+        0xDE => 'Ş',
+        0xF0 => 'ğ',
+        0xFD => 'ı',
+        0xFE => 'ş',
+        other => other as char,
+    }
+}
+
+pub(crate) fn decode_text_bytes_turkish(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return s.to_string();
+        }
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let u16s = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+        return char::decode_utf16(u16s)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect();
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        let u16s = rest
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]));
+        return char::decode_utf16(u16s)
+            .map(|r| r.unwrap_or('\u{FFFD}'))
+            .collect();
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return s.to_string();
+    }
+    bytes.iter().map(|&b| cp1254_byte_to_char(b)).collect()
+}
+
+pub(crate) fn read_text_file_turkish(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Metin dosyası okunamadı ({}): {}", path.display(), e))?;
+    Ok(decode_text_bytes_turkish(&bytes))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConversionKind {
@@ -110,7 +228,11 @@ pub fn export_pdf_bytes_to_images_zip(
     for idx in 0..page_count {
         let (w, h, rgba) = engine.render_rgba(1, Arc::clone(&data), idx, 1650)?;
         let encoded = if as_jpeg {
-            let mut rgb = Vec::with_capacity(w * h * 3);
+            let rgb_len = w
+                .checked_mul(h)
+                .and_then(|px| px.checked_mul(3))
+                .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
+            let mut rgb = Vec::with_capacity(rgb_len);
             for px in rgba.chunks_exact(4) {
                 rgb.push(px[0]);
                 rgb.push(px[1]);
@@ -147,11 +269,11 @@ pub fn export_images_to_pdf(sources: &[PathBuf], target: &Path) -> Result<(), St
     let mut kids: Vec<Object> = Vec::new();
 
     for src in sources {
-        let dyn_img = image::open(src)
-            .map_err(|e| format!("Görsel açılamadı ({}): {}", src.display(), e))?;
+        let dyn_img = open_image_safe(src)?;
         let rgba = dyn_img.to_rgba8();
         let (iw, ih) = rgba.dimensions();
-        let mut rgb_buf = Vec::with_capacity((iw * ih * 3) as usize);
+        let (_, rgb_len) = checked_rgb_len(iw, ih)?;
+        let mut rgb_buf = Vec::with_capacity(rgb_len);
         for px in rgba.pixels() {
             let a = px[3] as u16;
             let inv = 255 - a;
@@ -397,6 +519,8 @@ pub struct BatchConvertResult {
     #[allow(dead_code)]
     pub outputs: Vec<PathBuf>,
     pub summary: String,
+    pub failed_count: usize,
+    pub error_details: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -984,7 +1108,11 @@ fn render_single_pdf_page_image(
     let mut engine = RenderEngine::default();
     let (w, h, rgba) = engine.render_rgba(1, data, 0, 1800)?;
     if as_jpeg {
-        let mut rgb = Vec::with_capacity(w * h * 3);
+        let rgb_len = w
+            .checked_mul(h)
+            .and_then(|px| px.checked_mul(3))
+            .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
+        let mut rgb = Vec::with_capacity(rgb_len);
         for px in rgba.chunks_exact(4) {
             rgb.push(px[0]);
             rgb.push(px[1]);
@@ -1004,14 +1132,22 @@ fn render_single_pdf_page_image(
     }
 }
 
+fn normalize_image_to_8bit(img: DynamicImage) -> DynamicImage {
+    if img.color().has_alpha() {
+        DynamicImage::ImageRgba8(img.to_rgba8())
+    } else {
+        DynamicImage::ImageRgb8(img.to_rgb8())
+    }
+}
+
 fn convert_image_file(source: &Path, target: &Path, format: ImageFormat) -> Result<(), String> {
-    let img = image::open(source)
-        .map_err(|e| format!("Görsel açılamadı: {}", e))?;
+    let img = open_image_safe(source)?;
     match format {
         ImageFormat::Jpeg => {
             let rgba = img.to_rgba8();
             let (iw, ih) = rgba.dimensions();
-            let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+            let (_, rgb_len) = checked_rgb_len(iw, ih)?;
+            let mut rgb = Vec::with_capacity(rgb_len);
             for px in rgba.pixels() {
                 let a = px[3] as u16;
                 let inv = 255 - a;
@@ -1031,10 +1167,13 @@ fn convert_image_file(source: &Path, target: &Path, format: ImageFormat) -> Resu
             } else {
                 img
             };
-            resized
+            DynamicImage::ImageRgba8(resized.to_rgba8())
                 .save_with_format(target, ImageFormat::Ico)
                 .map_err(|e| format!("ICO kaydedilemedi: {}", e))
         }
+        ImageFormat::Bmp | ImageFormat::WebP => normalize_image_to_8bit(img)
+            .save_with_format(target, format)
+            .map_err(|e| format!("Görsel kaydedilemedi: {}", e)),
         other => img
             .save_with_format(target, other)
             .map_err(|e| format!("Görsel kaydedilemedi: {}", e)),
@@ -1084,25 +1223,29 @@ fn decode_xml_entities(s: &str) -> String {
     out
 }
 
-fn extract_text_from_docx(path: &Path) -> Result<String, String> {
+pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
     let file = std::fs::File::open(path).map_err(|e| format!("DOCX açılamadı: {}", e))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Geçersiz DOCX arşivi: {}", e))?;
-    let mut xml = String::new();
-    archive
+    let entry = archive
         .by_name("word/document.xml")
-        .map_err(|_| "DOCX içinde word/document.xml bulunamadı.".to_string())?
-        .read_to_string(&mut xml)
-        .map_err(|e| format!("DOCX okunamadı: {}", e))?;
+        .map_err(|_| "DOCX içinde word/document.xml bulunamadı.".to_string())?;
+    let xml = read_zip_entry_to_string_capped(entry, "word/document.xml")?;
 
     let mut out = String::new();
     let mut in_tag = false;
     let mut tag = String::new();
     let mut buf = String::new();
+    let mut in_t = false;
+    let mut del_depth: usize = 0;
+    let mut instr_depth: usize = 0;
+
     for ch in xml.chars() {
         if ch == '<' {
             if !buf.is_empty() {
-                out.push_str(&decode_xml_entities(&buf));
+                if in_t && del_depth == 0 && instr_depth == 0 {
+                    out.push_str(&decode_xml_entities(&buf));
+                }
                 buf.clear();
             }
             in_tag = true;
@@ -1110,10 +1253,31 @@ fn extract_text_from_docx(path: &Path) -> Result<String, String> {
         } else if ch == '>' {
             in_tag = false;
             let t = tag.trim();
-            if t == "/w:p" || t.starts_with("w:br") || t == "/w:tr" {
-                out.push('\n');
-            } else if t.starts_with("w:tab") || t == "/w:tc" {
-                out.push('\t');
+            let is_closing = t.starts_with('/');
+            let self_closing = !is_closing && t.ends_with('/');
+            let name_raw = t.trim_start_matches('/');
+            let tag_name = name_raw
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next()
+                .unwrap_or("");
+            match (is_closing, self_closing, tag_name) {
+                (false, false, "w:t") => in_t = true,
+                (true, _, "w:t") => in_t = false,
+                (false, false, "w:del" | "w:delText") => del_depth += 1,
+                (true, _, "w:del" | "w:delText") => del_depth = del_depth.saturating_sub(1),
+                (false, false, "w:instrText") => instr_depth += 1,
+                (true, _, "w:instrText") => instr_depth = instr_depth.saturating_sub(1),
+                (true, _, "w:p" | "w:tr") | (false, _, "w:br")
+                    if del_depth == 0 && instr_depth == 0 =>
+                {
+                    out.push('\n');
+                }
+                (false, _, "w:tab") | (true, _, "w:tc")
+                    if del_depth == 0 && instr_depth == 0 =>
+                {
+                    out.push('\t');
+                }
+                _ => {}
             }
         } else if in_tag {
             tag.push(ch);
@@ -1121,7 +1285,7 @@ fn extract_text_from_docx(path: &Path) -> Result<String, String> {
             buf.push(ch);
         }
     }
-    if !buf.is_empty() {
+    if !buf.is_empty() && in_t && del_depth == 0 && instr_depth == 0 {
         out.push_str(&decode_xml_entities(&buf));
     }
     Ok(out)
@@ -1236,39 +1400,45 @@ fn strip_html_or_rtf_to_text(path: &Path, raw: &str) -> String {
     raw.to_string()
 }
 
-fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
+pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity(text.len());
     for ch in text.chars() {
-        let b = match ch {
-            '\u{0020}'..='\u{007E}' => ch as u8,
-            'Ç' => 0xC7,
-            'ç' => 0xE7,
-            'Ö' => 0xD6,
-            'ö' => 0xF6,
-            'Ü' => 0xDC,
-            'ü' => 0xFC,
-            'Ğ' => 0xD0,
-            'ğ' => 0xF0,
-            'İ' => 0xDD,
-            'ı' => 0xFD,
-            'Ş' => 0xDE,
-            'ş' => 0xFE,
-            '€' => 0x80,
-            '–' => 0x96,
-            '—' => 0x97,
-            '•' => 0x95,
-            '“' => 0x93,
-            '”' => 0x94,
-            '‘' => 0x91,
-            '’' => 0x92,
-            '\t' => {
-                out.extend_from_slice(b"    ");
-                continue;
+        match ch {
+            '\t' => out.extend_from_slice(b"    "),
+            '\r' | '\n' => out.push(b' '),
+            '\u{0000}'..='\u{001F}' | '\u{007F}'..='\u{009F}' => {}
+            '\u{0020}'..='\u{007E}' => out.push(ch as u8),
+            'Ç' => out.push(0xC7),
+            'ç' => out.push(0xE7),
+            'Ö' => out.push(0xD6),
+            'ö' => out.push(0xF6),
+            'Ü' => out.push(0xDC),
+            'ü' => out.push(0xFC),
+            'Ğ' => out.push(0xD0),
+            'ğ' => out.push(0xF0),
+            'İ' => out.push(0xDD),
+            'ı' => out.push(0xFD),
+            'Ş' => out.push(0xDE),
+            'ş' => out.push(0xFE),
+            '€' => out.push(0x80),
+            '…' => out.push(0x85),
+            '–' => out.push(0x96),
+            '—' => out.push(0x97),
+            '•' => out.push(0x95),
+            '“' => out.push(0x93),
+            '”' => out.push(0x94),
+            '‘' => out.push(0x91),
+            '’' => out.push(0x92),
+            c if (c as u32) >= 0xA0 && (c as u32) <= 0xFF => {
+                let b = c as u8;
+                if matches!(b, 0xD0 | 0xDD | 0xDE | 0xF0 | 0xFD | 0xFE) {
+                    out.push(b'?');
+                } else {
+                    out.push(b);
+                }
             }
-            c if (c as u32) <= 0xFF => c as u8,
-            _ => b'?',
-        };
-        out.push(b);
+            _ => out.push(b'?'),
+        }
     }
     out
 }
@@ -1533,33 +1703,21 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
     match kind {
         QuickTargetKind::PdfToDocx => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let page_count = Document::load_mem(&raw)
-                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
-                .get_pages()
-                .len()
-                .max(1);
+            let page_count = pdf_page_count_from_slice(&raw)?;
             let out = unique_output_path(source, "", "docx");
             export_pdf_bytes_to_docx(&raw, page_count, &out)?;
             Ok(out)
         }
         QuickTargetKind::PdfToTxt => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let page_count = Document::load_mem(&raw)
-                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
-                .get_pages()
-                .len()
-                .max(1);
+            let page_count = pdf_page_count_from_slice(&raw)?;
             let out = unique_output_path(source, "", "txt");
             export_pdf_bytes_to_txt(&raw, page_count, &out)?;
             Ok(out)
         }
         QuickTargetKind::PdfToHtml => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let page_count = Document::load_mem(&raw)
-                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
-                .get_pages()
-                .len()
-                .max(1);
+            let page_count = pdf_page_count_from_slice(&raw)?;
             let texts = extract_all_pages_text_from_slice(&raw, page_count)?;
             let joined = texts.join("\n\n");
             let out = unique_output_path(source, "", "html");
@@ -1569,11 +1727,7 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
         QuickTargetKind::PdfToPng | QuickTargetKind::PdfToJpg => {
             let as_jpeg = matches!(kind, QuickTargetKind::PdfToJpg);
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let page_count = Document::load_mem(&raw)
-                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
-                .get_pages()
-                .len()
-                .max(1);
+            let page_count = pdf_page_count_from_slice(&raw)?;
             let data = Arc::new(raw);
             if page_count == 1 {
                 let ext = if as_jpeg { "jpg" } else { "png" };
@@ -1598,11 +1752,7 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
         }
         QuickTargetKind::PdfOcr => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let page_count = Document::load_mem(&raw)
-                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
-                .get_pages()
-                .len()
-                .max(1);
+            let page_count = pdf_page_count_from_slice(&raw)?;
             let indices: Vec<usize> = (0..page_count).collect();
             let (maybe_bytes, count) = run_windows_ocr_on_bytes(Arc::new(raw), &indices)?;
             let Some(bytes) = maybe_bytes else {
@@ -1647,24 +1797,21 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             Ok(out)
         }
         QuickTargetKind::TextToPdf => {
-            let raw = std::fs::read_to_string(source)
-                .map_err(|e| format!("Metin dosyası okunamadı: {}", e))?;
+            let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
             let out = unique_output_path(source, "", "pdf");
             export_plain_text_to_pdf(&clean, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::TextToDocx => {
-            let raw = std::fs::read_to_string(source)
-                .map_err(|e| format!("Metin dosyası okunamadı: {}", e))?;
+            let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
             let out = unique_output_path(source, "", "docx");
             export_plain_text_to_docx(&clean, &out)?;
             Ok(out)
         }
         QuickTargetKind::TextToTxt => {
-            let raw = std::fs::read_to_string(source)
-                .map_err(|e| format!("Dosya okunamadı: {}", e))?;
+            let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
             let out = unique_output_path(source, "", "txt");
             let mut content = String::from("\u{FEFF}");
@@ -1674,8 +1821,7 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             Ok(out)
         }
         QuickTargetKind::TextToHtml => {
-            let raw = std::fs::read_to_string(source)
-                .map_err(|e| format!("Dosya okunamadı: {}", e))?;
+            let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
             let out = unique_output_path(source, "", "html");
             export_plain_text_to_html(&clean, title, &out)?;
@@ -1703,9 +1849,13 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             Ok(out)
         }
         QuickTargetKind::CsvToXlsx => {
-            let raw = std::fs::read_to_string(source)
-                .map_err(|e| format!("CSV/TSV dosyası okunamadı: {}", e))?;
-            let rows = parse_delimited_text(&raw);
+            let raw = read_text_file_turkish(source)?;
+            let forced_sep = if file_ext_lower(source) == "tsv" {
+                Some('\t')
+            } else {
+                None
+            };
+            let rows = parse_delimited_text_with_sep(&raw, forced_sep);
             let out = unique_output_path(source, "", "xlsx");
             export_rows_to_xlsx(title, &rows, &out)?;
             Ok(out)
@@ -1750,6 +1900,49 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             let res = execute_batch_quick_convert(&[source.to_path_buf()], batch_kind)?;
             Ok(res.primary_output)
         }
+    }
+}
+
+struct TempFilesGuard(Vec<PathBuf>);
+
+impl Drop for TempFilesGuard {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn convert_any_file_to_temp_pdf(source: &Path, target_pdf: &Path) -> Result<(), String> {
+    if !source.is_file() {
+        return Err(format!("Kaynak dosya bulunamadı: {}", source.display()));
+    }
+    let title = source
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Belge");
+    let ext = file_ext_lower(source);
+    match ext.as_str() {
+        e if is_image_ext(e) => export_images_to_pdf(&[source.to_path_buf()], target_pdf),
+        "docx" => {
+            let text = extract_text_from_docx(source)?;
+            export_plain_text_to_pdf(&text, title, target_pdf)
+        }
+        "xlsx" | "xlsm" => {
+            let sheets = read_xlsx_sheets(source)?;
+            export_sheets_to_pdf(&sheets, title, target_pdf)
+        }
+        "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
+        | "toml" | "html" | "htm" | "rtf" => {
+            let raw = read_text_file_turkish(source)?;
+            let clean = strip_html_or_rtf_to_text(source, &raw);
+            export_plain_text_to_pdf(&clean, title, target_pdf)
+        }
+        _ => Err(format!(
+            "Desteklenmeyen dosya türü (.{}): {}",
+            ext,
+            source.display()
+        )),
     }
 }
 
@@ -1800,6 +1993,14 @@ fn convert_any_file_to_html_path(source: &Path) -> Result<PathBuf, String> {
     }
 }
 
+fn format_batch_err(src: &Path, err: &str) -> String {
+    let name = src
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("dosya");
+    format!("{}: {}", name, err)
+}
+
 /// Tek veya çoklu dosya listesinde seçilen radyal çark işlemini yürütür.
 pub fn execute_batch_quick_convert(
     sources: &[PathBuf],
@@ -1834,6 +2035,8 @@ pub fn execute_batch_quick_convert(
             primary_output: out.clone(),
             outputs: vec![out],
             summary: "1 dosya dönüştürüldü".to_string(),
+            failed_count: 0,
+            error_details: Vec::new(),
         });
     }
 
@@ -1845,6 +2048,8 @@ pub fn execute_batch_quick_convert(
                 primary_output: out.clone(),
                 outputs: vec![out],
                 summary: format!("{} PDF ({} sayfa) tek PDF'de birleştirildi", sources.len(), pages),
+                failed_count: 0,
+                error_details: Vec::new(),
             })
         }
         QuickTargetKind::BatchImagesToPdf => {
@@ -1854,27 +2059,34 @@ pub fn execute_batch_quick_convert(
                 primary_output: out.clone(),
                 outputs: vec![out],
                 summary: format!("{} görsel tek PDF'de birleştirildi", sources.len()),
+                failed_count: 0,
+                error_details: Vec::new(),
             })
         }
         QuickTargetKind::BatchMergeAllToPdf => {
             let mut pdf_bytes_list: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
-            let mut temp_files: Vec<PathBuf> = Vec::new();
+            let mut guard = TempFilesGuard(Vec::new());
+            let tmp_root = std::env::temp_dir();
             for src in sources {
                 if file_ext_lower(src) == "pdf" {
                     let b = std::fs::read(src)
                         .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
                     pdf_bytes_list.push(b);
                 } else {
-                    let converted = convert_any_file_to_pdf_path(src)?;
-                    let b = std::fs::read(&converted)
+                    let seq = MERGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_pdf = tmp_root.join(format!(
+                        "anvilpress_merge_stage_{}_{}.pdf",
+                        std::process::id(),
+                        seq
+                    ));
+                    guard.0.push(tmp_pdf.clone());
+                    convert_any_file_to_temp_pdf(src, &tmp_pdf)?;
+                    let b = std::fs::read(&tmp_pdf)
                         .map_err(|e| format!("Geçici PDF okunamadı: {}", e))?;
                     pdf_bytes_list.push(b);
-                    temp_files.push(converted);
                 }
             }
-            for tmp in temp_files {
-                let _ = std::fs::remove_file(tmp);
-            }
+            drop(guard);
             let mut ws = PdfWorkspace::default();
             let pages = ws.merge_pdf_byte_list(&pdf_bytes_list, None)?;
             let out = unique_output_path(&sources[0], "_birlestirilmis", "pdf");
@@ -1883,34 +2095,49 @@ pub fn execute_batch_quick_convert(
                 primary_output: out.clone(),
                 outputs: vec![out],
                 summary: format!("{} dosya ({} sayfa) tek PDF'de birleştirildi", sources.len(), pages),
+                failed_count: 0,
+                error_details: Vec::new(),
             })
         }
         QuickTargetKind::BatchCompressPdfs => {
             let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut errors = Vec::new();
             for src in sources {
                 match std::fs::read(src)
                     .map_err(|e| format!("PDF okunamadı: {}", e))
                     .and_then(|raw| compress_pdf_bytes_batch(&raw))
-                {
-                    Ok(comp) => {
+                    .and_then(|comp| {
                         let out = unique_output_path(src, "_sikistirilmis", "pdf");
                         std::fs::write(&out, comp)
                             .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
-                        outputs.push(out);
-                    }
-                    Err(e) => last_err = Some(e),
+                        Ok(out)
+                    }) {
+                    Ok(out) => outputs.push(out),
+                    Err(e) => errors.push(format_batch_err(src, &e)),
                 }
             }
             if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "Hiçbir PDF sıkıştırılamadı.".to_string()));
+                return Err(
+                    errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "Hiçbir PDF sıkıştırılamadı.".to_string()),
+                );
             }
             let primary = outputs[0].clone();
             let count = outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} PDF sıkıştırıldı, {} başarısız", count, failed_count)
+            } else {
+                format!("{} PDF sıkıştırıldı", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
                 outputs,
-                summary: format!("{} PDF sıkıştırıldı", count),
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
         QuickTargetKind::BatchPdfsToPng
@@ -1935,106 +2162,186 @@ pub fn execute_batch_quick_convert(
                 _ => unreachable!(),
             };
             let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut errors = Vec::new();
             for src in sources {
                 match execute_quick_convert(src, single_kind) {
                     Ok(out) => outputs.push(out),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => errors.push(format_batch_err(src, &e)),
                 }
             }
             if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "Toplu dönüştürme başarısız oldu.".to_string()));
+                return Err(
+                    errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "Toplu dönüştürme başarısız oldu.".to_string()),
+                );
             }
             let primary = outputs[0].clone();
             let count = outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} dosya dönüştürüldü, {} başarısız", count, failed_count)
+            } else {
+                format!("{} dosya dönüştürüldü", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
                 outputs,
-                summary: format!("{} dosya dönüştürüldü", count),
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
         QuickTargetKind::BatchConvertToPdf => {
-            let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut converted_outputs = Vec::with_capacity(sources.len());
+            let mut passthrough_pdfs: Vec<PathBuf> = Vec::new();
+            let mut errors = Vec::new();
             for src in sources {
                 if file_ext_lower(src) == "pdf" {
-                    outputs.push(src.clone());
+                    passthrough_pdfs.push(src.clone());
                 } else {
                     match convert_any_file_to_pdf_path(src) {
-                        Ok(out) => outputs.push(out),
-                        Err(e) => last_err = Some(e),
+                        Ok(out) => converted_outputs.push(out),
+                        Err(e) => errors.push(format_batch_err(src, &e)),
                     }
                 }
             }
-            if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "Dosyalar PDF'ye dönüştürülemedi.".to_string()));
+            if converted_outputs.is_empty() {
+                if !errors.is_empty() {
+                    return Err(errors.join(" | "));
+                }
+                if let Some(first_pdf) = passthrough_pdfs.first().cloned() {
+                    let n = passthrough_pdfs.len();
+                    return Ok(BatchConvertResult {
+                        primary_output: first_pdf,
+                        outputs: passthrough_pdfs,
+                        summary: format!("{} dosya zaten PDF biçiminde", n),
+                        failed_count: 0,
+                        error_details: Vec::new(),
+                    });
+                }
+                return Err("Dosyalar PDF'ye dönüştürülemedi.".to_string());
             }
-            let primary = outputs[0].clone();
-            let count = outputs.len();
+            let primary = converted_outputs[0].clone();
+            let count = converted_outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} dosya PDF'ye dönüştürüldü, {} başarısız", count, failed_count)
+            } else if !passthrough_pdfs.is_empty() {
+                format!(
+                    "{} dosya PDF'ye dönüştürüldü ({} dosya zaten PDF)",
+                    count,
+                    passthrough_pdfs.len()
+                )
+            } else {
+                format!("{} dosya PDF'ye dönüştürüldü", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
-                outputs,
-                summary: format!("{} dosya PDF'ye dönüştürüldü", count),
+                outputs: converted_outputs,
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
         QuickTargetKind::BatchToTxt => {
             let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut errors = Vec::new();
             for src in sources {
                 match convert_any_file_to_txt_path(src) {
                     Ok(out) => outputs.push(out),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => errors.push(format_batch_err(src, &e)),
                 }
             }
             if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "Metin çıkarılabilecek dosya bulunamadı.".to_string()));
+                return Err(
+                    errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "Metin çıkarılabilecek dosya bulunamadı.".to_string()),
+                );
             }
             let primary = outputs[0].clone();
             let count = outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} dosya TXT'ye dönüştürüldü, {} başarısız", count, failed_count)
+            } else {
+                format!("{} dosya TXT'ye dönüştürüldü", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
                 outputs,
-                summary: format!("{} dosya TXT'ye dönüştürüldü", count),
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
         QuickTargetKind::BatchToHtml => {
             let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut errors = Vec::new();
             for src in sources {
                 match convert_any_file_to_html_path(src) {
                     Ok(out) => outputs.push(out),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => errors.push(format_batch_err(src, &e)),
                 }
             }
             if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "HTML'ye dönüştürülebilecek dosya bulunamadı.".to_string()));
+                return Err(
+                    errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "HTML'ye dönüştürülebilecek dosya bulunamadı.".to_string()),
+                );
             }
             let primary = outputs[0].clone();
             let count = outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} dosya HTML'ye dönüştürüldü, {} başarısız", count, failed_count)
+            } else {
+                format!("{} dosya HTML'ye dönüştürüldü", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
                 outputs,
-                summary: format!("{} dosya HTML'ye dönüştürüldü", count),
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
         other => {
             let mut outputs = Vec::with_capacity(sources.len());
-            let mut last_err = None;
+            let mut errors = Vec::new();
             for src in sources {
                 match execute_quick_convert(src, other) {
                     Ok(out) => outputs.push(out),
-                    Err(e) => last_err = Some(e),
+                    Err(e) => errors.push(format_batch_err(src, &e)),
                 }
             }
             if outputs.is_empty() {
-                return Err(last_err.unwrap_or_else(|| "Dönüştürme başarısız oldu.".to_string()));
+                return Err(
+                    errors
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| "Dönüştürme başarısız oldu.".to_string()),
+                );
             }
             let primary = outputs[0].clone();
             let count = outputs.len();
+            let failed_count = errors.len();
+            let summary = if failed_count > 0 {
+                format!("{} dosya dönüştürüldü, {} başarısız", count, failed_count)
+            } else {
+                format!("{} dosya dönüştürüldü", count)
+            };
             Ok(BatchConvertResult {
                 primary_output: primary,
                 outputs,
-                summary: format!("{} dosya dönüştürüldü", count),
+                summary,
+                failed_count,
+                error_details: errors,
             })
         }
     }
@@ -2089,19 +2396,63 @@ fn col_index_to_excel_letters(mut col: usize) -> String {
     chars.into_iter().rev().collect()
 }
 
-fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
+fn strip_xml_tag_blocks(chunk: &str, tag_name: &str) -> String {
+    let open_pat = format!("<{}", tag_name);
+    let close_pat = format!("</{}>", tag_name);
+    let mut out = String::with_capacity(chunk.len());
+    let mut rest = chunk;
+    while let Some(pos) = rest.find(&open_pat) {
+        let after = &rest[pos + open_pat.len()..];
+        let next_b = after.as_bytes().first().copied().unwrap_or(b' ');
+        if next_b != b'>' && next_b != b' ' && next_b != b'/' && next_b != b'\t' && next_b != b'\r' && next_b != b'\n' {
+            out.push_str(&rest[..pos + open_pat.len()]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..pos]);
+        let cand = &rest[pos..];
+        let Some(gt) = cand.find('>') else {
+            return out;
+        };
+        if cand[..gt].ends_with('/') {
+            rest = &cand[gt + 1..];
+            continue;
+        }
+        let body = &cand[gt + 1..];
+        if let Some(close_pos) = body.find(&close_pat) {
+            rest = &body[close_pos + close_pat.len()..];
+        } else {
+            return out;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = xml;
     while let Some(si_start) = rest.find("<si") {
         let after_si = &rest[si_start..];
+        let nb = after_si.as_bytes().get(3).copied().unwrap_or(b' ');
+        if nb != b'>' && nb != b' ' && nb != b'/' && nb != b'\t' && nb != b'\r' && nb != b'\n' {
+            rest = &after_si[3..];
+            continue;
+        }
         let Some(tag_end) = after_si.find('>') else { break };
+        if after_si[..tag_end].ends_with('/') {
+            out.push(String::new());
+            rest = &after_si[tag_end + 1..];
+            continue;
+        }
         let body = &after_si[tag_end + 1..];
         let Some(si_end) = body.find("</si>") else { break };
         let si_chunk = &body[..si_end];
 
-        // <rPh> fonetik bloklarını hariç tut, tüm <t ...>...</t> parçalarını birleştir
+        // <rPh>...</rPh> fonetik bloklarını tamamen çıkar, kalan tüm <t ...>...</t> parçalarını birleştir
+        let cleaned = strip_xml_tag_blocks(si_chunk, "rPh");
         let mut item = String::new();
-        let mut scan = si_chunk;
+        let mut scan = cleaned.as_str();
         while let Some(t_pos) = scan.find("<t") {
             let candidate = &scan[t_pos..];
             let next_ch = candidate.as_bytes().get(2).copied().unwrap_or(b' ');
@@ -2125,9 +2476,13 @@ fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
     out
 }
 
-fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
+pub(crate) fn parse_xlsx_sheet_xml(
+    xml: &str,
+    shared: &[String],
+) -> Result<Vec<Vec<String>>, String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut rest = xml;
+    let mut max_cols_seen: usize = 0;
 
     while let Some(row_pos) = rest.find("<row") {
         let after_row = &rest[row_pos..];
@@ -2159,9 +2514,35 @@ fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
             let Some(c_gt) = cand.find('>') else { break };
             let c_tag = &cand[..c_gt];
             let self_closing = c_tag.ends_with('/');
-            let col_idx = xml_attr(c_tag, "r")
-                .and_then(parse_col_ref)
-                .unwrap_or(seq_col);
+            let col_idx = if let Some(r_attr) = xml_attr(c_tag, "r") {
+                if r_attr
+                    .bytes()
+                    .next()
+                    .map(|b| b.is_ascii_alphabetic())
+                    .unwrap_or(false)
+                {
+                    let parsed = parse_col_ref(r_attr).ok_or_else(|| {
+                        format!("Geçersiz veya çok büyük XLSX sütun başvurusu: {}", r_attr)
+                    })?;
+                    if parsed >= MAX_XLSX_COLS {
+                        return Err(format!(
+                            "XLSX sütun indeksi güvenli sınırı ({}) aşıyor: {}",
+                            MAX_XLSX_COLS, r_attr
+                        ));
+                    }
+                    parsed
+                } else {
+                    seq_col
+                }
+            } else {
+                seq_col
+            };
+            if col_idx >= MAX_XLSX_COLS {
+                return Err(format!(
+                    "XLSX sütun sayısı güvenli sınırı ({}) aşıyor.",
+                    MAX_XLSX_COLS
+                ));
+            }
             seq_col = col_idx + 1;
             let cell_type = xml_attr(c_tag, "t").unwrap_or("n");
 
@@ -2174,8 +2555,9 @@ fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
             let c_inner = &c_inner_all[..c_close];
 
             let value = if cell_type == "inlineStr" {
+                let cleaned_inner = strip_xml_tag_blocks(c_inner, "rPh");
                 let mut text = String::new();
-                let mut ts = c_inner;
+                let mut ts = cleaned_inner.as_str();
                 while let Some(tp) = ts.find("<t") {
                     let tc = &ts[tp..];
                     let tb = tc.as_bytes().get(2).copied().unwrap_or(b' ');
@@ -2222,8 +2604,21 @@ fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
             };
 
             if !value.is_empty() {
+                let needed_cols = col_idx + 1;
+                let projected_cols = max_cols_seen.max(needed_cols);
+                let projected_cells = rows
+                    .len()
+                    .saturating_add(1)
+                    .checked_mul(projected_cols)
+                    .unwrap_or(usize::MAX);
+                if projected_cells > MAX_XLSX_CELLS {
+                    return Err(format!(
+                        "XLSX sayfası güvenli hücre sınırını ({}) aşıyor.",
+                        MAX_XLSX_CELLS
+                    ));
+                }
                 if row_cells.len() <= col_idx {
-                    row_cells.resize(col_idx + 1, String::new());
+                    row_cells.resize(needed_cols, String::new());
                 }
                 row_cells[col_idx] = value;
             }
@@ -2231,18 +2626,62 @@ fn parse_xlsx_sheet_xml(xml: &str, shared: &[String]) -> Vec<Vec<String>> {
         }
 
         if row_cells.iter().any(|c| !c.is_empty()) {
+            max_cols_seen = max_cols_seen.max(row_cells.len());
+            let total_cells = rows
+                .len()
+                .saturating_add(1)
+                .checked_mul(max_cols_seen)
+                .unwrap_or(usize::MAX);
+            if total_cells > MAX_XLSX_CELLS {
+                return Err(format!(
+                    "XLSX sayfası güvenli hücre sınırını ({}) aşıyor.",
+                    MAX_XLSX_CELLS
+                ));
+            }
             rows.push(row_cells);
         }
         rest = &row_body[row_end + 6..];
     }
 
     let max_cols = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if rows
+        .len()
+        .checked_mul(max_cols)
+        .map(|t| t > MAX_XLSX_CELLS)
+        .unwrap_or(true)
+    {
+        return Err(format!(
+            "XLSX sayfası güvenli hücre sınırını ({}) aşıyor.",
+            MAX_XLSX_CELLS
+        ));
+    }
     for r in &mut rows {
         if r.len() < max_cols {
             r.resize(max_cols, String::new());
         }
     }
-    rows
+    Ok(rows)
+}
+
+fn normalize_xlsx_rel_target(target: &str) -> String {
+    let replaced = target.replace('\\', "/");
+    let trimmed = replaced.trim();
+    let is_abs = trimmed.starts_with('/');
+    let raw_no_dot = trimmed.trim_start_matches("./");
+    let mut parts: Vec<&str> = Vec::new();
+    if !is_abs && !raw_no_dot.starts_with("xl/") {
+        parts.push("xl");
+    }
+    for seg in trimmed.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            s => parts.push(s),
+        }
+    }
+    parts.join("/")
 }
 
 pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, String> {
@@ -2250,47 +2689,41 @@ pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, 
     let mut archive =
         ZipArchive::new(file).map_err(|e| format!("Geçersiz XLSX arşivi: {}", e))?;
 
-    let shared = {
-        let mut ss_xml = String::new();
-        if let Ok(mut f) = archive.by_name("xl/sharedStrings.xml") {
-            let _ = f.read_to_string(&mut ss_xml);
+    let shared = match archive.by_name("xl/sharedStrings.xml") {
+        Ok(f) => {
+            let ss_xml = read_zip_entry_to_string_capped(f, "xl/sharedStrings.xml")?;
             parse_shared_strings_xml(&ss_xml)
-        } else {
-            Vec::new()
         }
+        Err(ZipError::FileNotFound) => Vec::new(),
+        Err(e) => return Err(format!("XLSX sharedStrings.xml okunamadı: {}", e)),
     };
 
     // İlişki haritası (rId -> target path)
-    let mut rel_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    {
-        let mut rels_xml = String::new();
-        if let Ok(mut f) = archive.by_name("xl/_rels/workbook.xml.rels") {
-            let _ = f.read_to_string(&mut rels_xml);
+    let mut rel_map: HashMap<String, String> = HashMap::new();
+    match archive.by_name("xl/_rels/workbook.xml.rels") {
+        Ok(f) => {
+            let rels_xml = read_zip_entry_to_string_capped(f, "xl/_rels/workbook.xml.rels")?;
             let mut scan = rels_xml.as_str();
             while let Some(pos) = scan.find("<Relationship") {
                 let cand = &scan[pos..];
                 let Some(gt) = cand.find('>') else { break };
                 let tag = &cand[..gt];
                 if let (Some(id), Some(target)) = (xml_attr(tag, "Id"), xml_attr(tag, "Target")) {
-                    let norm = target.trim_start_matches('/');
-                    let full = if norm.starts_with("xl/") {
-                        norm.to_string()
-                    } else {
-                        format!("xl/{}", norm)
-                    };
+                    let full = normalize_xlsx_rel_target(target);
                     rel_map.insert(id.to_string(), full);
                 }
                 scan = &cand[gt + 1..];
             }
         }
+        Err(ZipError::FileNotFound) => {}
+        Err(e) => return Err(format!("XLSX workbook.xml.rels okunamadı: {}", e)),
     }
 
     // Çalışma sayfası sırası (xl/workbook.xml)
     let mut sheet_entries: Vec<(String, String)> = Vec::new();
-    {
-        let mut wb_xml = String::new();
-        if let Ok(mut f) = archive.by_name("xl/workbook.xml") {
-            let _ = f.read_to_string(&mut wb_xml);
+    match archive.by_name("xl/workbook.xml") {
+        Ok(f) => {
+            let wb_xml = read_zip_entry_to_string_capped(f, "xl/workbook.xml")?;
             let mut scan = wb_xml.as_str();
             while let Some(pos) = scan.find("<sheet") {
                 let cand = &scan[pos..];
@@ -2310,6 +2743,8 @@ pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, 
                 scan = &cand[gt + 1..];
             }
         }
+        Err(ZipError::FileNotFound) => {}
+        Err(e) => return Err(format!("XLSX workbook.xml okunamadı: {}", e)),
     }
 
     // Yedek: doğrudan xl/worksheets/sheet*.xml taraması
@@ -2330,12 +2765,14 @@ pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, 
 
     let mut out = Vec::with_capacity(sheet_entries.len());
     for (sheet_name, zip_path) in sheet_entries {
-        let mut xml = String::new();
-        if let Ok(mut f) = archive.by_name(&zip_path) {
-            f.read_to_string(&mut xml)
-                .map_err(|e| format!("Sayfa okunamadı ({}): {}", sheet_name, e))?;
-            let rows = parse_xlsx_sheet_xml(&xml, &shared);
-            out.push((sheet_name, rows));
+        match archive.by_name(&zip_path) {
+            Ok(f) => {
+                let xml = read_zip_entry_to_string_capped(f, &sheet_name)?;
+                let rows = parse_xlsx_sheet_xml(&xml, &shared)?;
+                out.push((sheet_name, rows));
+            }
+            Err(ZipError::FileNotFound) => {}
+            Err(e) => return Err(format!("Sayfa okunamadı ({}): {}", sheet_name, e)),
         }
     }
     if out.is_empty() {
@@ -2762,19 +3199,62 @@ fn export_sheets_to_pdf(
     std::fs::write(target, out).map_err(|e| format!("PDF yazılamadı: {}", e))
 }
 
-fn parse_delimited_text(raw: &str) -> Vec<Vec<String>> {
-    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let first_line = text.lines().next().unwrap_or("");
-    let tabs = first_line.matches('\t').count();
-    let semis = first_line.matches(';').count();
-    let commas = first_line.matches(',').count();
-    let sep = if tabs > semis && tabs > commas {
+fn detect_delimiter_outside_quotes(text: &str) -> char {
+    let mut tabs = 0usize;
+    let mut semis = 0usize;
+    let mut commas = 0usize;
+    let mut in_quotes = false;
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    let mut lines_checked = 0usize;
+
+    while i < chars.len() && lines_checked < 5 {
+        let ch = chars[i];
+        if in_quotes {
+            if ch == '"' {
+                if i + 1 < chars.len() && chars[i + 1] == '"' {
+                    i += 2;
+                    continue;
+                }
+                in_quotes = false;
+            }
+        } else if ch == '"' {
+            in_quotes = true;
+        } else if ch == '\t' {
+            tabs += 1;
+        } else if ch == ';' {
+            semis += 1;
+        } else if ch == ',' {
+            commas += 1;
+        } else if ch == '\r' || ch == '\n' {
+            if ch == '\r' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+                i += 1;
+            }
+            lines_checked += 1;
+            if tabs > 0 || semis > 0 || commas > 0 {
+                break;
+            }
+        }
+        i += 1;
+    }
+
+    if tabs > semis && tabs > commas {
         '\t'
     } else if semis > commas {
         ';'
     } else {
         ','
-    };
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_delimited_text(raw: &str) -> Vec<Vec<String>> {
+    parse_delimited_text_with_sep(raw, None)
+}
+
+pub(crate) fn parse_delimited_text_with_sep(raw: &str, forced_sep: Option<char>) -> Vec<Vec<String>> {
+    let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let sep = forced_sep.unwrap_or_else(|| detect_delimiter_outside_quotes(text));
 
     let mut rows = Vec::new();
     let mut row = Vec::new();
@@ -2823,6 +3303,27 @@ fn parse_delimited_text(raw: &str) -> Vec<Vec<String>> {
     rows
 }
 
+fn parse_xlsx_numeric_if_safe(val: &str) -> Option<f64> {
+    let t = val.trim();
+    if t.is_empty() || t.starts_with('+') {
+        return None;
+    }
+    let unsigned = t.strip_prefix('-').unwrap_or(t);
+    if unsigned.starts_with('0') && unsigned != "0" && !unsigned.starts_with("0.") {
+        return None;
+    }
+    let digit_count = unsigned.bytes().filter(|b| b.is_ascii_digit()).count();
+    if digit_count > 15 {
+        return None;
+    }
+    let num = t.parse::<f64>().ok()?;
+    if num.is_finite() {
+        Some(num)
+    } else {
+        None
+    }
+}
+
 fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) -> Result<(), String> {
     let safe_name: String = sheet_name
         .chars()
@@ -2831,6 +3332,8 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
         .collect();
     let sname = if safe_name.is_empty() { "Sayfa1" } else { &safe_name };
 
+    let mut shared_strings: Vec<String> = Vec::new();
+    let mut shared_map: HashMap<String, usize> = HashMap::new();
     let mut sheet_data = String::new();
     for (r_idx, row) in rows.iter().enumerate() {
         let r_num = r_idx + 1;
@@ -2840,20 +3343,36 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
                 continue;
             }
             let coord = format!("{}{}", col_index_to_excel_letters(c_idx), r_num);
-            if let Ok(num) = val.trim().parse::<f64>() {
-                if num.is_finite() {
-                    sheet_data.push_str(&format!("<c r=\"{}\"><v>{}</v></c>", coord, num));
-                    continue;
-                }
+            if let Some(num) = parse_xlsx_numeric_if_safe(val) {
+                sheet_data.push_str(&format!("<c r=\"{}\"><v>{}</v></c>", coord, num));
+                continue;
             }
-            sheet_data.push_str(&format!(
-                "<c r=\"{}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{}</t></is></c>",
-                coord,
-                xml_escape(val)
-            ));
+            let ss_idx = if let Some(&existing) = shared_map.get(val) {
+                existing
+            } else {
+                let idx = shared_strings.len();
+                shared_strings.push(val.clone());
+                shared_map.insert(val.clone(), idx);
+                idx
+            };
+            sheet_data.push_str(&format!("<c r=\"{}\" t=\"s\"><v>{}</v></c>", coord, ss_idx));
         }
         sheet_data.push_str("</row>");
     }
+
+    let mut ss_items = String::new();
+    for s in &shared_strings {
+        ss_items.push_str("<si><t xml:space=\"preserve\">");
+        ss_items.push_str(&xml_escape(s));
+        ss_items.push_str("</t></si>");
+    }
+    let shared_xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <sst xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" count=\"{}\" uniqueCount=\"{}\">{}</sst>",
+        shared_strings.len(),
+        shared_strings.len(),
+        ss_items
+    );
 
     let sheet_xml = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
@@ -2871,6 +3390,7 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
     let wb_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
         <Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet1.xml\"/>\
+        <Relationship Id=\"rId2\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings\" Target=\"sharedStrings.xml\"/>\
         </Relationships>";
     let root_rels = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
         <Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\
@@ -2882,6 +3402,7 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
         <Override PartName=\"/xl/worksheets/sheet1.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>\
+        <Override PartName=\"/xl/sharedStrings.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml\"/>\
         </Types>";
 
     let mut buf = Cursor::new(Vec::new());
@@ -2894,6 +3415,7 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
             ("xl/workbook.xml", wb_xml.as_bytes()),
             ("xl/_rels/workbook.xml.rels", wb_rels.as_bytes()),
             ("xl/worksheets/sheet1.xml", sheet_xml.as_bytes()),
+            ("xl/sharedStrings.xml", shared_xml.as_bytes()),
         ] {
             zip.start_file(name, opts)
                 .map_err(|e| format!("XLSX paketi hatası: {}", e))?;

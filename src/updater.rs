@@ -1,6 +1,6 @@
 //! GitHub Releases tabanlı, CDN önbellek atlatmalı (cache-busting) ve API kota sınırsız AnvilPress güncelleyici.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -14,7 +14,29 @@ pub const GITHUB_REPO: &str = "AnvilPress";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_INSTALLER_BYTES: u64 = 256 * 1024 * 1024;
+const MIN_INSTALLER_BYTES: u64 = 100_000;
+const ALLOWED_DOWNLOAD_PREFIX: &str =
+    "https://github.com/mertdmrc8/AnvilPress/releases/download/";
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn is_allowed_download_input_url(url: &str) -> bool {
+    url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
+        && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+}
+
+pub(crate) fn is_allowed_redirect_url(final_url: &str) -> bool {
+    let Some(rest) = final_url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority.strip_suffix(":443").unwrap_or(authority);
+    host.eq_ignore_ascii_case("github.com")
+        || host.eq_ignore_ascii_case("objects.githubusercontent.com")
+        || host.eq_ignore_ascii_case("release-assets.githubusercontent.com")
+}
 
 #[derive(Clone, Debug)]
 pub struct ReleaseInfo {
@@ -114,6 +136,13 @@ pub fn fetch_latest_release_event() -> UpdateEvent {
 
 pub fn download_and_install_async(url: String, tx: Sender<UpdateEvent>, ctx: egui::Context) {
     std::thread::spawn(move || {
+        if !is_allowed_download_input_url(&url) {
+            let _ = tx.send(UpdateEvent::InstallError(
+                "Güvenilmeyen güncelleme adresi reddedildi.".to_string(),
+            ));
+            ctx.request_repaint();
+            return;
+        }
         let agent = match build_https_agent() {
             Ok(a) => a,
             Err(e) => {
@@ -134,32 +163,73 @@ pub fn download_and_install_async(url: String, tx: Sender<UpdateEvent>, ctx: egu
                 return;
             }
         };
-        let mut bytes = Vec::with_capacity(6 * 1024 * 1024);
-        if let Err(e) = resp
-            .into_reader()
-            .take(MAX_INSTALLER_BYTES + 1)
-            .read_to_end(&mut bytes)
-        {
-            let _ = tx.send(UpdateEvent::InstallError(format!("Okuma hatası: {}", e)));
-            ctx.request_repaint();
-            return;
-        }
-        if bytes.len() < 100_000 || bytes.len() as u64 > MAX_INSTALLER_BYTES {
+        let final_url = resp.get_url().to_string();
+        if !is_allowed_redirect_url(&final_url) {
             let _ = tx.send(UpdateEvent::InstallError(
-                "İndirilen kurulum dosyası geçersiz boyutta.".to_string(),
+                "Güncelleme yönlendirmesi güvenilir GitHub alan adları dışında kaldı.".to_string(),
             ));
             ctx.request_repaint();
             return;
         }
+
         let dir = std::env::temp_dir().join("AnvilPress_Updates");
-        let _ = std::fs::create_dir_all(&dir);
-        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let out: PathBuf = dir.join(format!("AnvilPress_setup_{}_{}.exe", std::process::id(), seq));
-        if let Err(e) = std::fs::write(&out, &bytes) {
-            let _ = tx.send(UpdateEvent::InstallError(format!("Yazma hatası: {}", e)));
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            let _ = tx.send(UpdateEvent::InstallError(format!(
+                "Güncelleme klasörü oluşturulamadı: {}",
+                e
+            )));
             ctx.request_repaint();
             return;
         }
+        let seq = DL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let out: PathBuf = dir.join(format!("AnvilPress_setup_{}_{}.exe", std::process::id(), seq));
+
+        let stream_res: Result<u64, String> = (|| {
+            let mut file = std::fs::File::create(&out)
+                .map_err(|e| format!("Kurulum dosyası oluşturulamadı: {}", e))?;
+            let mut reader = resp.into_reader();
+            let mut buf = [0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            let mut hdr = [0u8; 2];
+            let mut hdr_len = 0usize;
+
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("İndirme okuma hatası: {}", e))?;
+                if n == 0 {
+                    break;
+                }
+                if hdr_len < 2 {
+                    let take = (2 - hdr_len).min(n);
+                    hdr[hdr_len..hdr_len + take].copy_from_slice(&buf[..take]);
+                    hdr_len += take;
+                }
+                total = total.saturating_add(n as u64);
+                if total > MAX_INSTALLER_BYTES {
+                    return Err("İndirilen kurulum dosyası maksimum boyut sınırını (256 MiB) aşıyor.".to_string());
+                }
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("Kurulum dosyası yazılamadı: {}", e))?;
+            }
+            file.flush()
+                .map_err(|e| format!("Kurulum dosyası tamamlanamadı: {}", e))?;
+            if total < MIN_INSTALLER_BYTES {
+                return Err("İndirilen kurulum dosyası geçersiz boyutta.".to_string());
+            }
+            if hdr_len < 2 || &hdr[..2] != b"MZ" {
+                return Err("İndirilen dosya geçerli bir Windows kurulum paketi (PE/MZ) değil.".to_string());
+            }
+            Ok(total)
+        })();
+
+        if let Err(e) = stream_res {
+            let _ = std::fs::remove_file(&out);
+            let _ = tx.send(UpdateEvent::InstallError(e));
+            ctx.request_repaint();
+            return;
+        }
+
         match launch_setup_elevated(&out) {
             Ok(()) => {
                 let _ = tx.send(UpdateEvent::InstallStarted);

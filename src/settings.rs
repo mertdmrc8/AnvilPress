@@ -1,7 +1,8 @@
 //! AnvilPress kalıcı ayarları (`%LOCALAPPDATA%\AnvilPress\settings.json`) —
 //! atomik kayıt, Anvil Forge tema eşitleme ve son dosyalar entegrasyonu ile tam uyumlu.
 
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -47,17 +48,77 @@ pub(crate) fn write_file_atomic(target: &Path, content: &str) -> Result<(), Stri
             .map_err(|e| format!("Klasör oluşturulamadı ({}): {}", parent.display(), e))?;
     }
     let seq = ATOMIC_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = target.with_extension(format!("json.tmp.{}.{}", std::process::id(), seq));
-    fs::write(&tmp, content)
-        .map_err(|e| format!("Geçici dosya yazılamadı: {}", e))?;
-    if fs::rename(&tmp, target).is_err() {
-        let _ = fs::remove_file(target);
-        if let Err(e2) = fs::rename(&tmp, target) {
-            let _ = fs::remove_file(&tmp);
-            return Err(format!("Atomik kayıt başarısız: {}", e2));
-        }
+    let fname = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("settings.json");
+    let tmp = target.with_file_name(format!("{}.tmp.{}.{}", fname, std::process::id(), seq));
+
+    let write_res: Result<(), String> = (|| {
+        let mut f = File::create(&tmp)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı: {}", e))?;
+        f.write_all(content.as_bytes())
+            .map_err(|e| format!("Geçici dosya yazılamadı: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("Geçici dosya diske eşitlenemedi: {}", e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
-    Ok(())
+
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+            fn GetLastError() -> u32;
+        }
+        let to_w = |p: &Path| {
+            OsStr::new(p)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let src_w = to_w(&tmp);
+        let dst_w = to_w(target);
+
+        let mut last_err = 0u32;
+        for attempt in 0..4u32 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            last_err = unsafe { GetLastError() };
+            if attempt < 3 && (last_err == ERROR_SHARING_VIOLATION || last_err == ERROR_ACCESS_DENIED) {
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+                continue;
+            }
+            break;
+        }
+        let _ = fs::remove_file(&tmp);
+        Err(format!("Atomik kayıt başarısız (Win32 hata kodu: {}).", last_err))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp, target).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            format!("Atomik kayıt başarısız: {}", e)
+        })
+    }
 }
 
 impl PressSettings {

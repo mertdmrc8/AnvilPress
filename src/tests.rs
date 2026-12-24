@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.9.1");
+    assert_eq!(sys.app_version, "1.9.2");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.9.1"));
+    assert!(md_with_sys.contains("AnvilPress v1.9.2"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -3129,5 +3129,450 @@ fn test_v191_round5_redaction_acroform_ap_search_encoding_and_spread() {
         run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
         app.tool_mode = ToolMode::PlaceImage;
         run_frame(&mut app, &ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    }
+}
+
+/// v1.9.2 — Round-6 Audit 19 Düzeltme Kapsamlı Regresyon Testi:
+/// 1) XLSX `<c r="ZZZZZZ1">` sütun OOM reddi + `<si/>` & `<rPh>` ayrıştırma
+/// 2) `stamps.json` yol aşımı (`../../settings.json`) reddi
+/// 3) DOCX metin çıkarmada `<w:delText>` ve `<w:instrText>` dışlaması
+/// 4) Windows-1254 Türkçe CSV/TXT desteği + CSV→XLSX önde sıfır / uzun ID / tırnak içi ayırıcı koruması
+/// 5) `compress_pdf_bytes`: `/SMask` `/DeviceGray` korunumu ve `/Decode [1 0]` atlanması
+/// 6) `build_github_issue_url` <= 1900 bayt sınırı + `open_url` şema doğrulama + updater URL beyaz listesi
+/// 7) PDF birleştirmede `/AcroForm /Fields` ve `/Outlines` korunumu + 16-bit PNG → BMP/WebP + toplu kısmi hata & geçici dosya temizliği
+#[test]
+fn test_v192_round6_security_converter_merge_compress_and_csv() {
+    use std::io::{Read, Write};
+
+    use crate::converter::{
+        encode_pdf_turkish_winansi, execute_batch_quick_convert, execute_quick_convert,
+        extract_text_from_docx, parse_delimited_text_with_sep, parse_shared_strings_xml,
+        parse_xlsx_sheet_xml, read_text_file_turkish, read_xlsx_sheets, QuickTargetKind,
+    };
+    use crate::modals::{build_github_issue_url, FeedbackCategory, FeedbackSystemInfo};
+    use crate::pdf_engine::{
+        compress_pdf_bytes, create_sample_acroform_pdf, extract_form_fields_from_slice,
+        load_stamp_library_from_dir, load_stamp_png_bytes, read_pdf_bookmarks_from_slice,
+        split_pdf_at_page_to_files, write_pdf_bookmarks_to_slice, CompressionPreset,
+        PdfBookmarkItem, PdfWorkspace, StampEntryKind, StampLibraryEntry,
+    };
+    use crate::updater::{is_allowed_download_input_url, is_allowed_redirect_url};
+    use lopdf::{dictionary, Document, Object, Stream};
+    use zip::write::SimpleFileOptions;
+    use zip::{ZipArchive, ZipWriter};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── 1) XLSX `<c r="ZZZZZZ1">` OOM reddi + `<si/>` ve `<rPh>` doğru ayrıştırma ───
+    let evil_sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <worksheet><sheetData>
+            <row r="1"><c r="ZZZZZZ1" t="inlineStr"><is><t>boom</t></is></c></row>
+        </sheetData></worksheet>"#;
+    let err_oom = parse_xlsx_sheet_xml(evil_sheet, &[]);
+    assert!(
+        err_oom.is_err(),
+        "XLSX <c r=\"ZZZZZZ1\"> sütun taşması OOM yapmadan Err ile reddedilmeli!"
+    );
+
+    let ss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <sst count="3" uniqueCount="3">
+            <si/>
+            <si><t>Merhaba</t><rPh sb="0" eb="1"><t>FONETIK_ATLA</t></rPh></si>
+            <si><r><t>İstanbul</t></r><rPh sb="0" eb="2"><t>YOKSAY</t></rPh></si>
+        </sst>"#;
+    let shared = parse_shared_strings_xml(ss_xml);
+    assert_eq!(shared.len(), 3, "<si/> boş öğe olarak indeks hizasını korumalı!");
+    assert_eq!(shared[0], "");
+    assert_eq!(shared[1], "Merhaba");
+    assert_eq!(shared[2], "İstanbul");
+
+    // ─── 2) `stamps.json` yol aşımı (`../../settings.json`) reddi ───
+    let stamps_dir = dir.path().join("nested").join("stamps");
+    std::fs::create_dir_all(&stamps_dir).unwrap();
+    let victim = dir.path().join("settings.json");
+    std::fs::write(&victim, "{\"secret\":true}").unwrap();
+
+    let evil_entry = StampLibraryEntry {
+        id: "evil1".to_string(),
+        name: "Traversal".to_string(),
+        kind: StampEntryKind::OfficeStamp,
+        file_name: "../../settings.json".to_string(),
+        created_at: "01.01.2026".to_string(),
+    };
+    std::fs::write(
+        stamps_dir.join("stamps.json"),
+        serde_json::to_string(&[&evil_entry]).unwrap(),
+    )
+    .unwrap();
+    let loaded = load_stamp_library_from_dir(&stamps_dir);
+    assert!(
+        loaded.is_empty(),
+        "stamps.json içindeki ../../settings.json girdisi reddedilmeli!"
+    );
+    assert!(
+        load_stamp_png_bytes(&stamps_dir, &evil_entry).is_err(),
+        "load_stamp_png_bytes yol aşımını (../../settings.json) reddetmeli!"
+    );
+    assert!(victim.is_file(), "Hedef dosya asla silinmemeli!");
+
+    // ─── 3) DOCX metin çıkarma: `<w:delText>` ve `<w:instrText>` hariç tutulur ───
+    let docx_path = dir.path().join("tracked_changes.docx");
+    {
+        let f = std::fs::File::create(&docx_path).unwrap();
+        let mut zip = ZipWriter::new(f);
+        let opts = SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opts).unwrap();
+        let doc_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                <w:body>
+                    <w:p>
+                        <w:r><w:t>Geçerli metin </w:t></w:r>
+                        <w:del><w:r><w:delText>SİLİNEN_METİN</w:delText></w:r></w:del>
+                        <w:r><w:instrText>HYPERLINK "https://evil.example"</w:instrText></w:r>
+                        <w:r><w:t>devamı</w:t></w:r>
+                    </w:p>
+                </w:body>
+            </w:document>"#;
+        zip.write_all(doc_xml.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    let docx_txt = extract_text_from_docx(&docx_path).unwrap();
+    assert!(
+        docx_txt.contains("Geçerli metin") && docx_txt.contains("devamı"),
+        "Normal <w:t> metni korunmalı: {}",
+        docx_txt
+    );
+    assert!(
+        !docx_txt.contains("SİLİNEN_METİN"),
+        "<w:delText> çıkarılan metinde yer almamalı: {}",
+        docx_txt
+    );
+    assert!(
+        !docx_txt.contains("HYPERLINK"),
+        "<w:instrText> çıkarılan metinde yer almamalı: {}",
+        docx_txt
+    );
+
+    // ─── 4) CP1254 Türkçe CSV/TXT + Önde Sıfır / Uzun ID / Tırnak İçi Ayırıcı Koruması ───
+    // CP1254: "Şehir;Telefon;PostaKodu;UzunID;Tutar\r\n" + "İstanbul;05321234567;06100;123456789012345678;0.5\r\n"
+    let cp1254_csv = dir.path().join("turkish_cp1254.csv");
+    let mut cp1254_bytes: Vec<u8> = Vec::new();
+    // "Şehir;Telefon;PostaKodu;UzunID;Tutar\r\n" (Ş=0xDE)
+    cp1254_bytes.push(0xDE);
+    cp1254_bytes.extend_from_slice(b"ehir;Telefon;PostaKodu;UzunID;Tutar\r\n");
+    // "İstanbul;05321234567;06100;123456789012345678;0.5\r\n" (İ=0xDD)
+    cp1254_bytes.push(0xDD);
+    cp1254_bytes.extend_from_slice(b"stanbul;05321234567;06100;123456789012345678;0.5\r\n");
+    // "Ağrı;+905321112233;007;0;42\r\n" (ğ=0xF0, ı=0xFD)
+    cp1254_bytes.extend_from_slice(&[b'A', 0xF0, b'r', 0xFD]);
+    cp1254_bytes.extend_from_slice(b";+905321112233;007;0;42\r\n");
+    std::fs::write(&cp1254_csv, &cp1254_bytes).unwrap();
+
+    let decoded_cp1254 = read_text_file_turkish(&cp1254_csv).unwrap();
+    assert!(decoded_cp1254.contains("Şehir") && decoded_cp1254.contains("İstanbul") && decoded_cp1254.contains("Ağrı"));
+
+    let xlsx_from_csv = execute_quick_convert(&cp1254_csv, QuickTargetKind::CsvToXlsx).unwrap();
+    let sheets = read_xlsx_sheets(&xlsx_from_csv).unwrap();
+    assert_eq!(sheets[0].1[1][0], "İstanbul");
+    assert_eq!(sheets[0].1[1][1], "05321234567");
+    assert_eq!(sheets[0].1[1][2], "06100");
+    assert_eq!(sheets[0].1[1][3], "123456789012345678");
+    assert_eq!(sheets[0].1[2][0], "Ağrı");
+    assert_eq!(sheets[0].1[2][1], "+905321112233");
+
+    // Ham sheet1.xml içinde telefon, posta kodu, uzun ID ve +90 metin (t="s") olarak yazılmalı!
+    {
+        let xf = std::fs::File::open(&xlsx_from_csv).unwrap();
+        let mut xzip = ZipArchive::new(xf).unwrap();
+        let mut sxml = String::new();
+        xzip.by_name("xl/worksheets/sheet1.xml")
+            .unwrap()
+            .read_to_string(&mut sxml)
+            .unwrap();
+        assert!(sxml.contains(r#"<c r="B2" t="s">"#), "05321234567 t=\"s\" olmalı: {}", sxml);
+        assert!(sxml.contains(r#"<c r="C2" t="s">"#), "06100 t=\"s\" olmalı: {}", sxml);
+        assert!(sxml.contains(r#"<c r="D2" t="s">"#), "123456789012345678 t=\"s\" olmalı: {}", sxml);
+        assert!(sxml.contains(r#"<c r="E2"><v>0.5</v></c>"#), "0.5 sayı kalmalı: {}", sxml);
+        assert!(sxml.contains(r#"<c r="B3" t="s">"#), "+905321112233 t=\"s\" olmalı: {}", sxml);
+        assert!(sxml.contains(r#"<c r="D3"><v>0</v></c>"#), "0 sayı kalmalı: {}", sxml);
+    }
+
+    // Tırnak içindeki noktalı virgüller ayırıcı tespitini bozmamalı
+    let quoted_csv = "\"a;b;c;d\",100,200\n\"x;y\",300,400\n";
+    let q_rows = parse_delimited_text_with_sep(quoted_csv, None);
+    assert_eq!(q_rows[0], vec!["a;b;c;d", "100", "200"]);
+
+    // ─── 5) `compress_pdf_bytes`: `/SMask` `/DeviceGray` korunumu ve `/Decode [1 0]` atlanması ───
+    {
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        // Büyük sıkıştırılabilir RGB JPEG (dosya boyutunun gerçekten küçülmesi için)
+        let mut big_img = image::RgbImage::new(600, 600);
+        for (x, y, px) in big_img.enumerate_pixels_mut() {
+            *px = image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8]);
+        }
+        let mut big_jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut big_jpg, 98)
+            .encode_image(&big_img)
+            .unwrap();
+        let main_rgb_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 600,
+                "Height" => 600,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            big_jpg,
+        ));
+
+        // 256x256 gri görsel (SMask olarak başvurulan — ASLA dokunulmamalı ve DeviceGray kalmalı!)
+        let mut gray_img = image::GrayImage::new(256, 256);
+        for (x, y, px) in gray_img.enumerate_pixels_mut() {
+            *px = image::Luma([((x ^ y) & 0xFF) as u8]);
+        }
+        let mut gray_jpg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut gray_jpg, 98)
+            .encode(gray_img.as_raw(), 256, 256, image::ExtendedColorType::L8)
+            .unwrap();
+        let smask_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 256,
+                "Height" => 256,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+            },
+            gray_jpg.clone(),
+        ));
+        let masked_host_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 256,
+                "Height" => 256,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+                "SMask" => smask_id,
+            },
+            gray_jpg.clone(),
+        ));
+
+        // Non-default `/Decode [1 0]` (ters gri tonlama) — ASLA sıkıştırılmamalı!
+        let inverted_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 256,
+                "Height" => 256,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+                "Filter" => "DCTDecode",
+                "Decode" => vec![Object::Integer(1), Object::Integer(0)],
+            },
+            gray_jpg.clone(),
+        ));
+
+        let res_id = doc.add_object(dictionary! {
+            "XObject" => dictionary! {
+                "ImBig" => main_rgb_id,
+                "ImMasked" => masked_host_id,
+                "ImInv" => inverted_id,
+            },
+        });
+        let content_id = doc.add_object(Stream::new(dictionary! {}, b"q 200 0 0 200 0 0 cm /ImBig Do Q".to_vec()));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0.into(), 0.0.into(), 595.0.into(), 842.0.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", cat_id);
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        let (comp_bytes, before, after) = compress_pdf_bytes(&raw, CompressionPreset::Low).unwrap();
+        assert!(after < before);
+        let cdoc = Document::load_mem(&comp_bytes).unwrap();
+
+        // SMask nesnesi DeviceGray ve orijinal boyutunda korunmuş olmalı!
+        let sm_stream = cdoc.get_object(smask_id).unwrap().as_stream().unwrap();
+        assert_eq!(
+            sm_stream.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+            b"DeviceGray",
+            "/SMask hedefi /DeviceGray olarak korunmalı!"
+        );
+        assert_eq!(
+            sm_stream.content.len(),
+            gray_jpg.len(),
+            "/SMask hedef akışı yeniden kodlanmamalı!"
+        );
+
+        // `/Decode [1 0]` akışı atlanmış olmalı!
+        let inv_stream = cdoc.get_object(inverted_id).unwrap().as_stream().unwrap();
+        assert!(
+            inv_stream.dict.has(b"Decode"),
+            "/Decode [1 0] içeren akış sıkıştırmada atlanmalı!"
+        );
+        assert_eq!(inv_stream.content.len(), gray_jpg.len());
+    }
+
+    // ─── 6) `build_github_issue_url` <= 1900 bayt sınırı + şema & updater kontrolleri ───
+    let long_tr_desc = "Şirket değerlendirme raporu — ğüşıöçİ ".repeat(120);
+    let sys = FeedbackSystemInfo {
+        app_version: crate::updater::CURRENT_VERSION.to_string(),
+        os_info: "Windows 11".to_string(),
+        theme_label: "Koyu".to_string(),
+        ram_mb: 58.2,
+        multisampling: 0,
+    };
+    let gh_url = build_github_issue_url(
+        FeedbackCategory::Bug,
+        &"Çok uzun Türkçe başlık şğüöçıİ ".repeat(20),
+        &long_tr_desc,
+        true,
+        &sys,
+    );
+    assert!(
+        gh_url.len() <= 1900,
+        "GitHub URL uzunluğu <= 1900 bayt olmalı, gelen: {}",
+        gh_url.len()
+    );
+    assert!(gh_url.starts_with("https://github.com/mertdmrc8/AnvilPress/issues/new?"));
+    assert!(gh_url.ends_with("&labels=bug"));
+
+    assert!(crate::win_chrome::open_url("file:///C:/Windows/win.ini").is_err());
+    assert!(crate::win_chrome::open_url("javascript:alert(1)").is_err());
+
+    assert!(is_allowed_download_input_url(
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/v1.9.2/AnvilPress-Setup-v1.9.2.exe"
+    ));
+    assert!(!is_allowed_download_input_url(
+        "https://evil.example/AnvilPress-Setup.exe"
+    ));
+    assert!(is_allowed_redirect_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/123"
+    ));
+    assert!(is_allowed_redirect_url(
+        "https://release-assets.githubusercontent.com/asset.exe"
+    ));
+    assert!(!is_allowed_redirect_url("http://github.com/asset.exe"));
+    assert!(!is_allowed_redirect_url("https://evil.com/asset.exe"));
+
+    // ─── 7) PDF Merge `/AcroForm` + `/Outlines` + 16-bit PNG + WinAnsi ellipsis + Batch dürüstlük ───
+    let base_raw = create_sample_pdf(&["Kapak"]).unwrap();
+    let base_with_bm = write_pdf_bookmarks_to_slice(
+        &base_raw,
+        &[PdfBookmarkItem {
+            title: "Bölüm 1".to_string(),
+            page_index: 0,
+            level: 0,
+        }],
+    )
+    .unwrap();
+    let form_pdf_path = dir.path().join("form_other.pdf");
+    create_sample_acroform_pdf(&form_pdf_path).unwrap();
+    let other_raw = std::fs::read(&form_pdf_path).unwrap();
+    let other_with_bm = write_pdf_bookmarks_to_slice(
+        &other_raw,
+        &[PdfBookmarkItem {
+            title: "Form Sayfası".to_string(),
+            page_index: 0,
+            level: 0,
+        }],
+    )
+    .unwrap();
+
+    let mut ws = PdfWorkspace::default();
+    ws.open_bytes(base_with_bm, None).unwrap();
+    ws.merge_pdf_byte_list(&[other_with_bm], None).unwrap();
+    let merged_bytes = ws.bytes.as_ref().unwrap().as_slice();
+    let merged_fields = extract_form_fields_from_slice(merged_bytes).unwrap();
+    assert!(
+        !merged_fields.is_empty(),
+        "PDF birleştirme sonrası diğer belgedeki /AcroForm alanları korunmalı!"
+    );
+    let merged_bms = read_pdf_bookmarks_from_slice(merged_bytes).unwrap();
+    assert_eq!(merged_bms.len(), 2, "Her iki belgenin /Outlines yer imleri korunmalı!");
+    assert_eq!(merged_bms[0].page_index, 0);
+    assert_eq!(merged_bms[1].page_index, 1);
+
+    // 16-bit PNG -> BMP ve WebP sorunsuz 8-bit'e normalleştirilmeli
+    let png16_path = dir.path().join("sample16.png");
+    let img16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_pixel(
+        16,
+        16,
+        image::Rgba([40_000, 20_000, 60_000, 65_535]),
+    );
+    image::DynamicImage::ImageRgba16(img16)
+        .save_with_format(&png16_path, image::ImageFormat::Png)
+        .unwrap();
+    let bmp_out = execute_quick_convert(&png16_path, QuickTargetKind::ImageToBmp).unwrap();
+    assert!(bmp_out.is_file());
+    let webp_out = execute_quick_convert(&png16_path, QuickTargetKind::ImageToWebp).unwrap();
+    assert!(webp_out.is_file());
+
+    // `encode_pdf_turkish_winansi`: ellipsis, kontrol karakterleri ve 0xD0..0xFE koruması
+    let enc = encode_pdf_turkish_winansi("A…\r\n\x07ÐĞ");
+    assert_eq!(enc, vec![b'A', 0x85, b' ', b' ', b'?', 0xD0]);
+
+    // `BatchConvertToPdf`: passthrough PDF + bozuk dosya -> Err (sahte yeşil başarı yok!)
+    let ok_pdf = dir.path().join("ok.pdf");
+    std::fs::write(&ok_pdf, &base_raw).unwrap();
+    let broken_docx = dir.path().join("broken.docx");
+    std::fs::write(&broken_docx, b"not a zip").unwrap();
+    let batch_err = execute_batch_quick_convert(
+        &[ok_pdf.clone(), broken_docx.clone()],
+        QuickTargetKind::BatchConvertToPdf,
+    );
+    assert!(
+        batch_err.is_err(),
+        "BatchConvertToPdf dönüştürmeler başarısızken passthrough PDF'yi başarı saymamalı!"
+    );
+
+    // `BatchMergeAllToPdf` hata durumunda kullanıcı klasörüne geçici dosya sızdırmamalı
+    let merge_dir = dir.path().join("merge_clean_check");
+    std::fs::create_dir_all(&merge_dir).unwrap();
+    let good_txt = merge_dir.join("notlar.txt");
+    std::fs::write(&good_txt, "Merhaba").unwrap();
+    let bad_docx = merge_dir.join("bozuk.docx");
+    std::fs::write(&bad_docx, b"invalid").unwrap();
+    assert!(execute_batch_quick_convert(
+        &[good_txt.clone(), bad_docx.clone()],
+        QuickTargetKind::BatchMergeAllToPdf
+    )
+    .is_err());
+    let left_files: Vec<_> = std::fs::read_dir(&merge_dir)
+        .unwrap()
+        .flatten()
+        .collect();
+    assert_eq!(
+        left_files.len(),
+        2,
+        "BatchMergeAllToPdf hata sonrası kullanıcı klasöründe geçici dosya bırakmamalı!"
+    );
+
+    // Windows case-insensitive split aynı yol koruması
+    if cfg!(windows) {
+        let two_p = create_sample_pdf(&["S1", "S2"]).unwrap();
+        let p_a = dir.path().join("Bolum.pdf");
+        let p_b = dir.path().join("bolum.PDF");
+        assert!(split_pdf_at_page_to_files(&two_p, 2, &p_a, &p_b).is_err());
     }
 }

@@ -44,6 +44,8 @@ enum WheelState {
         target: QuickTarget,
         output_path: PathBuf,
         summary: String,
+        failed_count: usize,
+        error_details: Vec<String>,
     },
     Error {
         message: String,
@@ -184,6 +186,8 @@ impl QuickConvertWheelApp {
                         target,
                         output_path: batch_res.primary_output,
                         summary: batch_res.summary,
+                        failed_count: batch_res.failed_count,
+                        error_details: batch_res.error_details,
                     };
                 }
                 Err(message) => {
@@ -234,9 +238,9 @@ impl QuickConvertWheelApp {
             ctx.request_repaint();
         }
 
-        // Klavye kısayolları (Esc, 1..6, Sol/Sağ ok + Enter)
+        // Klavye kısayolları (Esc, 1..8, Sol/Sağ ok + Enter)
         let esc_pressed = ctx.input(|i| i.key_pressed(Key::Escape));
-        if esc_pressed {
+        if esc_pressed && !matches!(self.state, WheelState::Converting { .. }) {
             self.request_close(ctx);
             return;
         }
@@ -267,9 +271,11 @@ impl QuickConvertWheelApp {
             ];
             let mut chosen_digit = None;
             ctx.input(|i| {
-                for (idx, k) in digit_keys.iter().enumerate() {
-                    if idx < n && i.key_pressed(*k) {
-                        chosen_digit = Some(idx);
+                if i.modifiers.is_none() {
+                    for (idx, k) in digit_keys.iter().enumerate() {
+                        if idx < n && i.key_pressed(*k) {
+                            chosen_digit = Some(idx);
+                        }
                     }
                 }
                 if i.key_pressed(Key::ArrowRight) || i.key_pressed(Key::ArrowDown) {
@@ -290,7 +296,7 @@ impl QuickConvertWheelApp {
                 self.start_conversion(ctx, target);
                 return;
             }
-            if ctx.input(|i| i.key_pressed(Key::Enter)) {
+            if ctx.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter)) {
                 if let Some(idx) = self.hover_index.or(self.kbd_index) {
                     if let Some(&target) = self.targets.get(idx) {
                         self.start_conversion(ctx, target);
@@ -323,11 +329,25 @@ impl QuickConvertWheelApp {
                         target,
                         output_path,
                         summary,
+                        failed_count,
+                        error_details,
                     } => {
                         let t = *target;
                         let out = output_path.clone();
                         let sum = summary.clone();
-                        self.draw_done_card(ui, ctx, &pal, center, t, &out, &sum);
+                        let fc = *failed_count;
+                        let first_err = error_details.first().cloned();
+                        self.draw_done_card(
+                            ui,
+                            ctx,
+                            &pal,
+                            center,
+                            t,
+                            &out,
+                            &sum,
+                            fc,
+                            first_err.as_deref(),
+                        );
                         return;
                     }
                     WheelState::Error { message } => {
@@ -861,6 +881,7 @@ impl QuickConvertWheelApp {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_done_card(
         &mut self,
         ui: &mut egui::Ui,
@@ -870,44 +891,65 @@ impl QuickConvertWheelApp {
         target: QuickTarget,
         output_path: &Path,
         summary: &str,
+        failed_count: usize,
+        first_error: Option<&str>,
     ) {
-        let card = Rect::from_center_size(center, Vec2::new(324.0, 178.0));
+        let partial = failed_count > 0;
+        let accent_col = if partial { pal.warning } else { pal.success };
+        let card = Rect::from_center_size(
+            center,
+            Vec2::new(330.0, if partial { 196.0 } else { 178.0 }),
+        );
         let painter = ui.painter();
         painter.rect_filled(card, CornerRadius::same(16), pal.card_bg);
         painter.rect_stroke(
             card,
             CornerRadius::same(16),
-            Stroke::new(1.5_f32, pal.success),
+            Stroke::new(1.5_f32, accent_col),
             egui::StrokeKind::Inside,
         );
 
-        // Başarı simgesi (keskin vektör onay dairesi)
         let icon_c = Pos2::new(card.center().x, card.min.y + 34.0);
-        painter.circle_filled(icon_c, 18.0, with_alpha(pal.success, 36));
-        painter.circle_stroke(icon_c, 18.0, Stroke::new(1.8_f32, pal.success));
-        painter.line_segment(
-            [
-                Pos2::new(icon_c.x - 6.5, icon_c.y + 0.5),
-                Pos2::new(icon_c.x - 1.5, icon_c.y + 5.5),
-            ],
-            Stroke::new(2.2_f32, pal.success),
-        );
-        painter.line_segment(
-            [
-                Pos2::new(icon_c.x - 1.5, icon_c.y + 5.5),
-                Pos2::new(icon_c.x + 7.5, icon_c.y - 5.0),
-            ],
-            Stroke::new(2.2_f32, pal.success),
-        );
+        painter.circle_filled(icon_c, 18.0, with_alpha(accent_col, 36));
+        painter.circle_stroke(icon_c, 18.0, Stroke::new(1.8_f32, accent_col));
+        if partial {
+            painter.text(
+                icon_c,
+                Align2::CENTER_CENTER,
+                "!",
+                bold_font(17.0),
+                accent_col,
+            );
+        } else {
+            painter.line_segment(
+                [
+                    Pos2::new(icon_c.x - 6.5, icon_c.y + 0.5),
+                    Pos2::new(icon_c.x - 1.5, icon_c.y + 5.5),
+                ],
+                Stroke::new(2.2_f32, accent_col),
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(icon_c.x - 1.5, icon_c.y + 5.5),
+                    Pos2::new(icon_c.x + 7.5, icon_c.y - 5.0),
+                ],
+                Stroke::new(2.2_f32, accent_col),
+            );
+        }
 
+        let heading = if partial {
+            format!("{} — Kısmi Hata ({})", target.title_tr, failed_count)
+        } else {
+            format!("{} — Tamamlandı", target.title_tr)
+        };
         painter.text(
             Pos2::new(card.center().x, card.min.y + 68.0),
             Align2::CENTER_CENTER,
-            format!("{} — Tamamlandı", target.title_tr),
+            truncate_chars(&heading, 38),
             bold_font(13.0),
             pal.text_primary,
         );
-        let subtitle = if self.is_batch() {
+        let subtitle = if self.is_batch() || partial {
             summary.to_string()
         } else {
             output_path
@@ -919,10 +961,21 @@ impl QuickConvertWheelApp {
         painter.text(
             Pos2::new(card.center().x, card.min.y + 90.0),
             Align2::CENTER_CENTER,
-            truncate_chars(&subtitle, 36),
+            truncate_chars(&subtitle, 40),
             regular_font(11.0),
-            pal.text_muted,
+            if partial { accent_col } else { pal.text_muted },
         );
+        if partial {
+            if let Some(err_txt) = first_error {
+                painter.text(
+                    Pos2::new(card.center().x, card.min.y + 111.0),
+                    Align2::CENTER_CENTER,
+                    truncate_chars(err_txt, 46),
+                    regular_font(9.8),
+                    pal.danger,
+                );
+            }
+        }
 
         let btn_area = Rect::from_min_max(
             Pos2::new(card.min.x + 16.0, card.max.y - 56.0),
@@ -931,7 +984,7 @@ impl QuickConvertWheelApp {
         let mut action = 0u8;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_area), |ui| {
             ui.horizontal_centered(|ui| {
-                if fluent_primary_btn(ui, pal.success, "Aç", 76.0).clicked() {
+                if fluent_primary_btn(ui, accent_col, "Aç", 76.0).clicked() {
                     action = 1;
                 }
                 if fluent_secondary_btn(ui, pal, "Klasörde Göster", 122.0).clicked() {

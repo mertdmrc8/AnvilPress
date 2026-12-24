@@ -1,10 +1,15 @@
 //! AnvilPress baskı önizleme ve asenkron yazıcı listelemeli Windows yerel yazdırma motoru (`Ctrl+P`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::pdf_engine::{parse_page_range, PdfWorkspace};
+use crate::pdf_engine::{extract_pages_from_slice, parse_page_range, PdfWorkspace};
+
+static PRINT_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+const STALE_PRINT_TEMP_AGE: Duration = Duration::from_secs(3600);
 
 pub struct PrintState {
     pub open: bool,
@@ -15,7 +20,9 @@ pub struct PrintState {
     pub printers: Vec<String>,
     pub selected_printer: String,
     pub status_msg: Option<String>,
+    pub printing: bool,
     printers_rx: Option<Receiver<Vec<String>>>,
+    print_rx: Option<Receiver<Result<String, String>>>,
     printers_loaded: bool,
 }
 
@@ -37,7 +44,9 @@ impl Default for PrintState {
             printers: vec!["Varsayılan Yazıcı".to_string()],
             selected_printer: "Varsayılan Yazıcı".to_string(),
             status_msg: None,
+            printing: false,
             printers_rx: None,
+            print_rx: None,
             printers_loaded: false,
         }
     }
@@ -80,6 +89,46 @@ impl PrintState {
         }
     }
 
+    pub fn start_print_job_async(
+        &mut self,
+        data: Arc<Vec<u8>>,
+        pages: Vec<usize>,
+        ctx: &egui::Context,
+    ) {
+        if self.printing {
+            return;
+        }
+        self.printing = true;
+        self.status_msg = None;
+        let printer = self.selected_printer.clone();
+        let copies = self.copies;
+        let (tx, rx) = mpsc::channel();
+        let c = ctx.clone();
+        std::thread::spawn(move || {
+            let res = dispatch_print_bytes(&data, &pages, &printer, copies);
+            let _ = tx.send(res);
+            c.request_repaint();
+        });
+        self.print_rx = Some(rx);
+    }
+
+    pub fn poll_print_job(&mut self) -> Option<Result<String, String>> {
+        let rx = self.print_rx.as_ref()?;
+        match rx.try_recv() {
+            Ok(res) => {
+                self.printing = false;
+                self.print_rx = None;
+                Some(res)
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.printing = false;
+                self.print_rx = None;
+                Some(Err("Yazdırma işlemi beklenmedik şekilde sonlandı.".to_string()))
+            }
+            Err(mpsc::TryRecvError::Empty) => None,
+        }
+    }
+
     pub fn resolved_pages(&self, total: usize, current_page: usize) -> Result<Vec<usize>, String> {
         if total == 0 {
             return Err("Yazdırılacak sayfa yok.".to_string());
@@ -94,11 +143,21 @@ impl PrintState {
 
 pub fn cleanup_stale_print_temps() {
     let dir = std::env::temp_dir();
+    let now = SystemTime::now();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str() {
                 if name.starts_with("anvilpress_print_") && name.ends_with(".pdf") {
-                    let _ = std::fs::remove_file(entry.path());
+                    let is_stale = entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .map(|age| age >= STALE_PRINT_TEMP_AGE)
+                        .unwrap_or(false);
+                    if is_stale {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
                 }
             }
         }
@@ -135,33 +194,178 @@ pub fn enumerate_windows_printers() -> Vec<String> {
     out
 }
 
+#[allow(dead_code)]
 pub fn dispatch_print_job(
     ws: &PdfWorkspace,
     pages: &[usize],
     printer: &str,
     copies: u32,
-) -> Result<(), String> {
-    let pdf_bytes = ws.extract_pages_bytes(pages)?;
+) -> Result<String, String> {
+    let Some(ref data) = ws.bytes else {
+        return Err("Önce bir PDF açın.".to_string());
+    };
+    dispatch_print_bytes(data.as_slice(), pages, printer, copies)
+}
+
+pub fn dispatch_print_bytes(
+    raw: &[u8],
+    pages: &[usize],
+    printer: &str,
+    copies: u32,
+) -> Result<String, String> {
+    let pdf_bytes = extract_pages_from_slice(raw, pages)?;
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    let seq = PRINT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!(
-        "anvilpress_print_{}_{}.pdf",
+        "anvilpress_print_{}_{}_{}.pdf",
         std::process::id(),
-        ts
+        ts,
+        seq
     ));
     std::fs::write(&tmp, &pdf_bytes)
         .map_err(|e| format!("Yazdırma dosyası hazırlanamadı: {}", e))?;
 
+    if is_anvilpress_default_pdf_app() {
+        return match launch_fallback_pdf_print_viewer(&tmp) {
+            Ok(viewer_name) => Ok(format!(
+                "AnvilPress varsayılan PDF uygulaması olduğu için belge yazdırma için {} ile açıldı (Ctrl+P ile yazdırın).",
+                viewer_name
+            )),
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                Err(e)
+            }
+        };
+    }
+
     let count = copies.clamp(1, 20);
     for i in 0..count {
-        send_pdf_to_windows_printer(&tmp, printer)?;
+        if let Err(err) = send_pdf_to_windows_printer(&tmp, printer) {
+            if i == 0 {
+                if let Ok(viewer_name) = launch_fallback_pdf_print_viewer(&tmp) {
+                    return Ok(format!(
+                        "Doğrudan PDF yazdırma komutu bulunamadı; belge {} ile açıldı (Ctrl+P ile yazdırın).",
+                        viewer_name
+                    ));
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+            return Err(err);
+        }
         if i + 1 < count {
-            std::thread::sleep(std::time::Duration::from_millis(250));
+            std::thread::sleep(Duration::from_millis(250));
         }
     }
-    Ok(())
+    Ok(format!("Yazdırma işi gönderildi ({} sayfa).", pages.len()))
+}
+
+fn is_anvilpress_default_pdf_app() -> bool {
+    #[cfg(windows)]
+    {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        const HKEY_CURRENT_USER: isize = 0x80000001u32 as isize;
+        const KEY_READ: u32 = 0x20019;
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                hkey: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegQueryValueExW(
+                hkey: isize,
+                lp_value_name: *const u16,
+                lp_reserved: *mut u32,
+                lp_type: *mut u32,
+                lp_data: *mut u8,
+                lpcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(hkey: isize) -> i32;
+        }
+        let to_w = |s: &str| {
+            OsStr::new(s)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect::<Vec<u16>>()
+        };
+        let subkey = to_w(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.pdf\UserChoice");
+        let val_name = to_w("ProgId");
+        let mut hkey: isize = 0;
+        let rc = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let mut cb = (buf.len() * 2) as u32;
+        let mut ty = 0u32;
+        let qrc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                val_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                buf.as_mut_ptr() as *mut u8,
+                &mut cb,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        if qrc != 0 {
+            return false;
+        }
+        let wlen = (cb as usize / 2).min(buf.len());
+        let prog_id = String::from_utf16_lossy(&buf[..wlen])
+            .trim_end_matches('\0')
+            .to_string();
+        prog_id.eq_ignore_ascii_case("AnvilPress.PDF")
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn launch_fallback_pdf_print_viewer(pdf_path: &Path) -> Result<&'static str, String> {
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<(&'static str, PathBuf)> = Vec::new();
+        for env_key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(env_key) {
+                let base = PathBuf::from(root);
+                candidates.push((
+                    "Microsoft Edge",
+                    base.join("Microsoft").join("Edge").join("Application").join("msedge.exe"),
+                ));
+                candidates.push((
+                    "Google Chrome",
+                    base.join("Google").join("Chrome").join("Application").join("chrome.exe"),
+                ));
+            }
+        }
+        for (label, exe) in candidates {
+            if exe.is_file() {
+                if std::process::Command::new(&exe).arg(pdf_path).spawn().is_ok() {
+                    return Ok(label);
+                }
+            }
+        }
+        Err(
+            "Windows üzerinde kayıtlı bir PDF yazıcı işleyicisi veya yedek tarayıcı (Edge/Chrome) bulunamadı; PDF'yi kaydedip manuel yazdırabilirsiniz."
+                .to_string(),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pdf_path;
+        Err("Yedek yazdırma görüntüleyicisi bu platformda desteklenmiyor.".to_string())
+    }
 }
 
 fn send_pdf_to_windows_printer(pdf_path: &Path, printer: &str) -> Result<(), String> {

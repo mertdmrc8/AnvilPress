@@ -24,6 +24,52 @@ use zip::ZipWriter;
 
 const HISTORY_LIMIT: usize = 15;
 const HISTORY_MAX_BYTES: usize = 256 * 1024 * 1024;
+const MAX_SAFE_IMAGE_PIXELS: u64 = 64_000_000;
+const MAX_SAFE_IMAGE_ALLOC_BYTES: u64 = 512 * 1024 * 1024;
+static PDF_ATOMIC_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn safe_image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(MAX_SAFE_IMAGE_ALLOC_BYTES);
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    limits
+}
+
+pub(crate) fn checked_rgb_len(iw: u32, ih: u32) -> Result<(usize, usize), String> {
+    if iw == 0 || ih == 0 {
+        return Err("Görsel boyutu geçersiz (0 piksel).".to_string());
+    }
+    let px = (iw as usize)
+        .checked_mul(ih as usize)
+        .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
+    if (px as u64) > MAX_SAFE_IMAGE_PIXELS {
+        return Err("Görsel piksel sayısı güvenli sınırı (64 MP) aşıyor.".to_string());
+    }
+    let rgb = px
+        .checked_mul(3)
+        .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
+    Ok((px, rgb))
+}
+
+pub(crate) fn load_image_from_memory_safe(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut dim_reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Görsel biçimi belirlenemedi: {}", e))?;
+    dim_reader.limits(safe_image_limits());
+    let (w, h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| format!("Görsel boyutları okunamadı: {}", e))?;
+    let _ = checked_rgb_len(w, h)?;
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Görsel biçimi belirlenemedi: {}", e))?;
+    reader.limits(safe_image_limits());
+    reader
+        .decode()
+        .map_err(|e| format!("Görsel çözümlenemedi: {}", e))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompressionPreset {
@@ -1038,15 +1084,15 @@ impl PdfWorkspace {
         let w = (pdf_box[2] - pdf_box[0]).max(8.0);
         let h = (pdf_box[3] - pdf_box[1]).max(8.0);
 
-        let dyn_img = image::load_from_memory(image_bytes)
-            .map_err(|e| format!("Görsel okunamadı: {}", e))?;
+        let dyn_img = load_image_from_memory_safe(image_bytes)?;
         let rgba = dyn_img.to_rgba8();
         let (iw, ih) = rgba.dimensions();
+        let (px_count, rgb_len) = checked_rgb_len(iw, ih)?;
         let has_alpha = rgba.pixels().any(|p| p[3] < 250);
 
         let img_stream = if has_alpha {
-            let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
-            let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
+            let mut rgb_raw = Vec::with_capacity(rgb_len);
+            let mut alpha_raw = Vec::with_capacity(px_count);
             for px in rgba.pixels() {
                 rgb_raw.push(px[0]);
                 rgb_raw.push(px[1]);
@@ -1216,14 +1262,11 @@ impl PdfWorkspace {
         if rw < 4.0 || rh < 4.0 {
             return Err("Görsel alanı çok küçük.".to_string());
         }
-        let dyn_img = image::load_from_memory(img_bytes)
-            .map_err(|e| format!("Görsel okunamadı: {}", e))?;
+        let dyn_img = load_image_from_memory_safe(img_bytes)?;
         let rgba = dyn_img.to_rgba8();
         let (iw, ih) = rgba.dimensions();
-        if iw == 0 || ih == 0 {
-            return Err("Görsel boyutu sıfır.".to_string());
-        }
-        let mut rgb = Vec::with_capacity((iw * ih * 3) as usize);
+        let (_, rgb_len) = checked_rgb_len(iw, ih)?;
+        let mut rgb = Vec::with_capacity(rgb_len);
         for px in rgba.pixels() {
             let a = px[3] as f32 / 255.0;
             let inv = 1.0 - a;
@@ -1595,6 +1638,31 @@ impl PdfWorkspace {
     }
 }
 
+fn is_default_image_decode(doc: &Document, decode_obj: &Object, is_gray: bool) -> bool {
+    let Ok(arr) = deref_obj(doc, decode_obj).as_array() else {
+        return false;
+    };
+    let expected: &[f64] = if is_gray {
+        &[0.0, 1.0]
+    } else {
+        &[0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+    };
+    if arr.len() != expected.len() {
+        return false;
+    }
+    for (o, &exp) in arr.iter().zip(expected.iter()) {
+        let val = match o {
+            Object::Integer(i) => *i as f64,
+            Object::Real(f) => *f as f64,
+            _ => return false,
+        };
+        if (val - exp).abs() > 1e-5 {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn compress_pdf_bytes(
     raw: &[u8],
     preset: CompressionPreset,
@@ -1603,8 +1671,29 @@ pub fn compress_pdf_bytes(
     let mut doc = load_lopdf_from_slice(raw)?;
     let (max_dim, quality) = preset.params();
 
+    // Herhangi bir nesne tarafından /SMask veya /Mask olarak başvurulan tüm ObjectId'leri topla ve koru!
+    let mut referenced_mask_ids: std::collections::HashSet<ObjectId> =
+        std::collections::HashSet::new();
+    for obj in doc.objects.values() {
+        let dict = match obj {
+            Object::Dictionary(d) => Some(d),
+            Object::Stream(s) => Some(&s.dict),
+            _ => None,
+        };
+        if let Some(d) = dict {
+            for key in [b"SMask".as_slice(), b"Mask".as_slice()] {
+                if let Ok(Object::Reference(mid)) = d.get(key) {
+                    referenced_mask_ids.insert(*mid);
+                }
+            }
+        }
+    }
+
     let obj_ids: Vec<ObjectId> = doc.objects.keys().copied().collect();
     for id in obj_ids {
+        if referenced_mask_ids.contains(&id) {
+            continue;
+        }
         let meta = doc.objects.get(&id).and_then(|o| o.as_stream().ok()).map(|s| {
             let is_img = s
                 .dict
@@ -1614,37 +1703,69 @@ pub fn compress_pdf_bytes(
                 .map(|n| n == b"Image")
                 .unwrap_or(false);
             let has_mask = s.dict.has(b"SMask") || s.dict.has(b"Mask");
+            let is_image_mask = s
+                .dict
+                .get(b"ImageMask")
+                .ok()
+                .and_then(|v| v.as_bool().ok())
+                .unwrap_or(false);
             // CMYK veya Indexed renk uzaylarını ters/bozuk renklere çevirmemek için atla!
-            let is_rgb_or_gray = s
+            let cs_name = s
                 .dict
                 .get(b"ColorSpace")
                 .ok()
-                .and_then(|v| v.as_name().ok())
-                .map(|n| n == b"DeviceRGB" || n == b"DeviceGray")
+                .and_then(|v| v.as_name().ok());
+            let is_gray = cs_name == Some(b"DeviceGray");
+            let is_rgb = cs_name == Some(b"DeviceRGB");
+            let has_non_default_decode = s
+                .dict
+                .get(b"Decode")
+                .ok()
+                .map(|d| !is_default_image_decode(&doc, d, is_gray))
                 .unwrap_or(false);
-            (is_img && !has_mask && is_rgb_or_gray, s.content.clone())
+            (
+                is_img && !has_mask && !is_image_mask && !has_non_default_decode && (is_rgb || is_gray),
+                is_gray,
+                s.content.clone(),
+            )
         });
-        let Some((eligible, bytes)) = meta else { continue };
+        let Some((eligible, is_gray, bytes)) = meta else { continue };
         if !eligible {
             continue;
         }
-        let Ok(img) = image::load_from_memory(&bytes) else {
+        let Ok(img) = load_image_from_memory_safe(&bytes) else {
             continue;
         };
         let (iw, ih) = (img.width(), img.height());
+        if iw == 0 || ih == 0 {
+            continue;
+        }
         let resized = if iw.max(ih) > max_dim {
             img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
         } else {
             img
         };
-        let rgb = resized.to_rgb8();
         let mut jpg = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
-        if enc.encode_image(&rgb).is_ok() && jpg.len() < bytes.len() {
+        let (out_w, out_h, encoded_ok) = if is_gray {
+            let luma = resized.to_luma8();
+            let (lw, lh) = luma.dimensions();
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
+            let ok = enc
+                .encode(luma.as_raw(), lw, lh, image::ExtendedColorType::L8)
+                .is_ok();
+            (lw, lh, ok)
+        } else {
+            let rgb = resized.to_rgb8();
+            let (rw, rh) = rgb.dimensions();
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
+            let ok = enc.encode_image(&rgb).is_ok();
+            (rw, rh, ok)
+        };
+        if encoded_ok && jpg.len() < bytes.len() {
             if let Some(Object::Stream(ref mut st)) = doc.objects.get_mut(&id) {
-                st.dict.set("Width", rgb.width() as i64);
-                st.dict.set("Height", rgb.height() as i64);
-                st.dict.set("ColorSpace", "DeviceRGB");
+                st.dict.set("Width", out_w as i64);
+                st.dict.set("Height", out_h as i64);
+                st.dict.set("ColorSpace", if is_gray { "DeviceGray" } else { "DeviceRGB" });
                 st.dict.set("BitsPerComponent", 8);
                 st.dict.set("Filter", "DCTDecode");
                 st.dict.remove(b"DecodeParms");
@@ -3000,7 +3121,7 @@ fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
     out
 }
 
-fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
+pub(crate) fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
     let mut doc = catch_unwind(AssertUnwindSafe(|| Document::load_mem(raw)))
         .map_err(|_| "PDF nesneleri ayrıştırılırken beklenmeyen bir hata yakalandı.".to_string())?
         .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?;
@@ -3010,6 +3131,11 @@ fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
         }
     }
     Ok(doc)
+}
+
+pub(crate) fn pdf_page_count_from_slice(raw: &[u8]) -> Result<usize, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    Ok(doc.get_pages().len().max(1))
 }
 
 fn read_bookmarks_from_doc(doc: &Document, page_ids: &[ObjectId]) -> Vec<PdfBookmarkItem> {
@@ -3190,17 +3316,25 @@ pub fn extract_pages_from_slice(raw: &[u8], indices: &[usize]) -> Result<Vec<u8>
 }
 
 /// PDF belgesini seçilen 1-tabanlı sayfadan itibaren (`1..split_from-1` ve `split_from..N`)
-/// ZIP OLMADAN iki ayrı PDF dosyasına bellek-güvenli (sırayla + budayarak) böler!
+/// ZIP OLMADAN iki ayrı PDF dosyasına bellek-güvenli (sırayla + budayarak + önce sahneleyerek) böler!
 pub fn split_pdf_at_page_to_files(
     raw: &[u8],
     split_from_page_1based: usize,
     out_part1: &Path,
     out_part2: &Path,
 ) -> Result<(usize, usize), String> {
-    if out_part1 == out_part2 {
+    let same_path = if cfg!(windows) {
+        out_part1
+            .to_string_lossy()
+            .replace('/', "\\")
+            .eq_ignore_ascii_case(&out_part2.to_string_lossy().replace('/', "\\"))
+    } else {
+        out_part1 == out_part2
+    };
+    if same_path {
         return Err("1. ve 2. bölüm dosya yolları aynı olamaz.".to_string());
     }
-    let (p1_count, total) = {
+    let (tmp1, p1_count, total) = {
         let mut doc1 = load_lopdf_from_slice(raw)?;
         let total = ordered_page_ids(&doc1)?.len();
         if total < 2 {
@@ -3214,24 +3348,36 @@ pub fn split_pdf_at_page_to_files(
         }
         let part1_indices: Vec<usize> = (0..(split_from_page_1based - 1)).collect();
         let bytes1 = extract_from_loaded_doc(&mut doc1, &part1_indices)?;
-        write_bytes_atomic(out_part1, &bytes1)?;
-        (part1_indices.len(), total)
+        let staged1 = stage_bytes_to_temp(out_part1, &bytes1)?;
+        (staged1, part1_indices.len(), total)
     };
 
-    let p2_res: Result<usize, String> = (|| {
+    let stage2_res: Result<(PathBuf, usize), String> = (|| {
         let mut doc2 = load_lopdf_from_slice(raw)?;
         let part2_indices: Vec<usize> = ((split_from_page_1based - 1)..total).collect();
         let bytes2 = extract_from_loaded_doc(&mut doc2, &part2_indices)?;
-        write_bytes_atomic(out_part2, &bytes2)?;
-        Ok(part2_indices.len())
+        let staged2 = stage_bytes_to_temp(out_part2, &bytes2)?;
+        Ok((staged2, part2_indices.len()))
     })();
-    match p2_res {
-        Ok(p2_count) => Ok((p1_count, p2_count)),
+
+    let (tmp2, p2_count) = match stage2_res {
+        Ok(v) => v,
         Err(e) => {
-            let _ = std::fs::remove_file(out_part1);
-            Err(e)
+            let _ = std::fs::remove_file(&tmp1);
+            return Err(e);
         }
+    };
+
+    if let Err(e) = commit_staged_file(&tmp1, out_part1) {
+        let _ = std::fs::remove_file(&tmp1);
+        let _ = std::fs::remove_file(&tmp2);
+        return Err(e);
     }
+    if let Err(e) = commit_staged_file(&tmp2, out_part2) {
+        let _ = std::fs::remove_file(&tmp2);
+        return Err(e);
+    }
+    Ok((p1_count, p2_count))
 }
 
 fn save_doc_to_bytes(doc: &mut Document) -> Result<Vec<u8>, String> {
@@ -3241,21 +3387,48 @@ fn save_doc_to_bytes(doc: &mut Document) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn stage_bytes_to_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Hedef klasör oluşturulamadı ({}): {}", parent.display(), e))?;
+        }
     }
-    let tmp = path.with_extension(format!("pdf.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, bytes).map_err(|e| format!("Geçici PDF yazılamadı: {}", e))?;
+    let seq = PDF_ATOMIC_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("output.pdf");
+    let tmp = path.with_file_name(format!("{}.tmp.{}.{}", fname, std::process::id(), seq));
+    let write_res: Result<(), String> = (|| {
+        let mut f = std::fs::File::create(&tmp)
+            .map_err(|e| format!("Geçici dosya oluşturulamadı: {}", e))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("Geçici dosya yazılamadı: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("Geçici dosya diske eşitlenemedi: {}", e))?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(tmp)
+}
+
+fn commit_staged_file(tmp: &Path, path: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
         const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        const ERROR_ACCESS_DENIED: u32 = 5;
+        const ERROR_SHARING_VIOLATION: u32 = 32;
         #[link(name = "kernel32")]
         extern "system" {
             fn MoveFileExW(src: *const u16, dst: *const u16, flags: u32) -> i32;
+            fn GetLastError() -> u32;
         }
         let to_w = |p: &Path| {
             OsStr::new(p)
@@ -3263,31 +3436,44 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
                 .chain(std::iter::once(0))
                 .collect::<Vec<u16>>()
         };
-        let src_w = to_w(&tmp);
+        let src_w = to_w(tmp);
         let dst_w = to_w(path);
-        let ok = unsafe {
-            MoveFileExW(
-                src_w.as_ptr(),
-                dst_w.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if ok == 0 {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "PDF kaydedilemedi (dosya başka bir programda açık olabilir): {}",
-                path.display()
-            ));
+        for attempt in 0..4u32 {
+            let ok = unsafe {
+                MoveFileExW(
+                    src_w.as_ptr(),
+                    dst_w.as_ptr(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                )
+            };
+            if ok != 0 {
+                return Ok(());
+            }
+            let err = unsafe { GetLastError() };
+            if attempt < 3 && (err == ERROR_SHARING_VIOLATION || err == ERROR_ACCESS_DENIED) {
+                std::thread::sleep(std::time::Duration::from_millis(20 * (attempt as u64 + 1)));
+                continue;
+            }
+            break;
         }
-        Ok(())
+        let _ = std::fs::remove_file(tmp);
+        Err(format!(
+            "PDF kaydedilemedi (dosya başka bir programda açık olabilir): {}",
+            path.display()
+        ))
     }
     #[cfg(not(windows))]
     {
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
+        std::fs::rename(tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(tmp);
             format!("PDF kaydedilemedi: {}", e)
         })
     }
+}
+
+pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let tmp = stage_bytes_to_temp(path, bytes)?;
+    commit_staged_file(&tmp, path)
 }
 
 fn ordered_page_ids(doc: &Document) -> Result<Vec<ObjectId>, String> {
@@ -3375,6 +3561,192 @@ fn rebuild_flat_page_tree(
     Ok(())
 }
 
+fn extract_acroform_parts(doc: &Document) -> (Vec<Object>, Option<lopdf::Dictionary>, bool) {
+    let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return (Vec::new(), None, false);
+    };
+    let Ok(cat) = doc.get_object(root_id).and_then(Object::as_dict) else {
+        return (Vec::new(), None, false);
+    };
+    let Ok(af_obj) = cat.get(b"AcroForm") else {
+        return (Vec::new(), None, false);
+    };
+    let Some(af_dict) = resolve_dict_from_obj(doc, af_obj) else {
+        return (Vec::new(), None, false);
+    };
+    let fields = af_dict
+        .get(b"Fields")
+        .ok()
+        .and_then(|o| deref_obj(doc, o).as_array().ok())
+        .cloned()
+        .unwrap_or_default();
+    let dr = af_dict
+        .get(b"DR")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(doc, o));
+    let need_ap = af_dict
+        .get(b"NeedAppearances")
+        .ok()
+        .and_then(|o| deref_obj(doc, o).as_bool().ok())
+        .unwrap_or(false);
+    (fields, dr, need_ap)
+}
+
+fn merge_dr_dicts(base: &mut Document, target_dr: &mut lopdf::Dictionary, other_dr: lopdf::Dictionary) {
+    for (res_key, res_val) in other_dr.iter() {
+        let other_sub = resolve_dict_from_obj(base, res_val);
+        if let Some(other_sub_dict) = other_sub {
+            if let Ok(existing_val) = target_dr.get(res_key).cloned() {
+                match existing_val {
+                    Object::Reference(sub_id) => {
+                        if let Ok(base_sub) = base.get_object_mut(sub_id).and_then(Object::as_dict_mut) {
+                            for (k, v) in other_sub_dict.iter() {
+                                if !base_sub.has(k) {
+                                    base_sub.set(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                    }
+                    Object::Dictionary(mut base_sub) => {
+                        for (k, v) in other_sub_dict.iter() {
+                            if !base_sub.has(k) {
+                                base_sub.set(k.clone(), v.clone());
+                            }
+                        }
+                        target_dr.set(res_key.clone(), Object::Dictionary(base_sub));
+                    }
+                    _ => {
+                        target_dr.set(res_key.clone(), res_val.clone());
+                    }
+                }
+            } else {
+                target_dr.set(res_key.clone(), res_val.clone());
+            }
+        } else if !target_dr.has(res_key) {
+            target_dr.set(res_key.clone(), res_val.clone());
+        }
+    }
+}
+
+fn merge_acroform_into_base(
+    base: &mut Document,
+    other_fields: Vec<Object>,
+    other_dr: Option<lopdf::Dictionary>,
+    other_need_ap: bool,
+) {
+    if other_fields.is_empty() && other_dr.is_none() {
+        return;
+    }
+    let Ok(base_cat_id) = base.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return;
+    };
+    let existing_af = base
+        .get_object(base_cat_id)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|c| c.get(b"AcroForm").ok().cloned());
+
+    match existing_af {
+        Some(Object::Reference(af_id)) => {
+            let fields_ref = base
+                .get_object(af_id)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|d| d.get(b"Fields").and_then(Object::as_reference).ok());
+            if let Some(f_id) = fields_ref {
+                if let Ok(Object::Array(ref mut arr)) = base.get_object_mut(f_id) {
+                    arr.extend(other_fields);
+                }
+            } else if let Ok(af_dict) = base.get_object_mut(af_id).and_then(Object::as_dict_mut) {
+                if let Ok(Object::Array(ref mut arr)) = af_dict.get_mut(b"Fields") {
+                    arr.extend(other_fields);
+                } else {
+                    af_dict.set("Fields", Object::Array(other_fields));
+                }
+            }
+            if let Some(odr) = other_dr {
+                let dr_ref = base
+                    .get_object(af_id)
+                    .and_then(Object::as_dict)
+                    .ok()
+                    .and_then(|d| d.get(b"DR").and_then(Object::as_reference).ok());
+                if let Some(dr_id) = dr_ref {
+                    if let Some(mut cloned_dr) = base
+                        .get_object(dr_id)
+                        .and_then(Object::as_dict)
+                        .ok()
+                        .cloned()
+                    {
+                        merge_dr_dicts(base, &mut cloned_dr, odr);
+                        base.objects.insert(dr_id, Object::Dictionary(cloned_dr));
+                    }
+                } else if let Some(mut cloned_af) = base
+                    .get_object(af_id)
+                    .and_then(Object::as_dict)
+                    .ok()
+                    .cloned()
+                {
+                    let mut target_dr = cloned_af
+                        .get(b"DR")
+                        .ok()
+                        .and_then(|o| o.as_dict().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    merge_dr_dicts(base, &mut target_dr, odr);
+                    cloned_af.set("DR", Object::Dictionary(target_dr));
+                    base.objects.insert(af_id, Object::Dictionary(cloned_af));
+                }
+            }
+            if other_need_ap {
+                if let Ok(af_dict) = base.get_object_mut(af_id).and_then(Object::as_dict_mut) {
+                    af_dict.set("NeedAppearances", Object::Boolean(true));
+                }
+            }
+        }
+        Some(Object::Dictionary(mut af_dict)) => {
+            if let Ok(Object::Reference(f_id)) = af_dict.get(b"Fields").cloned() {
+                if let Ok(Object::Array(ref mut arr)) = base.get_object_mut(f_id) {
+                    arr.extend(other_fields);
+                }
+            } else if let Ok(Object::Array(ref mut arr)) = af_dict.get_mut(b"Fields") {
+                arr.extend(other_fields);
+            } else {
+                af_dict.set("Fields", Object::Array(other_fields));
+            }
+            if let Some(odr) = other_dr {
+                let mut target_dr = af_dict
+                    .get(b"DR")
+                    .ok()
+                    .and_then(|o| resolve_dict_from_obj(base, o))
+                    .unwrap_or_default();
+                merge_dr_dicts(base, &mut target_dr, odr);
+                af_dict.set("DR", Object::Dictionary(target_dr));
+            }
+            if other_need_ap {
+                af_dict.set("NeedAppearances", Object::Boolean(true));
+            }
+            if let Ok(cat) = base.get_object_mut(base_cat_id).and_then(Object::as_dict_mut) {
+                cat.set("AcroForm", Object::Dictionary(af_dict));
+            }
+        }
+        _ => {
+            let mut new_af = dictionary! {
+                "Fields" => Object::Array(other_fields),
+            };
+            if let Some(odr) = other_dr {
+                new_af.set("DR", Object::Dictionary(odr));
+            }
+            if other_need_ap {
+                new_af.set("NeedAppearances", Object::Boolean(true));
+            }
+            let new_af_id = base.add_object(new_af);
+            if let Ok(cat) = base.get_object_mut(base_cat_id).and_then(Object::as_dict_mut) {
+                cat.set("AcroForm", Object::Reference(new_af_id));
+            }
+        }
+    }
+}
+
 fn merge_document_pages(
     base: &mut Document,
     mut other: Document,
@@ -3382,6 +3754,7 @@ fn merge_document_pages(
 ) -> Result<usize, String> {
     let base_pages = ordered_page_ids(base)?;
     let base_root = get_pages_root_id(base)?;
+    let mut base_bookmarks = read_bookmarks_from_doc(base, &base_pages);
 
     let true_max_id = base
         .objects
@@ -3394,6 +3767,9 @@ fn merge_document_pages(
     let other_pages = ordered_page_ids(&other)?;
     materialize_inherited_page_attrs(&mut other, &other_pages);
     let added = other_pages.len();
+
+    let mut other_bookmarks = read_bookmarks_from_doc(&other, &other_pages);
+    let (other_af_fields, other_af_dr, other_af_need_ap) = extract_acroform_parts(&other);
 
     let other_root = other
         .trailer
@@ -3429,6 +3805,23 @@ fn merge_document_pages(
         combined.insert(pos + offset, pid);
     }
     rebuild_flat_page_tree(base, base_root, &combined)?;
+
+    merge_acroform_into_base(base, other_af_fields, other_af_dr, other_af_need_ap);
+
+    if !base_bookmarks.is_empty() || !other_bookmarks.is_empty() {
+        for bm in &mut base_bookmarks {
+            if bm.page_index >= pos {
+                bm.page_index += added;
+            }
+        }
+        for bm in &mut other_bookmarks {
+            bm.page_index += pos;
+        }
+        base_bookmarks.extend(other_bookmarks);
+        write_bookmarks_into_doc(base, &base_bookmarks)?;
+    }
+
+    base.prune_objects();
     Ok(added)
 }
 
@@ -4384,18 +4777,15 @@ pub fn replace_page_image_from_slice(
     let h = (pdf_box[3] - pdf_box[1]).max(6.0);
 
     let transformed = apply_image_transforms_bytes(img_bytes, extra_rot_cw, flip_h, flip_v)?;
-    let dyn_img = image::load_from_memory(&transformed)
-        .map_err(|e| format!("Görsel okunamadı: {}", e))?;
+    let dyn_img = load_image_from_memory_safe(&transformed)?;
     let rgba = dyn_img.to_rgba8();
     let (iw, ih) = rgba.dimensions();
-    if iw == 0 || ih == 0 {
-        return Err("Görsel boyutu sıfır.".to_string());
-    }
+    let (px_count, rgb_len) = checked_rgb_len(iw, ih)?;
     let has_alpha = rgba.pixels().any(|p| p[3] < 250);
 
     let img_stream = if has_alpha {
-        let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
-        let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
+        let mut rgb_raw = Vec::with_capacity(rgb_len);
+        let mut alpha_raw = Vec::with_capacity(px_count);
         for px in rgba.pixels() {
             rgb_raw.push(px[0]);
             rgb_raw.push(px[1]);
@@ -4491,8 +4881,7 @@ pub fn apply_image_transforms_bytes(
     if rot_norm == 0 && !flip_h && !flip_v {
         return Ok(img_bytes.to_vec());
     }
-    let mut img =
-        image::load_from_memory(img_bytes).map_err(|e| format!("Görsel okunamadı: {}", e))?;
+    let mut img = load_image_from_memory_safe(img_bytes)?;
     if flip_h {
         img = img.fliph();
     }
@@ -7457,13 +7846,31 @@ pub fn format_signed_timestamp_label(ts: &str) -> String {
     format!("İmzalandı: {}", ts.trim())
 }
 
+fn is_safe_stamp_file_name(file_name: &str) -> bool {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
+        return false;
+    }
+    if !file_name.to_ascii_lowercase().ends_with(".png") {
+        return false;
+    }
+    let mut comps = Path::new(file_name).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
+}
+
 pub fn load_stamp_library_from_dir(dir: &Path) -> Vec<StampLibraryEntry> {
     let manifest = dir.join("stamps.json");
     let Ok(raw) = std::fs::read_to_string(&manifest) else {
         return Vec::new();
     };
     let mut entries: Vec<StampLibraryEntry> = serde_json::from_str(&raw).unwrap_or_default();
-    entries.retain(|e| dir.join(&e.file_name).is_file());
+    entries.retain(|e| is_safe_stamp_file_name(&e.file_name) && dir.join(&e.file_name).is_file());
     entries
 }
 
@@ -7481,8 +7888,7 @@ pub fn add_stamp_png_to_library(
     kind: StampEntryKind,
     png_bytes: &[u8],
 ) -> Result<StampLibraryEntry, String> {
-    let dyn_img = image::load_from_memory(png_bytes)
-        .map_err(|e| format!("Geçersiz görsel dosyası: {}", e))?;
+    let dyn_img = load_image_from_memory_safe(png_bytes)?;
     let mut normalized_png = Vec::new();
     {
         let mut cur = Cursor::new(&mut normalized_png);
@@ -7502,7 +7908,8 @@ pub fn add_stamp_png_to_library(
     let seq = STAMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let id = format!("stamp_{}_{}", ts_ms, seq);
     let file_name = format!("{}.png", id);
-    write_bytes_atomic(&dir.join(&file_name), &normalized_png)?;
+    let png_path = dir.join(&file_name);
+    write_bytes_atomic(&png_path, &normalized_png)?;
 
     let clean_name = if name.trim().is_empty() {
         kind.label_tr().to_string()
@@ -7518,7 +7925,10 @@ pub fn add_stamp_png_to_library(
     };
     let mut entries = load_stamp_library_from_dir(dir);
     entries.insert(0, entry.clone());
-    save_stamp_library_to_dir(dir, &entries)?;
+    if let Err(e) = save_stamp_library_to_dir(dir, &entries) {
+        let _ = std::fs::remove_file(&png_path);
+        return Err(e);
+    }
     Ok(entry)
 }
 
@@ -7531,12 +7941,20 @@ pub fn remove_stamp_from_library(dir: &Path, id: &str) -> Result<(), String> {
         .collect();
     entries.retain(|e| e.id != id);
     for r in removed {
-        let _ = std::fs::remove_file(dir.join(&r.file_name));
+        if is_safe_stamp_file_name(&r.file_name) {
+            let _ = std::fs::remove_file(dir.join(&r.file_name));
+        }
     }
     save_stamp_library_to_dir(dir, &entries)
 }
 
 pub fn load_stamp_png_bytes(dir: &Path, entry: &StampLibraryEntry) -> Result<Vec<u8>, String> {
+    if !is_safe_stamp_file_name(&entry.file_name) {
+        return Err(format!(
+            "Güvenlik ihlali: geçersiz imza dosya adı ({}).",
+            entry.file_name
+        ));
+    }
     let p = dir.join(&entry.file_name);
     std::fs::read(&p).map_err(|e| format!("İmza görseli okunamadı ({}): {}", p.display(), e))
 }
@@ -7580,13 +7998,10 @@ pub fn embed_signature_or_stamp_in_slice(
     scale: f32,
     timestamp_text: Option<&str>,
 ) -> Result<Vec<u8>, String> {
-    let dyn_img = image::load_from_memory(png_bytes)
-        .map_err(|e| format!("İmza/kaşe görseli okunamadı: {}", e))?;
+    let dyn_img = load_image_from_memory_safe(png_bytes)?;
     let rgba = dyn_img.to_rgba8();
     let (iw, ih) = rgba.dimensions();
-    if iw == 0 || ih == 0 {
-        return Err("İmza/kaşe görsel boyutu geçersiz.".to_string());
-    }
+    let (px_count, rgb_len) = checked_rgb_len(iw, ih)?;
     let aspect = iw as f32 / ih as f32;
     let norm_rect = compute_stamp_norm_rect(placement, scale, aspect);
 
@@ -7600,8 +8015,8 @@ pub fn embed_signature_or_stamp_in_slice(
     let w = (pdf_box[2] - pdf_box[0]).max(12.0);
     let h = (pdf_box[3] - pdf_box[1]).max(8.0);
 
-    let mut rgb_raw = Vec::with_capacity((iw * ih * 3) as usize);
-    let mut alpha_raw = Vec::with_capacity((iw * ih) as usize);
+    let mut rgb_raw = Vec::with_capacity(rgb_len);
+    let mut alpha_raw = Vec::with_capacity(px_count);
     for px in rgba.pixels() {
         rgb_raw.push(px[0]);
         rgb_raw.push(px[1]);

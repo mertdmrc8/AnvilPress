@@ -3401,6 +3401,19 @@ impl AnvilPressApp {
 
         self.poll_worker(ctx);
         self.poll_updates(ctx);
+        if let Some(print_res) = self.print_state.poll_print_job() {
+            match print_res {
+                Ok(msg) => {
+                    self.status_msg = Some((msg, false));
+                    self.print_state.status_msg = None;
+                    self.print_state.open = false;
+                }
+                Err(e) => {
+                    self.print_state.status_msg = Some(e.clone());
+                    self.status_msg = Some((e, true));
+                }
+            }
+        }
         self.handle_shortcuts_and_zoom(ctx);
 
         if self.last_ram_poll.elapsed().as_secs() >= 2 {

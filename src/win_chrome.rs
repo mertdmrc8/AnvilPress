@@ -100,6 +100,20 @@ mod imp {
             lp_directory: *const u16,
             n_show_cmd: i32,
         ) -> isize;
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn ILFree(pidl: *mut c_void);
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
     }
 
     #[link(name = "advapi32")]
@@ -751,26 +765,55 @@ mod imp {
         }
     }
 
-    pub fn open_url(url: &str) {
+    pub fn open_url(url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        let valid_scheme = (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+            || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"));
+        if !valid_scheme || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("Yalnızca geçerli http:// veya https:// bağlantıları açılabilir.".to_string());
+        }
         let op = to_wide("open");
-        let target = to_wide(url);
-        unsafe {
-            let _ = ShellExecuteW(
+        let target = to_wide(trimmed);
+        let rc = unsafe {
+            ShellExecuteW(
                 0,
                 op.as_ptr(),
                 target.as_ptr(),
                 std::ptr::null(),
                 std::ptr::null(),
                 SW_SHOWNORMAL,
-            );
+            )
+        };
+        if rc > 32 {
+            Ok(())
+        } else {
+            Err(format!("Bağlantı tarayıcıda açılamadı (kod: {}).", rc))
         }
     }
 
     pub fn reveal_in_explorer(path: &std::path::Path) {
-        let arg = format!("/select,\"{}\"", path.to_string_lossy());
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(arg)
-            .spawn();
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+        const S_OK: i32 = 0;
+        const S_FALSE: i32 = 1;
+
+        let normalized = path.to_string_lossy().replace('/', "\\");
+        let w_path = to_wide(&normalized);
+        unsafe {
+            let hr = CoInitializeEx(
+                std::ptr::null_mut(),
+                COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+            );
+            let should_uninit = hr == S_OK || hr == S_FALSE;
+            let pidl = ILCreateFromPathW(w_path.as_ptr());
+            if !pidl.is_null() {
+                let _ = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                ILFree(pidl);
+            }
+            if should_uninit {
+                CoUninitialize();
+            }
+        }
     }
 }
 
@@ -805,7 +848,15 @@ mod imp {
     }
     pub fn restart_explorer_shell() {}
     pub fn open_file_default(_: &Path) {}
-    pub fn open_url(_: &str) {}
+    pub fn open_url(url: &str) -> Result<(), String> {
+        let trimmed = url.trim();
+        let valid_scheme = (trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://"))
+            || (trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://"));
+        if !valid_scheme || trimmed.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err("Yalnızca geçerli http:// veya https:// bağlantıları açılabilir.".to_string());
+        }
+        Ok(())
+    }
     pub fn reveal_in_explorer(_: &Path) {}
 }
 
