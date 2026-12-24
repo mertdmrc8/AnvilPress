@@ -14,8 +14,9 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::pdf_engine::{
-    compress_pdf_bytes, extract_all_pages_text_from_slice, run_windows_ocr_on_bytes,
-    CompressionPreset, PdfWorkspace, RenderEngine,
+    compress_pdf_bytes, compress_pdf_bytes_batch, extract_all_pages_text_from_slice,
+    merge_pdf_files_to_path, run_windows_ocr_on_bytes, CompressionPreset, PdfWorkspace,
+    RenderEngine,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -328,6 +329,7 @@ pub enum QuickTargetKind {
     PdfToPng,
     PdfToJpg,
     PdfToTxt,
+    PdfToHtml,
     PdfCompress,
     PdfOcr,
     ImageToPdf,
@@ -350,6 +352,23 @@ pub enum QuickTargetKind {
     XlsxToDocx,
     XlsxToTxt,
     XlsxToJson,
+    // Toplu (çoklu dosya) radyal çark işlemleri (v1.5.0)
+    BatchMergePdfs,
+    BatchCompressPdfs,
+    BatchPdfsToPng,
+    BatchPdfsToJpg,
+    BatchPdfsToTxt,
+    BatchPdfsToDocx,
+    BatchPdfsToHtml,
+    BatchImagesToPdf,
+    BatchImagesToPng,
+    BatchImagesToJpg,
+    BatchImagesToWebp,
+    BatchImagesToBmp,
+    BatchConvertToPdf,
+    BatchMergeAllToPdf,
+    BatchToTxt,
+    BatchToHtml,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -362,6 +381,22 @@ pub enum QuickIconKind {
     Ocr,
     Html,
     Table,
+    Merge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchFileCategory {
+    AllPdfs,
+    AllImages,
+    MixedOrDocs,
+}
+
+#[derive(Clone, Debug)]
+pub struct BatchConvertResult {
+    pub primary_output: PathBuf,
+    #[allow(dead_code)]
+    pub outputs: Vec<PathBuf>,
+    pub summary: String,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -708,6 +743,215 @@ pub fn quick_convert_targets_for_path(path: &Path) -> Vec<QuickTarget> {
             out
         }
         _ => Vec::new(),
+    }
+}
+
+fn file_ext_lower(path: &Path) -> String {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "bmp" | "gif" | "ico")
+}
+
+/// Çoklu dosya listesini akıllı toplu işlem grubuna ayırır.
+pub fn classify_batch_files(paths: &[PathBuf]) -> BatchFileCategory {
+    if !paths.is_empty() && paths.iter().all(|p| file_ext_lower(p) == "pdf") {
+        BatchFileCategory::AllPdfs
+    } else if !paths.is_empty() && paths.iter().all(|p| is_image_ext(&file_ext_lower(p))) {
+        BatchFileCategory::AllImages
+    } else {
+        BatchFileCategory::MixedOrDocs
+    }
+}
+
+/// Merkez rozetinde gösterilecek tür özeti (ör. `"3 PDF"`, `"5 Görsel"`, `"4 Karma"`).
+pub fn batch_summary_label(paths: &[PathBuf]) -> String {
+    let n = paths.len();
+    match classify_batch_files(paths) {
+        BatchFileCategory::AllPdfs => format!("{} PDF", n),
+        BatchFileCategory::AllImages => format!("{} Görsel", n),
+        BatchFileCategory::MixedOrDocs => format!("{} Karma", n),
+    }
+}
+
+/// Tek veya çoklu dosya listesi için radyal çark dilimlerini döndürür.
+/// Tek dosyada mevcut hızlı tekli davranış birebir korunur; 2+ dosyada akıllı toplu işlemler açılır.
+pub fn quick_convert_targets_for_paths(paths: &[PathBuf]) -> Vec<QuickTarget> {
+    match paths.len() {
+        0 => Vec::new(),
+        1 => quick_convert_targets_for_path(&paths[0]),
+        _ => match classify_batch_files(paths) {
+            BatchFileCategory::AllPdfs => vec![
+                QuickTarget {
+                    kind: QuickTargetKind::BatchMergePdfs,
+                    short_label: "Birleştir",
+                    title_tr: "Tek PDF Birleştir",
+                    desc_tr: "Tüm PDF'leri tek dosyada birleştir",
+                    accent_rgb: [124, 58, 237], // #7C3AED
+                    output_ext: "pdf",
+                    suffix: "_birlestirilmis",
+                    icon: QuickIconKind::Merge,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchCompressPdfs,
+                    short_label: "Sıkıştır",
+                    title_tr: "Toplu Sıkıştır",
+                    desc_tr: "Her PDF'in boyutunu küçült",
+                    accent_rgb: [147, 51, 234], // #9333EA
+                    output_ext: "pdf",
+                    suffix: "_sikistirilmis",
+                    icon: QuickIconKind::Compress,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchPdfsToPng,
+                    short_label: "PNG",
+                    title_tr: "Toplu PNG",
+                    desc_tr: "Tüm PDF'leri PNG görsele çevir",
+                    accent_rgb: [13, 148, 136], // #0D9488
+                    output_ext: "png",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchPdfsToJpg,
+                    short_label: "JPG",
+                    title_tr: "Toplu JPG",
+                    desc_tr: "Tüm PDF'leri JPEG görsele çevir",
+                    accent_rgb: [234, 88, 12], // #EA580C
+                    output_ext: "jpg",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchPdfsToTxt,
+                    short_label: "TXT",
+                    title_tr: "Toplu TXT",
+                    desc_tr: "Tüm PDF'lerden düz metin çıkar",
+                    accent_rgb: [8, 145, 178], // #0891B2
+                    output_ext: "txt",
+                    suffix: "",
+                    icon: QuickIconKind::Text,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchPdfsToDocx,
+                    short_label: "DOCX",
+                    title_tr: "Toplu DOCX",
+                    desc_tr: "Tüm PDF'leri .docx belgesine çevir",
+                    accent_rgb: [37, 99, 235], // #2563EB
+                    output_ext: "docx",
+                    suffix: "",
+                    icon: QuickIconKind::Docx,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchPdfsToHtml,
+                    short_label: "HTML",
+                    title_tr: "Toplu HTML",
+                    desc_tr: "Tüm PDF'leri HTML sayfasına çevir",
+                    accent_rgb: [217, 119, 6], // #D97706
+                    output_ext: "html",
+                    suffix: "",
+                    icon: QuickIconKind::Html,
+                },
+            ],
+            BatchFileCategory::AllImages => vec![
+                QuickTarget {
+                    kind: QuickTargetKind::BatchImagesToPdf,
+                    short_label: "Tek PDF",
+                    title_tr: "Tek PDF Oluştur",
+                    desc_tr: "Tüm görsellerden çok sayfalı PDF",
+                    accent_rgb: [124, 58, 237], // #7C3AED
+                    output_ext: "pdf",
+                    suffix: "_gorseller",
+                    icon: QuickIconKind::Pdf,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchImagesToPng,
+                    short_label: "PNG",
+                    title_tr: "Toplu PNG",
+                    desc_tr: "Tüm görselleri kayıpsız PNG yap",
+                    accent_rgb: [13, 148, 136], // #0D9488
+                    output_ext: "png",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchImagesToJpg,
+                    short_label: "JPG",
+                    title_tr: "Toplu JPG",
+                    desc_tr: "Tüm görselleri hafif JPEG yap",
+                    accent_rgb: [234, 88, 12], // #EA580C
+                    output_ext: "jpg",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchImagesToWebp,
+                    short_label: "WebP",
+                    title_tr: "Toplu WebP",
+                    desc_tr: "Tüm görselleri modern WebP yap",
+                    accent_rgb: [37, 99, 235], // #2563EB
+                    output_ext: "webp",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchImagesToBmp,
+                    short_label: "BMP",
+                    title_tr: "Toplu BMP",
+                    desc_tr: "Tüm görselleri BMP bitmap yap",
+                    accent_rgb: [8, 145, 178], // #0891B2
+                    output_ext: "bmp",
+                    suffix: "",
+                    icon: QuickIconKind::Image,
+                },
+            ],
+            BatchFileCategory::MixedOrDocs => vec![
+                QuickTarget {
+                    kind: QuickTargetKind::BatchConvertToPdf,
+                    short_label: "Toplu PDF",
+                    title_tr: "Toplu PDF Dönüştür",
+                    desc_tr: "Her dosyayı ayrı PDF'ye çevir",
+                    accent_rgb: [37, 99, 235], // #2563EB
+                    output_ext: "pdf",
+                    suffix: "",
+                    icon: QuickIconKind::Pdf,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchMergeAllToPdf,
+                    short_label: "Birleştir",
+                    title_tr: "Tek PDF Birleştir",
+                    desc_tr: "Tüm dosyaları tek PDF'de topla",
+                    accent_rgb: [124, 58, 237], // #7C3AED
+                    output_ext: "pdf",
+                    suffix: "_birlestirilmis",
+                    icon: QuickIconKind::Merge,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchToTxt,
+                    short_label: "TXT",
+                    title_tr: "Toplu TXT",
+                    desc_tr: "Tüm belgelerden metin çıkar",
+                    accent_rgb: [13, 148, 136], // #0D9488
+                    output_ext: "txt",
+                    suffix: "",
+                    icon: QuickIconKind::Text,
+                },
+                QuickTarget {
+                    kind: QuickTargetKind::BatchToHtml,
+                    short_label: "HTML",
+                    title_tr: "Toplu HTML",
+                    desc_tr: "Tüm belgeleri HTML'ye çevir",
+                    accent_rgb: [234, 88, 12], // #EA580C
+                    output_ext: "html",
+                    suffix: "",
+                    icon: QuickIconKind::Html,
+                },
+            ],
+        },
     }
 }
 
@@ -1309,6 +1553,19 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             export_pdf_bytes_to_txt(&raw, page_count, &out)?;
             Ok(out)
         }
+        QuickTargetKind::PdfToHtml => {
+            let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
+            let page_count = Document::load_mem(&raw)
+                .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?
+                .get_pages()
+                .len()
+                .max(1);
+            let texts = extract_all_pages_text_from_slice(&raw, page_count)?;
+            let joined = texts.join("\n\n");
+            let out = unique_output_path(source, "", "html");
+            export_plain_text_to_html(&joined, title, &out)?;
+            Ok(out)
+        }
         QuickTargetKind::PdfToPng | QuickTargetKind::PdfToJpg => {
             let as_jpeg = matches!(kind, QuickTargetKind::PdfToJpg);
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
@@ -1488,6 +1745,297 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             let out = unique_output_path(source, "", "json");
             export_sheets_to_json(&sheets, &out)?;
             Ok(out)
+        }
+        batch_kind => {
+            let res = execute_batch_quick_convert(&[source.to_path_buf()], batch_kind)?;
+            Ok(res.primary_output)
+        }
+    }
+}
+
+fn convert_any_file_to_pdf_path(source: &Path) -> Result<PathBuf, String> {
+    let ext = file_ext_lower(source);
+    match ext.as_str() {
+        "pdf" => Ok(source.to_path_buf()),
+        e if is_image_ext(e) => execute_quick_convert(source, QuickTargetKind::ImageToPdf),
+        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToPdf),
+        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToPdf),
+        "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
+        | "toml" | "html" | "htm" | "rtf" => {
+            execute_quick_convert(source, QuickTargetKind::TextToPdf)
+        }
+        _ => Err(format!(
+            "Desteklenmeyen dosya türü (.{}): {}",
+            ext,
+            source.display()
+        )),
+    }
+}
+
+fn convert_any_file_to_txt_path(source: &Path) -> Result<PathBuf, String> {
+    let ext = file_ext_lower(source);
+    match ext.as_str() {
+        "pdf" => execute_quick_convert(source, QuickTargetKind::PdfToTxt),
+        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToTxt),
+        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToTxt),
+        "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
+        | "toml" | "html" | "htm" | "rtf" => {
+            execute_quick_convert(source, QuickTargetKind::TextToTxt)
+        }
+        _ => Err(format!("Metne dönüştürülemeyen dosya: {}", source.display())),
+    }
+}
+
+fn convert_any_file_to_html_path(source: &Path) -> Result<PathBuf, String> {
+    let ext = file_ext_lower(source);
+    match ext.as_str() {
+        "pdf" => execute_quick_convert(source, QuickTargetKind::PdfToHtml),
+        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToHtml),
+        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToHtml),
+        "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
+        | "toml" | "html" | "htm" | "rtf" => {
+            execute_quick_convert(source, QuickTargetKind::TextToHtml)
+        }
+        _ => Err(format!("HTML'ye dönüştürülemeyen dosya: {}", source.display())),
+    }
+}
+
+/// Tek veya çoklu dosya listesinde seçilen radyal çark işlemini yürütür.
+pub fn execute_batch_quick_convert(
+    sources: &[PathBuf],
+    kind: QuickTargetKind,
+) -> Result<BatchConvertResult, String> {
+    if sources.is_empty() {
+        return Err("İşlenecek dosya bulunamadı.".to_string());
+    }
+    if sources.len() == 1
+        && !matches!(
+            kind,
+            QuickTargetKind::BatchMergePdfs
+                | QuickTargetKind::BatchCompressPdfs
+                | QuickTargetKind::BatchPdfsToPng
+                | QuickTargetKind::BatchPdfsToJpg
+                | QuickTargetKind::BatchPdfsToTxt
+                | QuickTargetKind::BatchPdfsToDocx
+                | QuickTargetKind::BatchPdfsToHtml
+                | QuickTargetKind::BatchImagesToPdf
+                | QuickTargetKind::BatchImagesToPng
+                | QuickTargetKind::BatchImagesToJpg
+                | QuickTargetKind::BatchImagesToWebp
+                | QuickTargetKind::BatchImagesToBmp
+                | QuickTargetKind::BatchConvertToPdf
+                | QuickTargetKind::BatchMergeAllToPdf
+                | QuickTargetKind::BatchToTxt
+                | QuickTargetKind::BatchToHtml
+        )
+    {
+        let out = execute_quick_convert(&sources[0], kind)?;
+        return Ok(BatchConvertResult {
+            primary_output: out.clone(),
+            outputs: vec![out],
+            summary: "1 dosya dönüştürüldü".to_string(),
+        });
+    }
+
+    match kind {
+        QuickTargetKind::BatchMergePdfs => {
+            let out = unique_output_path(&sources[0], "_birlestirilmis", "pdf");
+            let pages = merge_pdf_files_to_path(sources, &out)?;
+            Ok(BatchConvertResult {
+                primary_output: out.clone(),
+                outputs: vec![out],
+                summary: format!("{} PDF ({} sayfa) tek PDF'de birleştirildi", sources.len(), pages),
+            })
+        }
+        QuickTargetKind::BatchImagesToPdf => {
+            let out = unique_output_path(&sources[0], "_gorseller", "pdf");
+            export_images_to_pdf(sources, &out)?;
+            Ok(BatchConvertResult {
+                primary_output: out.clone(),
+                outputs: vec![out],
+                summary: format!("{} görsel tek PDF'de birleştirildi", sources.len()),
+            })
+        }
+        QuickTargetKind::BatchMergeAllToPdf => {
+            let mut pdf_bytes_list: Vec<Vec<u8>> = Vec::with_capacity(sources.len());
+            let mut temp_files: Vec<PathBuf> = Vec::new();
+            for src in sources {
+                if file_ext_lower(src) == "pdf" {
+                    let b = std::fs::read(src)
+                        .map_err(|e| format!("PDF okunamadı ({}): {}", src.display(), e))?;
+                    pdf_bytes_list.push(b);
+                } else {
+                    let converted = convert_any_file_to_pdf_path(src)?;
+                    let b = std::fs::read(&converted)
+                        .map_err(|e| format!("Geçici PDF okunamadı: {}", e))?;
+                    pdf_bytes_list.push(b);
+                    temp_files.push(converted);
+                }
+            }
+            for tmp in temp_files {
+                let _ = std::fs::remove_file(tmp);
+            }
+            let mut ws = PdfWorkspace::default();
+            let pages = ws.merge_pdf_byte_list(&pdf_bytes_list, None)?;
+            let out = unique_output_path(&sources[0], "_birlestirilmis", "pdf");
+            ws.save_to(&out)?;
+            Ok(BatchConvertResult {
+                primary_output: out.clone(),
+                outputs: vec![out],
+                summary: format!("{} dosya ({} sayfa) tek PDF'de birleştirildi", sources.len(), pages),
+            })
+        }
+        QuickTargetKind::BatchCompressPdfs => {
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                match std::fs::read(src)
+                    .map_err(|e| format!("PDF okunamadı: {}", e))
+                    .and_then(|raw| compress_pdf_bytes_batch(&raw))
+                {
+                    Ok(comp) => {
+                        let out = unique_output_path(src, "_sikistirilmis", "pdf");
+                        std::fs::write(&out, comp)
+                            .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
+                        outputs.push(out);
+                    }
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "Hiçbir PDF sıkıştırılamadı.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} PDF sıkıştırıldı", count),
+            })
+        }
+        QuickTargetKind::BatchPdfsToPng
+        | QuickTargetKind::BatchPdfsToJpg
+        | QuickTargetKind::BatchPdfsToTxt
+        | QuickTargetKind::BatchPdfsToDocx
+        | QuickTargetKind::BatchPdfsToHtml
+        | QuickTargetKind::BatchImagesToPng
+        | QuickTargetKind::BatchImagesToJpg
+        | QuickTargetKind::BatchImagesToWebp
+        | QuickTargetKind::BatchImagesToBmp => {
+            let single_kind = match kind {
+                QuickTargetKind::BatchPdfsToPng => QuickTargetKind::PdfToPng,
+                QuickTargetKind::BatchPdfsToJpg => QuickTargetKind::PdfToJpg,
+                QuickTargetKind::BatchPdfsToTxt => QuickTargetKind::PdfToTxt,
+                QuickTargetKind::BatchPdfsToDocx => QuickTargetKind::PdfToDocx,
+                QuickTargetKind::BatchPdfsToHtml => QuickTargetKind::PdfToHtml,
+                QuickTargetKind::BatchImagesToPng => QuickTargetKind::ImageToPng,
+                QuickTargetKind::BatchImagesToJpg => QuickTargetKind::ImageToJpg,
+                QuickTargetKind::BatchImagesToWebp => QuickTargetKind::ImageToWebp,
+                QuickTargetKind::BatchImagesToBmp => QuickTargetKind::ImageToBmp,
+                _ => unreachable!(),
+            };
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                match execute_quick_convert(src, single_kind) {
+                    Ok(out) => outputs.push(out),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "Toplu dönüştürme başarısız oldu.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} dosya dönüştürüldü", count),
+            })
+        }
+        QuickTargetKind::BatchConvertToPdf => {
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                if file_ext_lower(src) == "pdf" {
+                    outputs.push(src.clone());
+                } else {
+                    match convert_any_file_to_pdf_path(src) {
+                        Ok(out) => outputs.push(out),
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "Dosyalar PDF'ye dönüştürülemedi.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} dosya PDF'ye dönüştürüldü", count),
+            })
+        }
+        QuickTargetKind::BatchToTxt => {
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                match convert_any_file_to_txt_path(src) {
+                    Ok(out) => outputs.push(out),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "Metin çıkarılabilecek dosya bulunamadı.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} dosya TXT'ye dönüştürüldü", count),
+            })
+        }
+        QuickTargetKind::BatchToHtml => {
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                match convert_any_file_to_html_path(src) {
+                    Ok(out) => outputs.push(out),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "HTML'ye dönüştürülebilecek dosya bulunamadı.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} dosya HTML'ye dönüştürüldü", count),
+            })
+        }
+        other => {
+            let mut outputs = Vec::with_capacity(sources.len());
+            let mut last_err = None;
+            for src in sources {
+                match execute_quick_convert(src, other) {
+                    Ok(out) => outputs.push(out),
+                    Err(e) => last_err = Some(e),
+                }
+            }
+            if outputs.is_empty() {
+                return Err(last_err.unwrap_or_else(|| "Dönüştürme başarısız oldu.".to_string()));
+            }
+            let primary = outputs[0].clone();
+            let count = outputs.len();
+            Ok(BatchConvertResult {
+                primary_output: primary,
+                outputs,
+                summary: format!("{} dosya dönüştürüldü", count),
+            })
         }
     }
 }

@@ -44,6 +44,8 @@ pub enum Icon {
     PageNumber,
     Info,
     CopyText,
+    Compare,
+    FormFill,
 }
 
 fn fluent_glyph(icon: Icon) -> Option<&'static str> {
@@ -468,6 +470,43 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(-2.8, -2.4), p(1.6, -2.4)], st);
             painter.line_segment([p(-2.8, 0.0), p(1.6, 0.0)], st);
             painter.line_segment([p(-2.8, 2.4), p(0.4, 2.4)], st);
+        }
+        Icon::Compare => {
+            // İki yan yana belge + ortada karşılaştırma ayırıcı çizgisi
+            painter.rect_stroke(
+                Rect::from_min_max(p(-6.2, -5.0), p(-1.2, 5.0)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                Rect::from_min_max(p(1.2, -5.0), p(6.2, 5.0)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-4.6, -2.0), p(-2.6, -2.0)], st);
+            painter.line_segment([p(-4.6, 1.0), p(-2.6, 1.0)], st);
+            painter.line_segment([p(2.6, -2.0), p(4.6, -2.0)], st);
+            painter.line_segment([p(2.6, 1.0), p(4.6, 1.0)], st);
+        }
+        Icon::FormFill => {
+            // Form çerçevesi + iki metin giriş çubuğu + onay kutusu
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -5.6), p(5.8, 5.6)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(-3.5, -2.6), p(3.5, -2.6)], st);
+            painter.line_segment([p(-3.5, 0.2), p(3.5, 0.2)], st);
+            painter.rect_stroke(
+                Rect::from_min_max(p(-3.5, 2.0), p(-1.0, 4.2)),
+                0.0,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.line_segment([p(0.6, 3.1), p(3.5, 3.1)], st);
         }
     }
     let _ = Vec2::ZERO;

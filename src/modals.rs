@@ -11,11 +11,12 @@ use image::{ColorType, ImageEncoder};
 use crate::app::{AnvilPressApp, CommandModal, ToolMode};
 use crate::converter::ConversionKind;
 use crate::pdf_engine::{
-    parse_page_range, render_stamp_png, CompressionPreset, HeaderFooterPos,
+    parse_page_range, render_stamp_png, CompressionPreset, FormFieldKind, HeaderFooterPos,
 };
 use crate::print::{dispatch_print_job, PrintRangeMode};
 use crate::theme::{
-    bold_font, fluent_primary_btn, fluent_secondary_btn, regular_font, PressPalette, ThemeMode,
+    bold_font, fluent_primary_btn, fluent_secondary_btn, paint_badge, regular_font, PressPalette,
+    ThemeMode,
 };
 use crate::updater::{self, CURRENT_VERSION};
 
@@ -43,6 +44,12 @@ pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
     }
     if app.confirm_close_open {
         draw_confirm_close_modal(app, ctx, pal);
+    }
+    if app.compare_state.open {
+        draw_compare_modal(app, ctx, pal);
+    }
+    if app.form_fill_state.open {
+        draw_form_fill_modal(app, ctx, pal);
     }
 }
 
@@ -1750,5 +1757,680 @@ fn draw_note_viewer_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pr
         });
     if !open || close_now {
         app.viewing_note = None;
+    }
+}
+
+/// İki PDF görsel (hayro) ve satır düzeyi metin (LCS) karşılaştırma penceresi (v1.5.0).
+fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut trigger_compare: Option<(PathBuf, PathBuf)> = None;
+    let mut trigger_page: Option<usize> = None;
+
+    let screen = ctx.screen_rect();
+    let win_w = (screen.width() - 56.0).clamp(640.0, 980.0);
+    let win_h = (screen.height() - 64.0).clamp(480.0, 680.0);
+
+    egui::Window::new("PDF Karşılaştır — Görsel & Metin Farkı")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([win_w, win_h])
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(600.0);
+            ui.set_min_height(440.0);
+
+            // 1) Kaynak PDF A / PDF B seçim çubuğu
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let name_a = app
+                            .compare_state
+                            .path_a
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Seçilmedi");
+                        ui.label(
+                            egui::RichText::new("PDF A:")
+                                .font(bold_font(11.2))
+                                .color(pal.accent_bright),
+                        );
+                        ui.label(
+                            egui::RichText::new(name_a)
+                                .font(regular_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        if fluent_secondary_btn(ui, pal, "Seç...", 64.0).clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_title("PDF A Seçin (Orijinal / Eski)")
+                                .add_filter("PDF (*.pdf)", &["pdf"])
+                                .pick_file()
+                            {
+                                app.compare_state.path_a = Some(p);
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        let name_b = app
+                            .compare_state
+                            .path_b
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Seçilmedi");
+                        ui.label(
+                            egui::RichText::new("PDF B:")
+                                .font(bold_font(11.2))
+                                .color(pal.accent_bright),
+                        );
+                        ui.label(
+                            egui::RichText::new(name_b)
+                                .font(regular_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        if fluent_secondary_btn(ui, pal, "Seç...", 64.0).clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .set_title("PDF B Seçin (Yeni / Güncel)")
+                                .add_filter("PDF (*.pdf)", &["pdf"])
+                                .pick_file()
+                            {
+                                app.compare_state.path_b = Some(p);
+                            }
+                        }
+
+                        ui.add_space(12.0);
+                        let ready = app.compare_state.path_a.is_some()
+                            && app.compare_state.path_b.is_some()
+                            && !app.compare_state.busy;
+                        ui.add_enabled_ui(ready, |ui| {
+                            if fluent_primary_btn(ui, pal.accent, "Karşılaştır", 108.0).clicked() {
+                                if let (Some(a), Some(b)) = (
+                                    app.compare_state.path_a.clone(),
+                                    app.compare_state.path_b.clone(),
+                                ) {
+                                    trigger_compare = Some((a, b));
+                                }
+                            }
+                        });
+                    });
+                });
+
+            if app.compare_state.busy {
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("PDF belgeleri karşılaştırılıyor...")
+                            .font(bold_font(11.5))
+                            .color(pal.text_primary),
+                    );
+                });
+            }
+
+            if let Some(ref err) = app.compare_state.error {
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular_font(11.0))
+                        .color(pal.danger),
+                );
+            }
+
+            // 2) Karşılaştırma raporu + yan yana görsel önizleme + satır farkı
+            if let Some(ref report) = app.compare_state.report {
+                ui.add_space(8.0);
+                // Özet KPI rozetleri
+                let add_bg = if pal.dark {
+                    Color32::from_rgb(20, 56, 36)
+                } else {
+                    Color32::from_rgb(220, 252, 231)
+                };
+                let add_fg = if pal.dark {
+                    Color32::from_rgb(134, 239, 172)
+                } else {
+                    Color32::from_rgb(21, 128, 61)
+                };
+                let rem_bg = if pal.dark {
+                    Color32::from_rgb(68, 24, 28)
+                } else {
+                    Color32::from_rgb(254, 226, 226)
+                };
+                let rem_fg = if pal.dark {
+                    Color32::from_rgb(252, 165, 165)
+                } else {
+                    Color32::from_rgb(185, 28, 28)
+                };
+                ui.horizontal_wrapped(|ui| {
+                    paint_badge(
+                        ui,
+                        &format!("+{} Eklenen", report.total_added),
+                        add_bg,
+                        add_fg,
+                    );
+                    ui.add_space(4.0);
+                    paint_badge(
+                        ui,
+                        &format!("-{} Silinen", report.total_removed),
+                        rem_bg,
+                        rem_fg,
+                    );
+                    ui.add_space(4.0);
+                    paint_badge(
+                        ui,
+                        &format!("{} Değişen Sayfa", report.changed_page_count()),
+                        pal.btn_active_bg,
+                        pal.accent_bright,
+                    );
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Sayfa sayısı: A={}  •  B={}",
+                            report.pages_a, report.pages_b
+                        ))
+                        .font(regular_font(10.8))
+                        .color(pal.text_muted),
+                    );
+                });
+
+                ui.add_space(8.0);
+                let sel_page = app
+                    .compare_state
+                    .selected_page
+                    .min(report.page_diffs.len().saturating_sub(1));
+                let body_h = (ui.available_height() - 40.0).max(280.0);
+
+                ui.horizontal_top(|ui| {
+                    // Sol sütun: Tıklanabilir sayfa listesi
+                    Frame::new()
+                        .fill(pal.sidebar_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.set_width(134.0);
+                            ui.set_height(body_h);
+                            ui.label(
+                                egui::RichText::new("SAYFALAR")
+                                    .font(bold_font(9.5))
+                                    .color(pal.text_muted),
+                            );
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("ap_cmp_pages_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for (idx, pd) in report.page_diffs.iter().enumerate() {
+                                        let active = idx == sel_page;
+                                        let changed = !pd.added.is_empty() || !pd.removed.is_empty();
+                                        let label = if changed {
+                                            format!(
+                                                "Sayfa {} (+{} -{})",
+                                                pd.page,
+                                                pd.added.len(),
+                                                pd.removed.len()
+                                            )
+                                        } else {
+                                            format!("Sayfa {} (Aynı)", pd.page)
+                                        };
+                                        let r = ui.selectable_label(
+                                            active,
+                                            egui::RichText::new(label)
+                                                .font(if active {
+                                                    bold_font(10.5)
+                                                } else {
+                                                    regular_font(10.3)
+                                                })
+                                                .color(if changed {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                }),
+                                        );
+                                        if r.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if r.clicked() && idx != sel_page {
+                                            trigger_page = Some(idx);
+                                        }
+                                    }
+                                });
+                        });
+
+                    ui.add_space(8.0);
+
+                    // Sağ alan: Üstte yan yana hayro önizleme, altta renk kodlu satır farkı
+                    let right_w = ui.available_width().max(420.0);
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        let thumb_h = (body_h * 0.50).clamp(150.0, 260.0);
+                        let half_w = ((right_w - 10.0) * 0.5).max(180.0);
+
+                        ui.horizontal_top(|ui| {
+                            let fname_a = report
+                                .path_a
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("PDF A");
+                            let fname_b = report
+                                .path_b
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("PDF B");
+                            for (is_b, title, tex_opt, exists) in [
+                                (
+                                    false,
+                                    format!("PDF A ({}) — Sayfa {}", fname_a, sel_page + 1),
+                                    app.compare_state.tex_a.as_ref(),
+                                    sel_page < report.pages_a,
+                                ),
+                                (
+                                    true,
+                                    format!("PDF B ({}) — Sayfa {}", fname_b, sel_page + 1),
+                                    app.compare_state.tex_b.as_ref(),
+                                    sel_page < report.pages_b,
+                                ),
+                            ] {
+                                let _ = is_b;
+                                Frame::new()
+                                    .fill(pal.canvas_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(half_w - 14.0);
+                                        ui.set_height(thumb_h);
+                                        ui.label(
+                                            egui::RichText::new(title)
+                                                .font(bold_font(10.5))
+                                                .color(pal.text_muted),
+                                        );
+                                        let avail = Vec2::new(
+                                            (half_w - 22.0).max(120.0),
+                                            (thumb_h - 24.0).max(90.0),
+                                        );
+                                        let (img_box, _) =
+                                            ui.allocate_exact_size(avail, Sense::hover());
+                                        if !exists {
+                                            ui.painter().text(
+                                                img_box.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Bu belgede sayfa yok",
+                                                regular_font(10.8),
+                                                pal.text_muted,
+                                            );
+                                        } else if let Some((p_idx, tex)) = tex_opt {
+                                            if *p_idx == sel_page {
+                                                let sz = tex.size_vec2();
+                                                let sc = (img_box.width() / sz.x.max(1.0))
+                                                    .min(img_box.height() / sz.y.max(1.0));
+                                                let draw_r = Rect::from_center_size(
+                                                    img_box.center(),
+                                                    sz * sc,
+                                                );
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    draw_r,
+                                                    Rect::from_min_max(
+                                                        Pos2::ZERO,
+                                                        Pos2::new(1.0, 1.0),
+                                                    ),
+                                                    Color32::WHITE,
+                                                );
+                                                ui.painter().rect_stroke(
+                                                    draw_r,
+                                                    0.0,
+                                                    Stroke::new(1.0_f32, pal.border),
+                                                    egui::StrokeKind::Inside,
+                                                );
+                                            } else {
+                                                ui.painter().text(
+                                                    img_box.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    "Sayfa hazırlanıyor...",
+                                                    regular_font(10.5),
+                                                    pal.text_muted,
+                                                );
+                                            }
+                                        } else {
+                                            ui.painter().text(
+                                                img_box.center(),
+                                                Align2::CENTER_CENTER,
+                                                "Sayfa hazırlanıyor...",
+                                                regular_font(10.5),
+                                                pal.text_muted,
+                                            );
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Renk kodlu satır farkı görüntüleyici
+                        let diff_h = (body_h - thumb_h - 14.0).max(110.0);
+                        Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(right_w - 18.0);
+                                ui.set_height(diff_h);
+                                if let Some(pd) = report.page_diffs.get(sel_page) {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Sayfa {} Metin Farkları",
+                                                pd.page
+                                            ))
+                                            .font(bold_font(11.0))
+                                            .color(pal.text_primary),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "(Değişmeyen satır: {})",
+                                                pd.unchanged_count
+                                            ))
+                                            .font(regular_font(10.3))
+                                            .color(pal.text_muted),
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("ap_cmp_diff_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            if pd.removed.is_empty() && pd.added.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Bu sayfada metin farkı algılanmadı (birebir aynı veya yalnızca görsel sayfa).",
+                                                    )
+                                                    .font(regular_font(10.8))
+                                                    .color(pal.text_muted),
+                                                );
+                                            } else {
+                                                for line in &pd.removed {
+                                                    Frame::new()
+                                                        .fill(rem_bg)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(6, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.set_min_width(
+                                                                (right_w - 42.0).max(160.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(format!(
+                                                                        "- {}",
+                                                                        line
+                                                                    ))
+                                                                    .font(regular_font(10.8))
+                                                                    .color(rem_fg),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                    ui.add_space(2.0);
+                                                }
+                                                for line in &pd.added {
+                                                    Frame::new()
+                                                        .fill(add_bg)
+                                                        .corner_radius(CornerRadius::same(4))
+                                                        .inner_margin(Margin::symmetric(6, 3))
+                                                        .show(ui, |ui| {
+                                                            ui.set_min_width(
+                                                                (right_w - 42.0).max(160.0),
+                                                            );
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(format!(
+                                                                        "+ {}",
+                                                                        line
+                                                                    ))
+                                                                    .font(regular_font(10.8))
+                                                                    .color(add_fg),
+                                                                )
+                                                                .wrap(),
+                                                            );
+                                                        });
+                                                    ui.add_space(2.0);
+                                                }
+                                            }
+                                        });
+                                }
+                            });
+                    });
+                });
+            } else if !app.compare_state.busy {
+                ui.add_space(18.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Karşılaştırmak için PDF A ve PDF B belgelerini seçip \"Karşılaştır\" düğmesine tıklayın.",
+                    )
+                    .font(regular_font(11.5))
+                    .color(pal.text_muted),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if fluent_secondary_btn(ui, pal, "Kapat", 82.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if let Some((a, b)) = trigger_compare {
+        app.request_compare_pdfs_async(a, b);
+    } else if let Some(pg) = trigger_page {
+        app.request_render_compare_page_async(pg);
+    }
+    if !open || close_now {
+        app.compare_state.open = false;
+    }
+}
+
+/// PDF AcroForm alan doldurma ve düzleştirme (salt-okunur) penceresi (v1.5.0).
+fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut save_action: Option<bool> = None; // false = editable, true = flatten
+
+    egui::Window::new("Form Doldur — AcroForm")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([490.0, 470.0])
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_min_width(440.0);
+
+            if app.form_fill_state.loading {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("PDF içindeki AcroForm alanları taranıyor...")
+                            .font(bold_font(11.3))
+                            .color(pal.text_primary),
+                    );
+                });
+                return;
+            }
+
+            let count = app.form_fill_state.fields.len();
+            ui.horizontal(|ui| {
+                paint_badge(
+                    ui,
+                    &format!("{} form alanı algılandı", count),
+                    pal.btn_active_bg,
+                    pal.accent_bright,
+                );
+                ui.label(
+                    egui::RichText::new("Değerleri doldurup düzenlenebilir veya salt-okunur kaydedin.")
+                        .font(regular_font(10.5))
+                        .color(pal.text_muted),
+                );
+            });
+            ui.add_space(8.0);
+
+            if let Some(ref err) = app.form_fill_state.error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(regular_font(11.0))
+                        .color(pal.danger),
+                );
+                ui.add_space(6.0);
+            }
+
+            if app.form_fill_state.fields.is_empty() {
+                Frame::new()
+                    .fill(pal.input_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "Bu PDF belgesinde doldurulabilir AcroForm alanı (/Tx veya /Btn) bulunamadı.",
+                                )
+                                .font(regular_font(11.5))
+                                .color(pal.text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+            } else {
+                let scroll_h = (ui.available_height() - 56.0).clamp(160.0, 360.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("ap_form_fields_scroll")
+                    .max_height(scroll_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (idx, field) in app.form_fill_state.fields.iter_mut().enumerate() {
+                            Frame::new()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(7))
+                                .inner_margin(Margin::symmetric(10, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width() - 4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(&field.name)
+                                                .font(bold_font(11.2))
+                                                .color(pal.text_primary),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Sayfa {}",
+                                                        field.page_index + 1
+                                                    ))
+                                                    .font(regular_font(9.8))
+                                                    .color(pal.text_muted),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    ui.add_space(4.0);
+                                    match field.kind {
+                                        FormFieldKind::Text => {
+                                            ui.push_id(("form_tx", idx), |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut field.value)
+                                                        .desired_width(f32::INFINITY)
+                                                        .hint_text("Değer girin..."),
+                                                );
+                                            });
+                                        }
+                                        FormFieldKind::Checkbox => {
+                                            ui.push_id(("form_cb", idx), |ui| {
+                                                let cb_lbl = if field.checked {
+                                                    "İşaretli"
+                                                } else {
+                                                    "İşaretli değil"
+                                                };
+                                                let r = ui.checkbox(&mut field.checked, cb_lbl);
+                                                if r.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+            }
+
+            ui.add_space(10.0);
+            let can_save = !app.form_fill_state.fields.is_empty() && !app.form_fill_state.saving;
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(can_save, |ui| {
+                    if fluent_primary_btn(ui, pal.accent, "Doldurulmuş Kaydet", 142.0).clicked() {
+                        save_action = Some(false);
+                    }
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(
+                        ui,
+                        pal,
+                        "Düzleştirerek Kaydet (Salt-Okunur)",
+                        224.0,
+                    )
+                    .clicked()
+                    {
+                        save_action = Some(true);
+                    }
+                });
+                ui.add_space(4.0);
+                if fluent_secondary_btn(ui, pal, "Kapat", 74.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if let Some(flatten) = save_action {
+        let base_stem = app
+            .ws
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .and_then(|s| s.to_str())
+            .unwrap_or("AnvilPress_Form");
+        let default_name = if flatten {
+            format!("{}_duzlestirilmis.pdf", base_stem)
+        } else {
+            format!("{}_doldurulmus.pdf", base_stem)
+        };
+        let mut dlg = rfd::FileDialog::new()
+            .set_title(if flatten {
+                "Düzleştirilmiş (Salt-Okunur) Form PDF Kaydet"
+            } else {
+                "Doldurulmuş Form PDF Kaydet"
+            })
+            .set_file_name(&default_name)
+            .add_filter("PDF (*.pdf)", &["pdf"]);
+        if let Some(dir) = app.ws.source_path.as_ref().and_then(|p| p.parent()) {
+            dlg = dlg.set_directory(dir);
+        }
+        if let Some(target) = dlg.save_file() {
+            app.request_save_filled_form_async(flatten, target);
+        }
+    }
+
+    if !open || close_now {
+        app.form_fill_state.open = false;
     }
 }

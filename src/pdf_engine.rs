@@ -3881,3 +3881,901 @@ fn draw_bitmap_char(
         plot(img, ox + 2 * scale, oy + 7 * scale, scale);
     }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// AnvilPress v1.5.0 — İki PDF Karşılaştırma, Toplu Yardımcılar ve AcroForm Motoru
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/// Birden fazla PDF dosyasını tek PDF dosyasına atomik olarak birleştirir (toplu çark için).
+pub fn merge_pdf_files_to_path(sources: &[PathBuf], dst: &Path) -> Result<usize, String> {
+    if sources.is_empty() {
+        return Err("Birleştirilecek en az bir PDF dosyası gerekli.".to_string());
+    }
+    let mut ws = PdfWorkspace::default();
+    let total_pages = ws.merge_pdf_files(sources, None)?;
+    ws.save_to(dst)?;
+    Ok(total_pages)
+}
+
+/// Toplu sıkıştırma için her geçerli PDF'de güvenle çalışan sıkıştırma yardımcısı.
+pub fn compress_pdf_bytes_batch(raw: &[u8]) -> Result<Vec<u8>, String> {
+    if let Ok((out, _, _)) = compress_pdf_bytes(raw, CompressionPreset::Medium) {
+        return Ok(out);
+    }
+    if let Ok((out, _, _)) = compress_pdf_bytes(raw, CompressionPreset::Low) {
+        return Ok(out);
+    }
+    // Metin ağırlıklı / zaten küçük PDF: yine de gereksiz nesneleri temizleyip akışları sıkıştır.
+    let mut doc = load_lopdf_from_slice(raw)?;
+    doc.prune_objects();
+    doc.compress();
+    save_doc_to_bytes(&mut doc)
+}
+
+// ---------------------------------------------------------------------------
+// 1. İki PDF Görsel & Metin Karşılaştırma Motoru (PDF Karşılaştır)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PageDiff {
+    pub page: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub unchanged_count: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct PdfDiffReport {
+    pub path_a: PathBuf,
+    pub path_b: PathBuf,
+    pub pages_a: usize,
+    pub pages_b: usize,
+    pub page_diffs: Vec<PageDiff>,
+    pub total_added: usize,
+    pub total_removed: usize,
+}
+
+impl PdfDiffReport {
+    pub fn changed_page_count(&self) -> usize {
+        self.page_diffs
+            .iter()
+            .filter(|d| !d.added.is_empty() || !d.removed.is_empty())
+            .count()
+    }
+}
+
+fn normalize_diff_lines(text: &str) -> Vec<String> {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect()
+}
+
+/// LCS tabanlı satır düzeyi fark hesaplayıcı (çok büyük sayfalarda O(N) güvenli yedek ile).
+fn diff_lines_lcs(a: &[String], b: &[String]) -> (Vec<String>, Vec<String>, usize) {
+    let m = a.len();
+    let n = b.len();
+    if m == 0 && n == 0 {
+        return (Vec::new(), Vec::new(), 0);
+    }
+    if m == 0 {
+        return (b.to_vec(), Vec::new(), 0);
+    }
+    if n == 0 {
+        return (Vec::new(), a.to_vec(), 0);
+    }
+
+    // Bellek güvenliği: tablo boyutu 2M hücreyi aşarsa hızlı frekans farkına düş
+    if m.saturating_mul(n) > 2_000_000 {
+        let mut counts_a: HashMap<&str, usize> = HashMap::new();
+        for l in a {
+            *counts_a.entry(l.as_str()).or_insert(0) += 1;
+        }
+        let mut counts_b: HashMap<&str, usize> = HashMap::new();
+        for l in b {
+            *counts_b.entry(l.as_str()).or_insert(0) += 1;
+        }
+        let mut unchanged = 0usize;
+        let mut removed = Vec::new();
+        let mut added = Vec::new();
+        let mut rem_b = counts_b.clone();
+        for l in a {
+            if let Some(c) = rem_b.get_mut(l.as_str()) {
+                if *c > 0 {
+                    *c -= 1;
+                    unchanged += 1;
+                    continue;
+                }
+            }
+            removed.push(l.clone());
+        }
+        let mut rem_a = counts_a;
+        for l in b {
+            if let Some(c) = rem_a.get_mut(l.as_str()) {
+                if *c > 0 {
+                    *c -= 1;
+                    continue;
+                }
+            }
+            added.push(l.clone());
+        }
+        return (added, removed, unchanged);
+    }
+
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if a[i] == b[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut unchanged = 0usize;
+    let mut i = 0usize;
+    let mut j = 0usize;
+    while i < m && j < n {
+        if a[i] == b[j] {
+            unchanged += 1;
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            removed.push(a[i].clone());
+            i += 1;
+        } else {
+            added.push(b[j].clone());
+            j += 1;
+        }
+    }
+    while i < m {
+        removed.push(a[i].clone());
+        i += 1;
+    }
+    while j < n {
+        added.push(b[j].clone());
+        j += 1;
+    }
+    (added, removed, unchanged)
+}
+
+/// İki PDF dosyasını sayfa sayfa metin farkları (LCS) ile karşılaştırır.
+/// Görsel-tabanlı sayfaları ve farklı sayfa sayılarını panik olmadan zarifçe işler.
+#[allow(dead_code)]
+pub fn compare_pdfs(path_a: &Path, path_b: &Path) -> Result<PdfDiffReport, String> {
+    if !path_a.is_file() {
+        return Err(format!("PDF A bulunamadı: {}", path_a.display()));
+    }
+    if !path_b.is_file() {
+        return Err(format!("PDF B bulunamadı: {}", path_b.display()));
+    }
+    let bytes_a = std::fs::read(path_a)
+        .map_err(|e| format!("PDF A okunamadı ({}): {}", path_a.display(), e))?;
+    let bytes_b = std::fs::read(path_b)
+        .map_err(|e| format!("PDF B okunamadı ({}): {}", path_b.display(), e))?;
+    compare_pdf_bytes(path_a.to_path_buf(), &bytes_a, path_b.to_path_buf(), &bytes_b)
+}
+
+pub fn compare_pdf_bytes(
+    path_a: PathBuf,
+    bytes_a: &[u8],
+    path_b: PathBuf,
+    bytes_b: &[u8],
+) -> Result<PdfDiffReport, String> {
+    let doc_a = load_lopdf_from_slice(bytes_a)?;
+    let doc_b = load_lopdf_from_slice(bytes_b)?;
+    let pages_a = ordered_page_ids(&doc_a)?.len();
+    let pages_b = ordered_page_ids(&doc_b)?.len();
+    let max_pages = pages_a.max(pages_b);
+
+    let mut page_diffs = Vec::with_capacity(max_pages);
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+
+    for idx in 0..max_pages {
+        let text_a = if idx < pages_a {
+            doc_a.extract_text(&[(idx + 1) as u32]).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let text_b = if idx < pages_b {
+            doc_b.extract_text(&[(idx + 1) as u32]).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let lines_a = normalize_diff_lines(&text_a);
+        let lines_b = normalize_diff_lines(&text_b);
+        let (added, removed, unchanged_count) = diff_lines_lcs(&lines_a, &lines_b);
+        total_added += added.len();
+        total_removed += removed.len();
+        page_diffs.push(PageDiff {
+            page: idx + 1,
+            added,
+            removed,
+            unchanged_count,
+        });
+    }
+
+    Ok(PdfDiffReport {
+        path_a,
+        path_b,
+        pages_a,
+        pages_b,
+        page_diffs,
+        total_added,
+        total_removed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 2. PDF AcroForm Alan Okuma, Doldurma ve Düzleştirme (Form Doldur)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFieldKind {
+    Text,
+    Checkbox,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PdfFormField {
+    pub obj_id: (u32, u16),
+    pub page_index: usize,
+    pub name: String,
+    pub kind: FormFieldKind,
+    pub value: String,
+    pub checked: bool,
+    pub rect: [f32; 4],
+}
+
+fn resolve_field_attr<'a>(
+    doc: &'a Document,
+    start_dict: &'a lopdf::Dictionary,
+    key: &[u8],
+) -> Option<&'a Object> {
+    if let Ok(v) = start_dict.get(key) {
+        return Some(deref_obj(doc, v));
+    }
+    let mut cur_parent = start_dict.get(b"Parent").and_then(Object::as_reference).ok();
+    for _ in 0..8 {
+        let pid = cur_parent?;
+        let pdict = doc.get_object(pid).and_then(Object::as_dict).ok()?;
+        if let Ok(v) = pdict.get(key) {
+            return Some(deref_obj(doc, v));
+        }
+        cur_parent = pdict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    None
+}
+
+fn resolve_full_field_name(doc: &Document, start_dict: &lopdf::Dictionary) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(t_obj) = start_dict.get(b"T") {
+        if let Ok(s) = deref_obj(doc, t_obj).as_str() {
+            let decoded = decode_pdf_text_string(s).trim().to_string();
+            if !decoded.is_empty() {
+                parts.push(decoded);
+            }
+        }
+    }
+    let mut cur_parent = start_dict.get(b"Parent").and_then(Object::as_reference).ok();
+    for _ in 0..8 {
+        let Some(pid) = cur_parent else { break };
+        let Ok(pdict) = doc.get_object(pid).and_then(Object::as_dict) else {
+            break;
+        };
+        if let Ok(t_obj) = pdict.get(b"T") {
+            if let Ok(s) = deref_obj(doc, t_obj).as_str() {
+                let decoded = decode_pdf_text_string(s).trim().to_string();
+                if !decoded.is_empty() {
+                    parts.push(decoded);
+                }
+            }
+        }
+        cur_parent = pdict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn parse_acroform_widget(
+    doc: &Document,
+    oid: ObjectId,
+    fallback_page: usize,
+    page_map: &HashMap<ObjectId, usize>,
+) -> Option<PdfFormField> {
+    let dict = doc.get_object(oid).and_then(Object::as_dict).ok()?;
+    let ft_name = resolve_field_attr(doc, dict, b"FT")?.as_name().ok()?;
+    let kind = match ft_name {
+        b"Tx" => FormFieldKind::Text,
+        b"Btn" => {
+            // Pushbutton (bit 17 -> 1 << 16) alanlarını atla; onay kutularını al
+            let ff = resolve_field_attr(doc, dict, b"Ff")
+                .and_then(|o| o.as_i64().ok())
+                .unwrap_or(0);
+            if (ff & (1 << 16)) != 0 {
+                return None;
+            }
+            FormFieldKind::Checkbox
+        }
+        _ => return None,
+    };
+
+    let rect = dict
+        .get(b"Rect")
+        .ok()
+        .and_then(|r| parse_rect_array_doc(doc, r))
+        .unwrap_or([0.0, 0.0, 120.0, 20.0]);
+
+    let page_index = dict
+        .get(b"P")
+        .ok()
+        .and_then(|o| o.as_reference().ok())
+        .and_then(|pid| page_map.get(&pid).copied())
+        .unwrap_or(fallback_page);
+
+    let mut name = resolve_full_field_name(doc, dict);
+    if name.is_empty() {
+        name = format!("Alan_{}", oid.0);
+    }
+
+    let (value, checked) = match kind {
+        FormFieldKind::Text => {
+            let v = resolve_field_attr(doc, dict, b"V")
+                .and_then(|o| o.as_str().ok())
+                .map(decode_pdf_text_string)
+                .unwrap_or_default();
+            (v, false)
+        }
+        FormFieldKind::Checkbox => {
+            let state_name = resolve_field_attr(doc, dict, b"V")
+                .or_else(|| dict.get(b"AS").ok().map(|o| deref_obj(doc, o)))
+                .and_then(|o| o.as_name().ok())
+                .map(|n| String::from_utf8_lossy(n).to_string())
+                .unwrap_or_else(|| "Off".to_string());
+            let is_checked = !state_name.is_empty() && !state_name.eq_ignore_ascii_case("Off");
+            (state_name, is_checked)
+        }
+    };
+
+    Some(PdfFormField {
+        obj_id: oid,
+        page_index,
+        name,
+        kind,
+        value,
+        checked,
+        rect,
+    })
+}
+
+fn collect_acroform_tree_fields(
+    doc: &Document,
+    field_ids: &[Object],
+    depth: usize,
+    page_map: &HashMap<ObjectId, usize>,
+    seen: &mut std::collections::HashSet<ObjectId>,
+    out: &mut Vec<PdfFormField>,
+) {
+    if depth > 8 {
+        return;
+    }
+    for item in field_ids {
+        let Ok(oid) = item.as_reference() else {
+            continue;
+        };
+        let Ok(dict) = doc.get_object(oid).and_then(Object::as_dict) else {
+            continue;
+        };
+        if let Ok(kids_obj) = dict.get(b"Kids") {
+            if let Ok(kids) = deref_obj(doc, kids_obj).as_array() {
+                if !kids.is_empty() {
+                    collect_acroform_tree_fields(doc, kids, depth + 1, page_map, seen, out);
+                    continue;
+                }
+            }
+        }
+        if !seen.contains(&oid) {
+            if let Some(f) = parse_acroform_widget(doc, oid, 0, page_map) {
+                seen.insert(oid);
+                out.push(f);
+            }
+        }
+    }
+}
+
+/// PDF dosyasındaki AcroForm metin (`/Tx`) ve onay kutusu (`/Btn`) alanlarını çıkarır.
+#[allow(dead_code)]
+pub fn extract_form_fields(path: &Path) -> Result<Vec<PdfFormField>, String> {
+    if !path.is_file() {
+        return Err(format!("PDF dosyası bulunamadı: {}", path.display()));
+    }
+    let raw = std::fs::read(path)
+        .map_err(|e| format!("PDF dosyası okunamadı ({}): {}", path.display(), e))?;
+    extract_form_fields_from_slice(&raw)
+}
+
+pub fn extract_form_fields_from_slice(raw: &[u8]) -> Result<Vec<PdfFormField>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let page_map: HashMap<ObjectId, usize> = page_ids
+        .iter()
+        .enumerate()
+        .map(|(i, &pid)| (pid, i))
+        .collect();
+
+    let mut seen = std::collections::HashSet::new();
+    let mut fields = Vec::new();
+
+    // 1) Sayfa `/Annots` dizilerini tara (kesin sayfa numarası + /Widget konumu için)
+    for (page_idx, &pid) in page_ids.iter().enumerate() {
+        let Ok(pdict) = doc.get_object(pid).and_then(Object::as_dict) else {
+            continue;
+        };
+        let Ok(annots_obj) = pdict.get(b"Annots") else {
+            continue;
+        };
+        let Ok(annots) = deref_obj(&doc, annots_obj).as_array() else {
+            continue;
+        };
+        for item in annots {
+            let Ok(aid) = item.as_reference() else {
+                continue;
+            };
+            if seen.contains(&aid) {
+                continue;
+            }
+            let Ok(adict) = doc.get_object(aid).and_then(Object::as_dict) else {
+                continue;
+            };
+            let is_widget = adict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|o| deref_obj(&doc, o).as_name().ok())
+                .map(|n| n == b"Widget")
+                .unwrap_or(false);
+            if !is_widget {
+                continue;
+            }
+            if let Some(f) = parse_acroform_widget(&doc, aid, page_idx, &page_map) {
+                seen.insert(aid);
+                fields.push(f);
+            }
+        }
+    }
+
+    // 2) Katalog `/AcroForm /Fields` ağacındaki ek alanları tara
+    if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+        if let Ok(cat) = doc.get_object(root_id).and_then(Object::as_dict) {
+            if let Ok(af_obj) = cat.get(b"AcroForm") {
+                if let Some(af_dict) = resolve_dict_from_obj(&doc, af_obj) {
+                    if let Ok(f_obj) = af_dict.get(b"Fields") {
+                        if let Ok(arr) = deref_obj(&doc, f_obj).as_array() {
+                            collect_acroform_tree_fields(
+                                &doc,
+                                arr,
+                                0,
+                                &page_map,
+                                &mut seen,
+                                &mut fields,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(fields)
+}
+
+fn detect_checkbox_on_name(doc: &Document, oid: ObjectId) -> Vec<u8> {
+    if let Ok(dict) = doc.get_object(oid).and_then(Object::as_dict) {
+        if let Ok(ap_obj) = dict.get(b"AP") {
+            if let Some(ap_dict) = resolve_dict_from_obj(doc, ap_obj) {
+                if let Ok(n_obj) = ap_dict.get(b"N") {
+                    if let Some(n_dict) = resolve_dict_from_obj(doc, n_obj) {
+                        for (k, _) in n_dict.iter() {
+                            if k != b"Off" {
+                                return k.clone();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    b"Yes".to_vec()
+}
+
+/// AcroForm alanlarını bellek içi PDF baytlarına yazar.
+/// - `flatten == false`: `/V`, `/AS` ve `/AcroForm /NeedAppearances true` güncellenir (düzenlenebilir).
+/// - `flatten == true`: Metin/onay işareti doğrudan sayfa içerik akışına (`BT ... Tj ET` + vektör tik)
+///   çizilir; tüm `/Widget` ek açıklamaları ve `/AcroForm` sözlüğü kaldırılır (salt-okunur!).
+pub fn fill_form_in_slice(
+    raw: &[u8],
+    fields: &[PdfFormField],
+    flatten: bool,
+) -> Result<Vec<u8>, String> {
+    let mut doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+
+    if !flatten {
+        for field in fields {
+            let oid: ObjectId = field.obj_id;
+            let parent_id = doc
+                .get_object(oid)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|d| d.get(b"Parent").and_then(Object::as_reference).ok());
+
+            match field.kind {
+                FormFieldKind::Text => {
+                    let val_obj = if field.value.is_ascii() {
+                        Object::string_literal(field.value.as_bytes().to_vec())
+                    } else {
+                        Object::string_literal(encode_utf16be_pdf(&field.value))
+                    };
+                    if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
+                        d.set("V", val_obj.clone());
+                        d.remove(b"AP");
+                    }
+                    if let Some(pid) = parent_id {
+                        if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                            if pd.has(b"FT") || pd.has(b"T") {
+                                pd.set("V", val_obj);
+                            }
+                        }
+                    }
+                }
+                FormFieldKind::Checkbox => {
+                    let on_name = detect_checkbox_on_name(&doc, oid);
+                    let state = if field.checked {
+                        on_name
+                    } else {
+                        b"Off".to_vec()
+                    };
+                    if let Ok(d) = doc.get_object_mut(oid).and_then(Object::as_dict_mut) {
+                        d.set("V", Object::Name(state.clone()));
+                        d.set("AS", Object::Name(state.clone()));
+                    }
+                    if let Some(pid) = parent_id {
+                        if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                            if pd.has(b"FT") || pd.has(b"T") {
+                                pd.set("V", Object::Name(state));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // `/AcroForm /NeedAppearances true` ayarla (hem dolaylı referans hem doğrudan sözlük desteği)
+        if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+            let af_ref = doc
+                .get_object(root_id)
+                .and_then(Object::as_dict)
+                .ok()
+                .and_then(|c| c.get(b"AcroForm").and_then(Object::as_reference).ok());
+            if let Some(af_id) = af_ref {
+                if let Ok(af_dict) = doc.get_object_mut(af_id).and_then(Object::as_dict_mut) {
+                    af_dict.set("NeedAppearances", Object::Boolean(true));
+                }
+            } else if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+                if let Ok(Object::Dictionary(ref mut af_dict)) = cat.get_mut(b"AcroForm") {
+                    af_dict.set("NeedAppearances", Object::Boolean(true));
+                }
+            }
+        }
+
+        return save_doc_to_bytes(&mut doc);
+    }
+
+    // Düzleştirme (`flatten == true`): alan değerlerini doğrudan sayfa içerik akışına işle!
+    let mut by_page: BTreeMap<usize, Vec<&PdfFormField>> = BTreeMap::new();
+    for field in fields {
+        by_page.entry(field.page_index).or_default().push(field);
+    }
+
+    for (page_idx, page_fields) in by_page {
+        let Some(&pid) = page_ids.get(page_idx) else {
+            continue;
+        };
+        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let mut ops: Vec<Operation> = Vec::new();
+
+        for field in page_fields {
+            let [x0, y0, x1, y1] = field.rect;
+            let min_x = x0.min(x1);
+            let max_x = x0.max(x1);
+            let min_y = y0.min(y1);
+            let max_y = y0.max(y1);
+            let rw = (max_x - min_x).max(8.0);
+            let rh = (max_y - min_y).max(8.0);
+
+            match field.kind {
+                FormFieldKind::Text => {
+                    let trimmed = field.value.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let font_sz = (rh * 0.62).clamp(7.0, 14.0);
+                    let tx = min_x + 3.0;
+                    let ty = min_y + ((rh - font_sz) * 0.5).max(1.5) + font_sz * 0.14;
+                    let encoded = encode_winansi_turkish_safe(trimmed);
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![0.07_f32.into(), 0.09_f32.into(), 0.15_f32.into()],
+                    ));
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(font_name.as_bytes().to_vec()), font_sz.into()],
+                    ));
+                    ops.push(Operation::new("Td", vec![tx.into(), ty.into()]));
+                    ops.push(Operation::new("Tj", vec![Object::string_literal(encoded)]));
+                    ops.push(Operation::new("ET", vec![]));
+                    ops.push(Operation::new("Q", vec![]));
+                }
+                FormFieldKind::Checkbox => {
+                    // Temiz onay kutusu çerçevesi + seçiliyse keskin vektör tik işareti
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "RG",
+                        vec![0.32_f32.into(), 0.37_f32.into(), 0.45_f32.into()],
+                    ));
+                    ops.push(Operation::new("w", vec![0.9_f32.into()]));
+                    ops.push(Operation::new(
+                        "re",
+                        vec![min_x.into(), min_y.into(), rw.into(), rh.into()],
+                    ));
+                    ops.push(Operation::new("S", vec![]));
+                    if field.checked {
+                        let lw = (rw.min(rh) * 0.15).clamp(1.2, 2.8);
+                        ops.push(Operation::new(
+                            "RG",
+                            vec![0.06_f32.into(), 0.42_f32.into(), 0.22_f32.into()],
+                        ));
+                        ops.push(Operation::new("w", vec![lw.into()]));
+                        ops.push(Operation::new("J", vec![1.into()]));
+                        ops.push(Operation::new("j", vec![1.into()]));
+                        ops.push(Operation::new(
+                            "m",
+                            vec![(min_x + rw * 0.18).into(), (min_y + rh * 0.48).into()],
+                        ));
+                        ops.push(Operation::new(
+                            "l",
+                            vec![(min_x + rw * 0.42).into(), (min_y + rh * 0.22).into()],
+                        ));
+                        ops.push(Operation::new(
+                            "l",
+                            vec![(min_x + rw * 0.84).into(), (min_y + rh * 0.78).into()],
+                        ));
+                        ops.push(Operation::new("S", vec![]));
+                    }
+                    ops.push(Operation::new("Q", vec![]));
+                }
+            }
+        }
+
+        if !ops.is_empty() {
+            append_page_operations(&mut doc, pid, ops)?;
+        }
+    }
+
+    // Tüm sayfalardan `/Widget` ek açıklamalarını temizle (yapışkan notlar korunur)
+    for &pid in &page_ids {
+        let kept_annots: Option<Vec<Object>> = {
+            let Ok(pdict) = doc.get_object(pid).and_then(Object::as_dict) else {
+                continue;
+            };
+            let Ok(annots_obj) = pdict.get(b"Annots") else {
+                continue;
+            };
+            let Ok(arr) = deref_obj(&doc, annots_obj).as_array() else {
+                continue;
+            };
+            let mut kept = Vec::new();
+            for item in arr {
+                let is_widget = match item {
+                    Object::Reference(aid) => doc
+                        .get_object(*aid)
+                        .and_then(Object::as_dict)
+                        .ok()
+                        .and_then(|d| d.get(b"Subtype").ok())
+                        .and_then(|o| deref_obj(&doc, o).as_name().ok())
+                        .map(|n| n == b"Widget")
+                        .unwrap_or(false),
+                    Object::Dictionary(d) => d
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|o| deref_obj(&doc, o).as_name().ok())
+                        .map(|n| n == b"Widget")
+                        .unwrap_or(false),
+                    _ => false,
+                };
+                if !is_widget {
+                    kept.push(item.clone());
+                }
+            }
+            Some(kept)
+        };
+        if let Some(kept) = kept_annots {
+            if let Ok(pdict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+                if kept.is_empty() {
+                    pdict.remove(b"Annots");
+                } else {
+                    pdict.set("Annots", Object::Array(kept));
+                }
+            }
+        }
+    }
+
+    // Katalogdan `/AcroForm` sözlüğünü tamamen kaldır
+    if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+        if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+            cat.remove(b"AcroForm");
+        }
+    }
+    doc.prune_objects();
+
+    save_doc_to_bytes(&mut doc)
+}
+
+/// AcroForm alanlarını doldurup `dst` yoluna atomik olarak kaydeder.
+#[allow(dead_code)]
+pub fn fill_and_save_form(
+    src: &Path,
+    dst: &Path,
+    fields: &[PdfFormField],
+    flatten: bool,
+) -> Result<(), String> {
+    if !src.is_file() {
+        return Err(format!("Kaynak PDF bulunamadı: {}", src.display()));
+    }
+    let raw = std::fs::read(src)
+        .map_err(|e| format!("Kaynak PDF okunamadı ({}): {}", src.display(), e))?;
+    let out = fill_form_in_slice(&raw, fields, flatten)?;
+    write_bytes_atomic(dst, &out)
+}
+
+/// Uçtan uca testler ve hızlı doğrulama için geçerli AcroForm metin & onay kutusu alanlı örnek PDF üretir.
+#[allow(dead_code)]
+pub fn create_sample_acroform_pdf(dst: &Path) -> Result<(), String> {
+    let mut doc = Document::with_version("1.5");
+    let pages_id = doc.new_object_id();
+    let page_id = doc.new_object_id();
+    let font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type1",
+        "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let res_id = doc.add_object(dictionary! {
+        "Font" => dictionary! { "F1" => font_id },
+    });
+
+    // Etiketler ve form çerçeveleri
+    let ops = vec![
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 15.0_f32.into()]),
+        Operation::new("Td", vec![54.0_f32.into(), 770.0_f32.into()]),
+        Operation::new(
+            "Tj",
+            vec![Object::string_literal(b"AnvilPress Basvuru Formu".to_vec())],
+        ),
+        Operation::new("ET", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 11.0_f32.into()]),
+        Operation::new("Td", vec![54.0_f32.into(), 724.0_f32.into()]),
+        Operation::new("Tj", vec![Object::string_literal(b"Ad Soyad:".to_vec())]),
+        Operation::new("ET", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 11.0_f32.into()]),
+        Operation::new("Td", vec![54.0_f32.into(), 684.0_f32.into()]),
+        Operation::new("Tj", vec![Object::string_literal(b"E-posta:".to_vec())]),
+        Operation::new("ET", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 11.0_f32.into()]),
+        Operation::new("Td", vec![82.0_f32.into(), 644.0_f32.into()]),
+        Operation::new(
+            "Tj",
+            vec![Object::string_literal(b"Kosullari onayliyorum".to_vec())],
+        ),
+        Operation::new("ET", vec![]),
+        Operation::new("RG", vec![0.6_f32.into(), 0.64_f32.into(), 0.72_f32.into()]),
+        Operation::new("w", vec![0.8_f32.into()]),
+        Operation::new("re", vec![140.0_f32.into(), 716.0_f32.into(), 260.0_f32.into(), 22.0_f32.into()]),
+        Operation::new("re", vec![140.0_f32.into(), 676.0_f32.into(), 260.0_f32.into(), 22.0_f32.into()]),
+        Operation::new("re", vec![54.0_f32.into(), 640.0_f32.into(), 18.0_f32.into(), 18.0_f32.into()]),
+        Operation::new("S", vec![]),
+    ];
+    let content_bytes = Content { operations: ops }
+        .encode()
+        .map_err(|e| format!("Form içeriği kodlanamadı: {}", e))?;
+    let content_id = doc.add_object(Stream::new(dictionary! {}, content_bytes));
+
+    let name_field_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("ad_soyad"),
+        "V" => Object::string_literal(""),
+        "DA" => Object::string_literal("/F1 11 Tf 0 g"),
+        "Rect" => vec![140.0_f32.into(), 716.0_f32.into(), 400.0_f32.into(), 738.0_f32.into()],
+        "P" => page_id,
+    });
+    let email_field_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("eposta"),
+        "V" => Object::string_literal(""),
+        "DA" => Object::string_literal("/F1 11 Tf 0 g"),
+        "Rect" => vec![140.0_f32.into(), 676.0_f32.into(), 400.0_f32.into(), 698.0_f32.into()],
+        "P" => page_id,
+    });
+    let check_field_id = doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Btn",
+        "T" => Object::string_literal("onay_kutusu"),
+        "V" => Object::Name(b"Off".to_vec()),
+        "AS" => Object::Name(b"Off".to_vec()),
+        "Rect" => vec![54.0_f32.into(), 640.0_f32.into(), 72.0_f32.into(), 658.0_f32.into()],
+        "P" => page_id,
+    });
+
+    doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.0_f32.into(), 0.0_f32.into(), 595.0_f32.into(), 842.0_f32.into()],
+            "Contents" => content_id,
+            "Resources" => res_id,
+            "Annots" => vec![
+                Object::Reference(name_field_id),
+                Object::Reference(email_field_id),
+                Object::Reference(check_field_id),
+            ],
+        }),
+    );
+    doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1_i64,
+        }),
+    );
+    let acroform_id = doc.add_object(dictionary! {
+        "Fields" => vec![
+            Object::Reference(name_field_id),
+            Object::Reference(email_field_id),
+            Object::Reference(check_field_id),
+        ],
+        "NeedAppearances" => Object::Boolean(true),
+        "DR" => dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        },
+        "DA" => Object::string_literal("/F1 11 Tf 0 g"),
+    });
+    let catalog_id = doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => acroform_id,
+    });
+    doc.trailer.set("Root", catalog_id);
+
+    let out = save_doc_to_bytes(&mut doc)?;
+    write_bytes_atomic(dst, &out)
+}

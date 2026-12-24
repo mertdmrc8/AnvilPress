@@ -20,13 +20,15 @@ use crate::icons::{paint_icon, Icon};
 use crate::modals;
 use crate::pdf_engine::{
     add_page_numbers_to_slice, add_watermark_to_slice, apply_image_transforms_bytes,
-    compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png, extract_image_preview_rgba,
-    extract_outlines_from_slice, extract_pages_from_slice, extract_single_page_text_from_slice,
+    compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf, encode_rgba_to_png,
+    extract_form_fields_from_slice, extract_image_preview_rgba, extract_outlines_from_slice,
+    extract_pages_from_slice, extract_single_page_text_from_slice, fill_form_in_slice,
     inspect_page_images_from_slice, parse_pdf_metadata_only, read_metadata_from_slice,
     remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
     search_text_in_bytes, split_pdf_at_page_to_files, transform_page_image_from_slice,
     update_metadata_in_slice, write_bytes_atomic, CompressionPreset, HeaderFooterPos, OutlineItem,
-    PageImageInfo, PdfFontChoice, PdfMetadata, PdfWorkspace, RenderEngine, SearchHit, ShapeKind,
+    PageImageInfo, PdfDiffReport, PdfFontChoice, PdfFormField, PdfMetadata, PdfWorkspace,
+    RenderEngine, SearchHit, ShapeKind,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -354,6 +356,27 @@ enum WorkerReq {
         pages: Vec<usize>,
         target: PathBuf,
     },
+    ComparePdfs {
+        req_id: u64,
+        path_a: PathBuf,
+        path_b: PathBuf,
+    },
+    RenderComparePage {
+        req_id: u64,
+        bytes_a: Option<Arc<Vec<u8>>>,
+        bytes_b: Option<Arc<Vec<u8>>>,
+        page_idx: usize,
+    },
+    ExtractFormFields {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+    },
+    SaveFilledForm {
+        bytes: Arc<Vec<u8>>,
+        fields: Vec<PdfFormField>,
+        flatten: bool,
+        target: PathBuf,
+    },
 }
 
 enum WorkerResp {
@@ -435,6 +458,52 @@ enum WorkerResp {
         out2: PathBuf,
         result: Result<(usize, usize), String>,
     },
+    CompareDone {
+        req_id: u64,
+        result: Result<(PdfDiffReport, Arc<Vec<u8>>, Arc<Vec<u8>>), String>,
+    },
+    ComparePageRendered {
+        req_id: u64,
+        page_idx: usize,
+        img_a: Option<(usize, usize, Vec<u8>)>,
+        img_b: Option<(usize, usize, Vec<u8>)>,
+    },
+    FormFieldsLoaded {
+        rev: u64,
+        result: Result<Vec<PdfFormField>, String>,
+    },
+    FormSaved {
+        target: PathBuf,
+        flatten: bool,
+        result: Result<(), String>,
+    },
+}
+
+#[derive(Default)]
+pub struct PdfCompareState {
+    pub open: bool,
+    pub req_id: u64,
+    pub path_a: Option<PathBuf>,
+    pub path_b: Option<PathBuf>,
+    pub bytes_a: Option<Arc<Vec<u8>>>,
+    pub bytes_b: Option<Arc<Vec<u8>>>,
+    pub report: Option<PdfDiffReport>,
+    pub selected_page: usize,
+    pub tex_a: Option<(usize, TextureHandle)>,
+    pub tex_b: Option<(usize, TextureHandle)>,
+    pub rendering_page: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct FormFillState {
+    pub open: bool,
+    pub loaded_rev: Option<u64>,
+    pub loading: bool,
+    pub saving: bool,
+    pub fields: Vec<PdfFormField>,
+    pub error: Option<String>,
 }
 
 fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerResp>) {
@@ -871,6 +940,63 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                             result: res,
                         }
                     }
+                    WorkerReq::ComparePdfs {
+                        req_id,
+                        path_a,
+                        path_b,
+                    } => {
+                        let res = (|| -> Result<(PdfDiffReport, Arc<Vec<u8>>, Arc<Vec<u8>>), String> {
+                            let raw_a = std::fs::read(&path_a)
+                                .map_err(|e| format!("PDF A okunamadı: {}", e))?;
+                            let raw_b = std::fs::read(&path_b)
+                                .map_err(|e| format!("PDF B okunamadı: {}", e))?;
+                            let report = compare_pdf_bytes(path_a, &raw_a, path_b, &raw_b)?;
+                            Ok((report, Arc::new(raw_a), Arc::new(raw_b)))
+                        })();
+                        WorkerResp::CompareDone {
+                            req_id,
+                            result: res,
+                        }
+                    }
+                    WorkerReq::RenderComparePage {
+                        req_id,
+                        bytes_a,
+                        bytes_b,
+                        page_idx,
+                    } => {
+                        let img_a = bytes_a.and_then(|ba| {
+                            let mut eng = RenderEngine::default();
+                            eng.render_rgba(1, ba, page_idx, 560).ok()
+                        });
+                        let img_b = bytes_b.and_then(|bb| {
+                            let mut eng = RenderEngine::default();
+                            eng.render_rgba(2, bb, page_idx, 560).ok()
+                        });
+                        WorkerResp::ComparePageRendered {
+                            req_id,
+                            page_idx,
+                            img_a,
+                            img_b,
+                        }
+                    }
+                    WorkerReq::ExtractFormFields { rev, bytes } => {
+                        let res = extract_form_fields_from_slice(bytes.as_slice());
+                        WorkerResp::FormFieldsLoaded { rev, result: res }
+                    }
+                    WorkerReq::SaveFilledForm {
+                        bytes,
+                        fields,
+                        flatten,
+                        target,
+                    } => {
+                        let res = fill_form_in_slice(bytes.as_slice(), &fields, flatten)
+                            .and_then(|out| write_bytes_atomic(&target, &out));
+                        WorkerResp::FormSaved {
+                            target,
+                            flatten,
+                            result: res,
+                        }
+                    }
                 };
                 if resp_tx.send(resp).is_err() {
                     return;
@@ -944,6 +1070,8 @@ pub struct AnvilPressApp {
     pub pending_drop_prompt: Option<Vec<PathBuf>>,
     pub confirm_close_open: bool,
     pub allow_close_confirmed: bool,
+    pub compare_state: PdfCompareState,
+    pub form_fill_state: FormFillState,
 
     pub search_open: bool,
     pub search_query: String,
@@ -1050,6 +1178,8 @@ impl AnvilPressApp {
             pending_drop_prompt: None,
             confirm_close_open: false,
             allow_close_confirmed: false,
+            compare_state: PdfCompareState::default(),
+            form_fill_state: FormFillState::default(),
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
@@ -1122,6 +1252,8 @@ impl AnvilPressApp {
         self.outlines.clear();
         self.outlines_loaded_rev = None;
         self.outlines_loading = false;
+        self.form_fill_state.loaded_rev = None;
+        self.form_fill_state.loading = false;
         if self.current_page >= self.ws.page_count() {
             self.current_page = self.ws.page_count().saturating_sub(1);
         }
@@ -1253,6 +1385,84 @@ impl AnvilPressApp {
         let _ = self.worker_tx.send(WorkerReq::ExtractPages {
             bytes: Arc::clone(bytes),
             pages,
+            target,
+        });
+    }
+
+    pub fn open_compare_modal(&mut self) {
+        if self.compare_state.path_a.is_none() {
+            if let Some(ref p) = self.ws.source_path {
+                self.compare_state.path_a = Some(p.clone());
+            }
+        }
+        self.compare_state.error = None;
+        self.compare_state.open = true;
+    }
+
+    pub fn request_compare_pdfs_async(&mut self, path_a: PathBuf, path_b: PathBuf) {
+        self.compare_state.req_id = self.compare_state.req_id.wrapping_add(1);
+        self.compare_state.busy = true;
+        self.compare_state.error = None;
+        self.compare_state.report = None;
+        self.compare_state.bytes_a = None;
+        self.compare_state.bytes_b = None;
+        self.compare_state.tex_a = None;
+        self.compare_state.tex_b = None;
+        self.compare_state.selected_page = 0;
+        let _ = self.worker_tx.send(WorkerReq::ComparePdfs {
+            req_id: self.compare_state.req_id,
+            path_a,
+            path_b,
+        });
+    }
+
+    pub fn request_render_compare_page_async(&mut self, page_idx: usize) {
+        let req_id = self.compare_state.req_id;
+        let bytes_a = self.compare_state.bytes_a.clone();
+        let bytes_b = self.compare_state.bytes_b.clone();
+        if bytes_a.is_none() && bytes_b.is_none() {
+            return;
+        }
+        self.compare_state.selected_page = page_idx;
+        self.compare_state.rendering_page = true;
+        let _ = self.worker_tx.send(WorkerReq::RenderComparePage {
+            req_id,
+            bytes_a,
+            bytes_b,
+            page_idx,
+        });
+    }
+
+    pub fn open_form_fill_modal(&mut self) {
+        self.form_fill_state.open = true;
+        self.form_fill_state.error = None;
+        if self.form_fill_state.loaded_rev != Some(self.ws.revision)
+            && !self.form_fill_state.loading
+        {
+            if let Some(ref bytes) = self.ws.bytes {
+                self.form_fill_state.loading = true;
+                self.form_fill_state.fields.clear();
+                let _ = self.worker_tx.send(WorkerReq::ExtractFormFields {
+                    rev: self.ws.revision,
+                    bytes: Arc::clone(bytes),
+                });
+            }
+        }
+    }
+
+    pub fn request_save_filled_form_async(&mut self, flatten: bool, target: PathBuf) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.form_fill_state.saving = true;
+        self.form_fill_state.error = None;
+        self.busy_label = Some(if flatten {
+            "Form düzleştirilerek (salt-okunur) kaydediliyor...".into()
+        } else {
+            "Doldurulmuş form kaydediliyor...".into()
+        });
+        let _ = self.worker_tx.send(WorkerReq::SaveFilledForm {
+            bytes: Arc::clone(bytes),
+            fields: self.form_fill_state.fields.clone(),
+            flatten,
             target,
         });
     }
@@ -2105,6 +2315,101 @@ impl AnvilPressApp {
                         Err(e) => self.status_msg = Some((e, true)),
                     }
                 }
+                WorkerResp::CompareDone { req_id, result } => {
+                    if req_id != self.compare_state.req_id {
+                        continue;
+                    }
+                    self.compare_state.busy = false;
+                    match result {
+                        Ok((report, bytes_a, bytes_b)) => {
+                            self.compare_state.report = Some(report);
+                            self.compare_state.bytes_a = Some(bytes_a);
+                            self.compare_state.bytes_b = Some(bytes_b);
+                            self.compare_state.error = None;
+                            self.request_render_compare_page_async(0);
+                        }
+                        Err(e) => {
+                            self.compare_state.error = Some(e);
+                        }
+                    }
+                }
+                WorkerResp::ComparePageRendered {
+                    req_id,
+                    page_idx,
+                    img_a,
+                    img_b,
+                } => {
+                    if req_id != self.compare_state.req_id {
+                        continue;
+                    }
+                    self.compare_state.rendering_page = false;
+                    if let Some((w, h, rgba)) = img_a {
+                        if w > 0 && h > 0 && rgba.len() == w * h * 4 {
+                            let tex = ctx.load_texture(
+                                format!("ap_cmp_a_{}_{}", req_id, page_idx),
+                                ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+                                TextureOptions::LINEAR,
+                            );
+                            self.compare_state.tex_a = Some((page_idx, tex));
+                        }
+                    } else {
+                        self.compare_state.tex_a = None;
+                    }
+                    if let Some((w, h, rgba)) = img_b {
+                        if w > 0 && h > 0 && rgba.len() == w * h * 4 {
+                            let tex = ctx.load_texture(
+                                format!("ap_cmp_b_{}_{}", req_id, page_idx),
+                                ColorImage::from_rgba_unmultiplied([w, h], &rgba),
+                                TextureOptions::LINEAR,
+                            );
+                            self.compare_state.tex_b = Some((page_idx, tex));
+                        }
+                    } else {
+                        self.compare_state.tex_b = None;
+                    }
+                }
+                WorkerResp::FormFieldsLoaded { rev, result } => {
+                    if rev != self.ws.revision {
+                        continue;
+                    }
+                    self.form_fill_state.loading = false;
+                    self.form_fill_state.loaded_rev = Some(rev);
+                    match result {
+                        Ok(fields) => {
+                            self.form_fill_state.fields = fields;
+                            self.form_fill_state.error = None;
+                        }
+                        Err(e) => {
+                            self.form_fill_state.error = Some(e);
+                        }
+                    }
+                }
+                WorkerResp::FormSaved {
+                    target,
+                    flatten,
+                    result,
+                } => {
+                    self.form_fill_state.saving = false;
+                    self.busy_label = None;
+                    match result {
+                        Ok(()) => {
+                            let label = if flatten {
+                                format!(
+                                    "Form düzleştirilerek (salt-okunur) kaydedildi: {}",
+                                    target.display()
+                                )
+                            } else {
+                                format!("Doldurulmuş form kaydedildi: {}", target.display())
+                            };
+                            self.status_msg = Some((label, false));
+                            self.form_fill_state.open = false;
+                        }
+                        Err(e) => {
+                            self.form_fill_state.error = Some(e.clone());
+                            self.status_msg = Some((e, true));
+                        }
+                    }
+                }
             }
         }
 
@@ -2225,7 +2530,9 @@ impl AnvilPressApp {
             || self.command_modal.is_some()
             || self.viewing_note.is_some()
             || self.pending_drop_prompt.is_some()
-            || self.confirm_close_open;
+            || self.confirm_close_open
+            || self.compare_state.open
+            || self.form_fill_state.open;
 
         // Ctrl + MouseWheel: kesin ±%10 ayrık yakınlaştırma (mevcut `last_effective_scale` üzerinden sıçramasız!)
         if self.ws.is_open() && !modal_open {
@@ -2268,6 +2575,8 @@ impl AnvilPressApp {
                 self.pending_drop_prompt = None;
                 self.print_state.open = false;
                 self.confirm_close_open = false;
+                self.compare_state.open = false;
+                self.form_fill_state.open = false;
             }
             return;
         }
@@ -2744,6 +3053,30 @@ impl AnvilPressApp {
                     {
                         self.convert_modal_open = true;
                     }
+                    if top_icon_btn(
+                        ui,
+                        Icon::Compare,
+                        top_icon,
+                        light_top,
+                        "PDF Karşılaştır (Görsel & Metin Farkı)",
+                    )
+                    .clicked()
+                    {
+                        self.open_compare_modal();
+                    }
+                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                        if top_icon_btn(
+                            ui,
+                            Icon::FormFill,
+                            top_icon,
+                            light_top,
+                            "Form Doldur (AcroForm Doldurma & Düzleştirme)",
+                        )
+                        .clicked()
+                        {
+                            self.open_form_fill_modal();
+                        }
+                    });
                     ui.add_enabled_ui(self.ws.is_open(), |ui| {
                         if top_icon_btn(ui, Icon::Print, top_icon, light_top, "Yazdır (Ctrl+P)")
                             .clicked()
@@ -3613,6 +3946,24 @@ impl AnvilPressApp {
                         "Seçili alandaki metin ve görselleri geri döndürülemez biçimde karartır ve altındaki veriyi siler.",
                     ),
                     (
+                        "form_fill",
+                        "Form Doldur",
+                        Icon::FormFill,
+                        "duzen",
+                        true,
+                        false,
+                        "PDF içindeki AcroForm metin ve onay kutusu alanlarını doldurur veya salt-okunur düzleştirir.",
+                    ),
+                    (
+                        "compare",
+                        "Karşılaştır",
+                        Icon::Compare,
+                        "belge",
+                        false,
+                        false,
+                        "İki PDF belgesini yan yana görsel önizleme ve satır düzeyi metin farklarıyla karşılaştırır.",
+                    ),
+                    (
                         "find",
                         "Ara",
                         Icon::Search,
@@ -3957,6 +4308,12 @@ impl AnvilPressApp {
             }
             "properties" => {
                 self.request_read_metadata_async();
+            }
+            "compare" => {
+                self.open_compare_modal();
+            }
+            "form_fill" => {
+                self.open_form_fill_modal();
             }
             _ => {}
         }

@@ -38,8 +38,9 @@ fn main() -> eframe::Result<()> {
     if let Some(first) = args.first().and_then(|s| s.to_str()) {
         match first {
             "--quick-convert" => {
-                if let Some(target) = args.get(1) {
-                    return quick_wheel::run_quick_convert_wheel(PathBuf::from(target));
+                let targets: Vec<PathBuf> = args.iter().skip(1).map(PathBuf::from).collect();
+                if !targets.is_empty() {
+                    return quick_wheel::run_quick_convert_wheel(targets);
                 }
                 return Ok(());
             }
@@ -51,7 +52,14 @@ fn main() -> eframe::Result<()> {
                 let _ = win_chrome::unregister_desktop_context_menu();
                 return Ok(());
             }
-            _ => {}
+            _ => {
+                // Çoklu dosya sürükle-bırak veya Windows "Gönder" (SendTo) ile 2+ dosya gelirse
+                // doğrudan toplu radyal dönüştürme çarkını aç!
+                if args.len() >= 2 && !first.starts_with("--") {
+                    let targets: Vec<PathBuf> = args.into_iter().map(PathBuf::from).collect();
+                    return quick_wheel::run_quick_convert_wheel(targets);
+                }
+            }
         }
     }
 

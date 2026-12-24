@@ -890,8 +890,11 @@ fn test_quick_wheel_headless_all_themes_and_hit_testing() {
     // 5 tema altında sıfır panik ile çark render + hover + Esc kapanış doğrulaması
     for &mode in ThemeMode::ALL {
         let ctx = egui::Context::default();
-        let mut wheel =
-            QuickConvertWheelApp::new_with_theme(&ctx, PathBuf::from("ornek_rapor.pdf"), mode);
+        let mut wheel = QuickConvertWheelApp::new_with_theme(
+            &ctx,
+            vec![PathBuf::from("ornek_rapor.pdf")],
+            mode,
+        );
         assert_eq!(wheel.target_count(), 6);
 
         let mut raw = egui::RawInput {
@@ -931,7 +934,7 @@ fn test_quick_wheel_headless_all_themes_and_hit_testing() {
     let ctx = egui::Context::default();
     let mut unsup = QuickConvertWheelApp::new_with_theme(
         &ctx,
-        PathBuf::from("arsiv.mp4"),
+        vec![PathBuf::from("arsiv.mp4")],
         ThemeMode::Dark,
     );
     assert_eq!(unsup.target_count(), 0);
@@ -943,4 +946,240 @@ fn test_quick_wheel_headless_all_themes_and_hit_testing() {
         ..Default::default()
     };
     let _ = ctx.run(raw, |c| unsup.render_frame(c));
+}
+
+#[test]
+fn test_v150_batch_wheel_pdf_compare_and_acroform_fill_flatten() {
+    use crate::converter::{
+        batch_summary_label, execute_batch_quick_convert, quick_convert_targets_for_paths,
+        QuickTargetKind,
+    };
+    use crate::pdf_engine::{
+        compare_pdfs, create_sample_acroform_pdf, create_sample_pdf, extract_form_fields,
+        extract_single_page_text_from_slice, fill_and_save_form, FormFieldKind, PdfWorkspace,
+    };
+    use crate::quick_wheel::{QuickWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── 1) Çoklu Dosya Radyal Çark (Batch Operations) ───
+    let pdf1 = dir.path().join("rapor_1.pdf");
+    let pdf2 = dir.path().join("rapor_2.pdf");
+    let pdf3 = dir.path().join("rapor_3.pdf");
+    std::fs::write(&pdf1, create_sample_pdf(&["Birinci Rapor Satir A\nOrtak Satir"]).unwrap())
+        .unwrap();
+    std::fs::write(&pdf2, create_sample_pdf(&["Ikinci Rapor Satir B"]).unwrap()).unwrap();
+    std::fs::write(&pdf3, create_sample_pdf(&["Ucuncu Rapor Satir C"]).unwrap()).unwrap();
+
+    let pdf_batch = vec![pdf1.clone(), pdf2.clone(), pdf3.clone()];
+    assert_eq!(batch_summary_label(&pdf_batch), "3 PDF");
+    let pdf_targets = quick_convert_targets_for_paths(&pdf_batch);
+    assert_eq!(pdf_targets.len(), 7);
+    assert_eq!(pdf_targets[0].kind, QuickTargetKind::BatchMergePdfs);
+    assert_eq!(pdf_targets[0].title_tr, "Tek PDF Birleştir");
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchCompressPdfs));
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchPdfsToPng));
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchPdfsToJpg));
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchPdfsToTxt));
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchPdfsToDocx));
+    assert!(pdf_targets.iter().any(|t| t.kind == QuickTargetKind::BatchPdfsToHtml));
+
+    // Gerçek toplu PDF birleştirme ve toplu TXT/HTML/Sıkıştırma yürütmesi
+    let merged = execute_batch_quick_convert(&pdf_batch, QuickTargetKind::BatchMergePdfs).unwrap();
+    assert!(merged.primary_output.is_file());
+    let mut merged_ws = PdfWorkspace::default();
+    merged_ws.open_file(&merged.primary_output).unwrap();
+    assert_eq!(merged_ws.page_count(), 3);
+
+    let batch_txt = execute_batch_quick_convert(&pdf_batch, QuickTargetKind::BatchPdfsToTxt).unwrap();
+    assert_eq!(batch_txt.outputs.len(), 3);
+    assert!(batch_txt.outputs.iter().all(|p| p.is_file()));
+
+    let batch_html = execute_batch_quick_convert(&pdf_batch, QuickTargetKind::BatchPdfsToHtml).unwrap();
+    assert_eq!(batch_html.outputs.len(), 3);
+    assert!(std::fs::read_to_string(&batch_html.outputs[0])
+        .unwrap()
+        .contains("Birinci Rapor"));
+
+    let batch_comp = execute_batch_quick_convert(&pdf_batch, QuickTargetKind::BatchCompressPdfs).unwrap();
+    assert_eq!(batch_comp.outputs.len(), 3);
+
+    // Çoklu görsel dilimleri + Tek PDF Oluştur + Toplu WebP
+    let img1 = dir.path().join("foto_1.png");
+    let img2 = dir.path().join("foto_2.png");
+    let sample_img = image::RgbaImage::from_pixel(32, 24, image::Rgba([40, 120, 220, 255]));
+    sample_img.save(&img1).unwrap();
+    sample_img.save(&img2).unwrap();
+    let img_batch = vec![img1.clone(), img2.clone()];
+    assert_eq!(batch_summary_label(&img_batch), "2 Görsel");
+    let img_targets = quick_convert_targets_for_paths(&img_batch);
+    assert_eq!(img_targets.len(), 5);
+    assert_eq!(img_targets[0].kind, QuickTargetKind::BatchImagesToPdf);
+    assert_eq!(img_targets[0].title_tr, "Tek PDF Oluştur");
+    let imgs_pdf = execute_batch_quick_convert(&img_batch, QuickTargetKind::BatchImagesToPdf).unwrap();
+    let mut imgs_ws = PdfWorkspace::default();
+    imgs_ws.open_file(&imgs_pdf.primary_output).unwrap();
+    assert_eq!(imgs_ws.page_count(), 2);
+
+    // Karma dosyalar dilimleri + Tek PDF Birleştir
+    let txt_doc = dir.path().join("notlar.txt");
+    std::fs::write(&txt_doc, "AnvilPress v1.5.0 karma belge testi").unwrap();
+    let mixed_batch = vec![pdf1.clone(), txt_doc.clone()];
+    assert_eq!(batch_summary_label(&mixed_batch), "2 Karma");
+    let mixed_targets = quick_convert_targets_for_paths(&mixed_batch);
+    assert_eq!(mixed_targets.len(), 4);
+    assert_eq!(mixed_targets[0].kind, QuickTargetKind::BatchConvertToPdf);
+    assert_eq!(mixed_targets[1].kind, QuickTargetKind::BatchMergeAllToPdf);
+    let mixed_merged =
+        execute_batch_quick_convert(&mixed_batch, QuickTargetKind::BatchMergeAllToPdf).unwrap();
+    let mut mixed_ws = PdfWorkspace::default();
+    mixed_ws.open_file(&mixed_merged.primary_output).unwrap();
+    assert_eq!(mixed_ws.page_count(), 2);
+
+    // Başsız QuickWheelApp çoklu dosya render + hover testi (5 tema altında 0 panik)
+    for &mode in ThemeMode::ALL {
+        let ctx = egui::Context::default();
+        let mut wheel = QuickWheelApp::new_with_theme(&ctx, pdf_batch.clone(), mode);
+        assert!(wheel.is_batch());
+        assert_eq!(wheel.target_count(), 7);
+        assert_eq!(wheel.targets()[0].kind, QuickTargetKind::BatchMergePdfs);
+        let mut raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+            )),
+            ..Default::default()
+        };
+        raw.events
+            .push(egui::Event::PointerMoved(egui::Pos2::new(210.0, 90.0)));
+        let _ = ctx.run(raw, |c| wheel.render_frame(c));
+        assert_eq!(wheel.hovered_index(), Some(0));
+    }
+
+    // ─── 2) İki PDF Karşılaştırma (PDF Karşılaştır) ───
+    let cmp_a = dir.path().join("sozlesme_v1.pdf");
+    let cmp_b = dir.path().join("sozlesme_v2.pdf");
+    std::fs::write(
+        &cmp_a,
+        create_sample_pdf(&[
+            "Madde 1: Genel Hukumler\nMadde 2: Eski Odeme Kosulu\nMadde 3: Gizlilik",
+            "Sayfa 2 Ayni Metin",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &cmp_b,
+        create_sample_pdf(&[
+            "Madde 1: Genel Hukumler\nMadde 2: Yeni Odeme Kosulu 2026\nMadde 3: Gizlilik\nMadde 4: Ek Madde",
+            "Sayfa 2 Ayni Metin",
+            "Sayfa 3 Yeni Eklenen Sayfa",
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+
+    let report = compare_pdfs(&cmp_a, &cmp_b).unwrap();
+    assert_eq!(report.pages_a, 2);
+    assert_eq!(report.pages_b, 3);
+    assert_eq!(report.page_diffs.len(), 3);
+    // Sayfa 1: 1 silinen, 2 eklenen, 2 değişmeyen
+    let p1 = &report.page_diffs[0];
+    assert_eq!(p1.page, 1);
+    assert_eq!(p1.unchanged_count, 2);
+    assert!(p1.removed.iter().any(|l| l.contains("Eski Odeme")));
+    assert!(p1.added.iter().any(|l| l.contains("Yeni Odeme")));
+    assert!(p1.added.iter().any(|l| l.contains("Madde 4")));
+    // Sayfa 2: birebir aynı
+    let p2 = &report.page_diffs[1];
+    assert!(p2.added.is_empty() && p2.removed.is_empty());
+    assert_eq!(p2.unchanged_count, 1);
+    // Sayfa 3: yalnızca PDF B'de var
+    let p3 = &report.page_diffs[2];
+    assert!(p3.removed.is_empty());
+    assert!(p3.added.iter().any(|l| l.contains("Sayfa 3")));
+    assert_eq!(report.changed_page_count(), 2);
+    assert_eq!(report.total_removed, 1);
+    assert_eq!(report.total_added, 3);
+
+    // ─── 3) PDF AcroForm Doldurma & Düzleştirme (Form Doldur) ───
+    let form_src = dir.path().join("basvuru_formu.pdf");
+    create_sample_acroform_pdf(&form_src).unwrap();
+
+    let mut fields = extract_form_fields(&form_src).unwrap();
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0].name, "ad_soyad");
+    assert_eq!(fields[0].kind, FormFieldKind::Text);
+    assert_eq!(fields[1].name, "eposta");
+    assert_eq!(fields[1].kind, FormFieldKind::Text);
+    assert_eq!(fields[2].name, "onay_kutusu");
+    assert_eq!(fields[2].kind, FormFieldKind::Checkbox);
+    assert!(!fields[2].checked);
+
+    fields[0].value = "Mert Demirci".to_string();
+    fields[1].value = "mert@example.com".to_string();
+    fields[2].checked = true;
+
+    // 3a) Düzenlenebilir kayıt (flatten = false)
+    let form_editable = dir.path().join("basvuru_doldurulmus.pdf");
+    fill_and_save_form(&form_src, &form_editable, &fields, false).unwrap();
+    let reloaded = extract_form_fields(&form_editable).unwrap();
+    assert_eq!(reloaded.len(), 3);
+    assert_eq!(reloaded[0].value, "Mert Demirci");
+    assert_eq!(reloaded[1].value, "mert@example.com");
+    assert!(reloaded[2].checked);
+
+    // /NeedAppearances true doğrulaması
+    let editable_doc = lopdf::Document::load(&form_editable).unwrap();
+    let root_id = editable_doc
+        .trailer
+        .get(b"Root")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let cat = editable_doc.get_object(root_id).unwrap().as_dict().unwrap();
+    assert!(cat.has(b"AcroForm"));
+
+    // 3b) Salt-okunur düzleştirilmiş kayıt (flatten = true)
+    let form_flat = dir.path().join("basvuru_duzlestirilmis.pdf");
+    fill_and_save_form(&form_src, &form_flat, &fields, true).unwrap();
+
+    // /AcroForm tamamen kaldırılmış ve düzenlenebilir alan kalmamış olmalı
+    let flat_fields = extract_form_fields(&form_flat).unwrap();
+    assert!(flat_fields.is_empty());
+    let flat_doc = lopdf::Document::load(&form_flat).unwrap();
+    let flat_root = flat_doc
+        .trailer
+        .get(b"Root")
+        .unwrap()
+        .as_reference()
+        .unwrap();
+    let flat_cat = flat_doc.get_object(flat_root).unwrap().as_dict().unwrap();
+    assert!(!flat_cat.has(b"AcroForm"));
+
+    // Metin sayfa içerik akışına gömülmüş ve hayro ile sorunsuz çizilebilir olmalı
+    let flat_bytes = std::fs::read(&form_flat).unwrap();
+    let baked_text = extract_single_page_text_from_slice(&flat_bytes, 0).unwrap();
+    assert!(
+        baked_text.contains("Mert Demirci"),
+        "Düzleştirilen metin içerik akışında bulunamadı: {}",
+        baked_text
+    );
+    assert!(baked_text.contains("mert@example.com"));
+    let mut flat_ws = PdfWorkspace::default();
+    flat_ws.open_bytes(flat_bytes, Some(form_flat)).unwrap();
+    let (rw, rh, rgba) = flat_ws.render_page_rgba(0, 600).unwrap();
+    assert!(rw > 100 && rh > 100 && rgba.len() == rw * rh * 4);
+
+    // ─── 4) UI Başsız Render Doğrulaması (Karşılaştır & Form Doldur Modalları) ───
+    let ui_ctx = egui::Context::default();
+    let mut app = crate::app::AnvilPressApp::new(&ui_ctx, None);
+    app.ws.open_file(&form_src).unwrap();
+    app.compare_state.open = true;
+    app.compare_state.path_a = Some(cmp_a);
+    app.compare_state.path_b = Some(cmp_b);
+    app.compare_state.report = Some(report);
+    app.form_fill_state.open = true;
+    app.form_fill_state.fields = fields;
+    run_frame(&mut app, &ui_ctx, Vec2::new(1340.0, 820.0), Vec::new());
 }

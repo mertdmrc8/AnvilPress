@@ -13,8 +13,8 @@ use egui::{
 };
 
 use crate::converter::{
-    execute_quick_convert, quick_convert_targets_for_path, unique_output_path, QuickIconKind,
-    QuickTarget, QuickTargetKind,
+    batch_summary_label, execute_batch_quick_convert, quick_convert_targets_for_paths,
+    unique_output_path, BatchConvertResult, QuickIconKind, QuickTarget, QuickTargetKind,
 };
 use crate::fonts::init_system_fonts;
 use crate::settings::PressSettings;
@@ -38,19 +38,23 @@ enum WheelState {
     Converting {
         target: QuickTarget,
         started_at: Instant,
-        rx: Receiver<Result<PathBuf, String>>,
+        rx: Receiver<Result<BatchConvertResult, String>>,
     },
     Done {
         target: QuickTarget,
         output_path: PathBuf,
+        summary: String,
     },
     Error {
         message: String,
     },
 }
 
+#[allow(dead_code)]
+pub type QuickWheelApp = QuickConvertWheelApp;
+
 pub struct QuickConvertWheelApp {
-    source_path: PathBuf,
+    source_paths: Vec<PathBuf>,
     targets: Vec<QuickTarget>,
     theme: ThemeMode,
     state: WheelState,
@@ -66,19 +70,23 @@ pub struct QuickConvertWheelApp {
 }
 
 impl QuickConvertWheelApp {
-    pub fn new(ctx: &egui::Context, source_path: PathBuf) -> Self {
+    pub fn new(ctx: &egui::Context, source_paths: Vec<PathBuf>) -> Self {
         let settings = PressSettings::load();
-        Self::new_with_theme(ctx, source_path, settings.theme)
+        Self::new_with_theme(ctx, source_paths, settings.theme)
     }
 
-    pub fn new_with_theme(ctx: &egui::Context, source_path: PathBuf, theme: ThemeMode) -> Self {
+    pub fn new_with_theme(
+        ctx: &egui::Context,
+        source_paths: Vec<PathBuf>,
+        theme: ThemeMode,
+    ) -> Self {
         init_system_fonts(ctx);
         apply_press_theme(ctx, theme);
-        let targets = quick_convert_targets_for_path(&source_path);
+        let targets = quick_convert_targets_for_paths(&source_paths);
         let n = targets.len();
         let now = Instant::now();
         Self {
-            source_path,
+            source_paths,
             targets,
             theme,
             state: WheelState::Idle,
@@ -94,9 +102,25 @@ impl QuickConvertWheelApp {
         }
     }
 
+    pub fn is_batch(&self) -> bool {
+        self.source_paths.len() > 1
+    }
+
+    fn primary_source(&self) -> &Path {
+        self.source_paths
+            .first()
+            .map(PathBuf::as_path)
+            .unwrap_or_else(|| Path::new(""))
+    }
+
     #[cfg(test)]
     pub fn target_count(&self) -> usize {
         self.targets.len()
+    }
+
+    #[cfg(test)]
+    pub fn targets(&self) -> &[QuickTarget] {
+        &self.targets
     }
 
     #[cfg(test)]
@@ -110,12 +134,12 @@ impl QuickConvertWheelApp {
     }
 
     fn start_conversion(&mut self, ctx: &egui::Context, target: QuickTarget) {
-        let src = self.source_path.clone();
+        let srcs = self.source_paths.clone();
         let kind: QuickTargetKind = target.kind;
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let res = execute_quick_convert(&src, kind);
+            let res = execute_batch_quick_convert(&srcs, kind);
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -128,9 +152,9 @@ impl QuickConvertWheelApp {
 
     fn open_in_full_anvilpress(&mut self, ctx: &egui::Context) {
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::process::Command::new(exe)
-                .arg(&self.source_path)
-                .spawn();
+            if let Some(first) = self.source_paths.first() {
+                let _ = std::process::Command::new(exe).arg(first).spawn();
+            }
         }
         self.request_close(ctx);
     }
@@ -143,7 +167,7 @@ impl QuickConvertWheelApp {
     fn poll_conversion(&mut self) {
         let finished = if let WheelState::Converting { target, rx, .. } = &self.state {
             match rx.try_recv() {
-                Ok(Ok(out)) => Some(Ok((*target, out))),
+                Ok(Ok(batch_res)) => Some(Ok((*target, batch_res))),
                 Ok(Err(err)) => Some(Err(err)),
                 Err(mpsc::TryRecvError::Disconnected) => {
                     Some(Err("Dönüştürme işlemi beklenmedik şekilde sonlandı.".to_string()))
@@ -155,10 +179,11 @@ impl QuickConvertWheelApp {
         };
         if let Some(res) = finished {
             match res {
-                Ok((target, output_path)) => {
+                Ok((target, batch_res)) => {
                     self.state = WheelState::Done {
                         target,
-                        output_path,
+                        output_path: batch_res.primary_output,
+                        summary: batch_res.summary,
                     };
                 }
                 Err(message) => {
@@ -237,6 +262,8 @@ impl QuickConvertWheelApp {
                 Key::Num4,
                 Key::Num5,
                 Key::Num6,
+                Key::Num7,
+                Key::Num8,
             ];
             let mut chosen_digit = None;
             ctx.input(|i| {
@@ -295,10 +322,12 @@ impl QuickConvertWheelApp {
                     WheelState::Done {
                         target,
                         output_path,
+                        summary,
                     } => {
                         let t = *target;
                         let out = output_path.clone();
-                        self.draw_done_card(ui, ctx, &pal, center, t, &out);
+                        let sum = summary.clone();
+                        self.draw_done_card(ui, ctx, &pal, center, t, &out, &sum);
                         return;
                     }
                     WheelState::Error { message } => {
@@ -326,13 +355,14 @@ impl QuickConvertWheelApp {
                 let pointer_pos = ui.input(|i| i.pointer.hover_pos());
 
                 // Alt kontrol kapsülü koordinatları (çarkın dışında tıklama kontrolü için önce hesaplanır)
-                let is_pdf = self
-                    .source_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-                let pill_w = if is_pdf { 236.0_f32 } else { 116.0_f32 };
+                let is_single_pdf = !self.is_batch()
+                    && self
+                        .primary_source()
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false);
+                let pill_w = if is_single_pdf { 236.0_f32 } else { 116.0_f32 };
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(center.x, full_rect.min.y + WHEEL_WIN_H - 32.0),
                     Vec2::new(pill_w, 30.0),
@@ -589,40 +619,84 @@ impl QuickConvertWheelApp {
                     painter.text(
                         Pos2::new(center.x, center.y - 25.0),
                         Align2::CENTER_CENTER,
-                        "DÖNÜŞTÜR",
+                        if self.is_batch() { "TOPLU İŞLEM" } else { "DÖNÜŞTÜR" },
                         bold_font(8.5),
                         hub_accent,
                     );
                     painter.text(
                         Pos2::new(center.x, center.y - 6.0),
                         Align2::CENTER_CENTER,
-                        format!("→ {}", t.short_label),
-                        bold_font(16.0),
+                        format!("→ {}", truncate_chars(t.short_label, 12)),
+                        bold_font(15.0),
                         pal.text_primary,
                     );
                     painter.text(
                         Pos2::new(center.x, center.y + 14.0),
                         Align2::CENTER_CENTER,
-                        truncate_chars(t.desc_tr, 22),
+                        truncate_chars(if self.is_batch() { t.title_tr } else { t.desc_tr }, 22),
                         regular_font(9.5),
                         pal.text_muted,
                     );
-                    let preview_out = unique_output_path(&self.source_path, t.suffix, t.output_ext);
-                    let out_name = preview_out
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("");
+                    let bottom_hint = if self.is_batch() {
+                        format!("{} dosya işlenecek", self.source_paths.len())
+                    } else {
+                        let preview_out =
+                            unique_output_path(self.primary_source(), t.suffix, t.output_ext);
+                        preview_out
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_string()
+                    };
                     painter.text(
                         Pos2::new(center.x, center.y + 29.0),
                         Align2::CENTER_CENTER,
-                        truncate_chars(out_name, 17),
+                        truncate_chars(&bottom_hint, 19),
                         regular_font(8.5),
                         with_alpha(pal.text_muted, 200),
                     );
+                } else if self.is_batch() {
+                    // Çoklu dosya boşta merkez durumu: "N Dosya" rozeti + tür özeti
+                    let badge_txt = format!("{} Dosya", self.source_paths.len());
+                    let badge_rect = Rect::from_center_size(
+                        Pos2::new(center.x, center.y - 24.0),
+                        Vec2::new(66.0, 19.0),
+                    );
+                    painter.rect_filled(badge_rect, CornerRadius::same(9), pal.accent);
+                    painter.text(
+                        badge_rect.center(),
+                        Align2::CENTER_CENTER,
+                        truncate_chars(&badge_txt, 10),
+                        bold_font(9.5),
+                        Color32::WHITE,
+                    );
+
+                    let summary = batch_summary_label(&self.source_paths);
+                    painter.text(
+                        Pos2::new(center.x, center.y + 1.0),
+                        Align2::CENTER_CENTER,
+                        truncate_chars(&summary, 15),
+                        bold_font(11.5),
+                        pal.text_primary,
+                    );
+                    painter.text(
+                        Pos2::new(center.x, center.y + 18.0),
+                        Align2::CENTER_CENTER,
+                        "Toplu işlem seçin",
+                        regular_font(9.2),
+                        pal.text_muted,
+                    );
+                    painter.text(
+                        Pos2::new(center.x, center.y + 31.0),
+                        Align2::CENTER_CENTER,
+                        "AnvilPress",
+                        bold_font(8.5),
+                        pal.accent_bright,
+                    );
                 } else {
-                    // Boşta merkez durumu: kaynak uzantı rozeti + dosya adı
+                    // Tekli dosya boşta merkez durumu: kaynak uzantı rozeti + dosya adı
                     let ext_badge = self
-                        .source_path
+                        .primary_source()
                         .extension()
                         .and_then(|e| e.to_str())
                         .map(|s| s.to_ascii_uppercase())
@@ -642,7 +716,7 @@ impl QuickConvertWheelApp {
                     );
 
                     let fname = self
-                        .source_path
+                        .primary_source()
                         .file_name()
                         .and_then(|s| s.to_str())
                         .unwrap_or("Dosya");
@@ -685,7 +759,7 @@ impl QuickConvertWheelApp {
                         egui::StrokeKind::Inside,
                     );
 
-                    if is_pdf {
+                    if is_single_pdf {
                         let open_rect = Rect::from_min_max(
                             pill_rect.min,
                             Pos2::new(pill_rect.min.x + 132.0, pill_rect.max.y),
@@ -795,6 +869,7 @@ impl QuickConvertWheelApp {
         center: Pos2,
         target: QuickTarget,
         output_path: &Path,
+        summary: &str,
     ) {
         let card = Rect::from_center_size(center, Vec2::new(324.0, 178.0));
         let painter = ui.painter();
@@ -832,14 +907,19 @@ impl QuickConvertWheelApp {
             bold_font(13.0),
             pal.text_primary,
         );
-        let fname = output_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("cikti");
+        let subtitle = if self.is_batch() {
+            summary.to_string()
+        } else {
+            output_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("cikti")
+                .to_string()
+        };
         painter.text(
             Pos2::new(card.center().x, card.min.y + 90.0),
             Align2::CENTER_CENTER,
-            truncate_chars(fname, 36),
+            truncate_chars(&subtitle, 36),
             regular_font(11.0),
             pal.text_muted,
         );
@@ -972,7 +1052,7 @@ impl QuickConvertWheelApp {
             egui::StrokeKind::Inside,
         );
         let ext = self
-            .source_path
+            .primary_source()
             .extension()
             .and_then(|e| e.to_str())
             .map(|s| format!(".{}", s.to_ascii_lowercase()))
@@ -1247,11 +1327,23 @@ fn paint_quick_icon(painter: &Painter, rect: Rect, kind: QuickIconKind, col: Col
             let x1 = tbl.min.x + tbl.width() * 0.38;
             painter.line_segment([Pos2::new(x1, tbl.min.y), Pos2::new(x1, tbl.max.y)], thin);
         }
+        QuickIconKind::Merge => {
+            let back = Rect::from_center_size(
+                Pos2::new(c.x - 2.5, c.y - 2.0),
+                Vec2::new(s * 0.56, s * 0.66),
+            );
+            let front = Rect::from_center_size(
+                Pos2::new(c.x + 2.5, c.y + 2.0),
+                Vec2::new(s * 0.56, s * 0.66),
+            );
+            painter.rect_stroke(back, CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            painter.rect_stroke(front, CornerRadius::same(2), st, egui::StrokeKind::Inside);
+        }
     }
 }
 
 /// Çark penceresini imlecin tam üzerinde, ekran dışına taşmayacak şekilde başlatır.
-pub fn run_quick_convert_wheel(source_path: PathBuf) -> eframe::Result<()> {
+pub fn run_quick_convert_wheel(source_paths: Vec<PathBuf>) -> eframe::Result<()> {
     let mut vp = egui::ViewportBuilder::default()
         .with_title("AnvilPress — Hızlı Dönüştür")
         .with_inner_size([WHEEL_WIN_W, WHEEL_WIN_H])
@@ -1276,6 +1368,6 @@ pub fn run_quick_convert_wheel(source_path: PathBuf) -> eframe::Result<()> {
     eframe::run_native(
         "AnvilPress Quick Convert",
         options,
-        Box::new(move |cc| Ok(Box::new(QuickConvertWheelApp::new(&cc.egui_ctx, source_path)))),
+        Box::new(move |cc| Ok(Box::new(QuickConvertWheelApp::new(&cc.egui_ctx, source_paths)))),
     )
 }
