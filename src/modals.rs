@@ -12,9 +12,9 @@ use crate::app::{AnvilPressApp, CommandModal, StampStudioTab, ToolMode};
 use crate::converter::ConversionKind;
 use crate::pdf_engine::{
     add_stamp_png_to_library, default_stamps_dir, format_local_timestamp_tr,
-    format_signed_timestamp_label, load_stamp_png_bytes, parse_page_range,
-    remove_stamp_from_library, render_stamp_png, CompressionPreset, FormFieldKind, HeaderFooterPos,
-    PdfBookmarkItem, StampEntryKind, StampPlacement,
+    format_page_or_bates_label, format_signed_timestamp_label, load_stamp_png_bytes,
+    parse_page_range, remove_stamp_from_library, render_stamp_png, CompressionPreset,
+    FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind, StampPlacement,
 };
 use crate::print::{dispatch_print_job, PrintRangeMode};
 use crate::theme::{
@@ -1710,10 +1710,17 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         }
         CommandModal::StickyNote { .. } => "Sayfa Notu Ekle",
         CommandModal::EditImage { .. } => "Görseli Düzenle",
-        CommandModal::Watermark { .. } => "Filigran (Watermark) Ekle",
-        CommandModal::PageNumbers { .. } => "Sayfa Numarası / Üst-Alt Bilgi",
-        CommandModal::DocProperties { .. } => "Belge Özellikleri (Ctrl+D)",
+        CommandModal::Watermark { .. } => "Filigran & Başlık",
+        CommandModal::PageNumbers { .. } => "Sayfa / Bates Numaralandırma",
+        CommandModal::DocProperties { .. } => "Belge Özellikleri & Gizlilik Denetçisi",
         CommandModal::PageTextViewer { .. } => "Sayfa Metni",
+    };
+
+    let modal_width = match &modal {
+        CommandModal::Watermark { .. } => 530.0,
+        CommandModal::PageNumbers { .. } => 520.0,
+        CommandModal::DocProperties { .. } => 496.0,
+        _ => 390.0,
     };
 
     egui::Window::new(title)
@@ -1722,7 +1729,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_width(390.0);
+            ui.set_width(modal_width);
             match &mut modal {
                 CommandModal::Rotate { range, angle } => {
                     ui.label("Sayfa aralığı (boş bırakılırsa geçerli sayfa):");
@@ -2164,230 +2171,647 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         }
                     });
                 }
-                CommandModal::Watermark {
-                    text,
-                    range,
-                    opacity,
-                    font_size,
-                    angle,
-                    color,
-                } => {
-                    ui.horizontal(|ui| {
-                        ui.label("Filigran metni:");
-                        ui.add(
-                            egui::TextEdit::singleline(text)
-                                .desired_width(240.0)
-                                .hint_text("ör. GİZLİ, TASLAK veya Firma Adı"),
-                        );
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label(format!("Sayfalar (1–{}, boş=tümü):", total));
-                        ui.add(egui::TextEdit::singleline(range).desired_width(145.0));
-                    });
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        ui.label("Saydamlık:");
-                        ui.add(egui::Slider::new(opacity, 0.08..=0.65).show_value(true));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Punto:");
-                        ui.add(egui::Slider::new(font_size, 22.0..=96.0).show_value(true));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Açı:");
-                        ui.radio_value(angle, 45.0_f32, "45° Çapraz");
-                        ui.radio_value(angle, -45.0_f32, "-45°");
-                        ui.radio_value(angle, 0.0_f32, "Yatay");
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Renk:");
-                        for (cname, cval) in [
-                            ("Gri", [0.45_f32, 0.48, 0.54]),
-                            ("Kırmızı", [0.82, 0.16, 0.18]),
-                            ("Lacivert", [0.14, 0.28, 0.68]),
+                CommandModal::Watermark { config } => {
+                    ui.label(
+                        egui::RichText::new("Hızlı Filigran Şablonları")
+                            .font(bold_font(11.0))
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for &(preset_txt, preset_rgb) in &[
+                            ("GİZLİ", [0.82_f32, 0.16, 0.18]),
+                            ("TASLAK", [0.45, 0.48, 0.54]),
+                            ("KOPYA", [0.14, 0.28, 0.68]),
+                            ("ONAYLANDI", [0.09, 0.54, 0.28]),
                         ] {
-                            let active = (color[0] - cval[0]).abs() < 0.05;
-                            if ui.selectable_label(active, cname).clicked() {
-                                *color = cval;
+                            let active = config.watermark_text.trim().eq_ignore_ascii_case(preset_txt)
+                                || config.watermark_text.trim() == preset_txt;
+                            let r = ui.add(
+                                egui::Button::new(
+                                    egui::RichText::new(preset_txt)
+                                        .font(bold_font(10.6))
+                                        .color(if active { Color32::WHITE } else { pal.text_primary }),
+                                )
+                                .fill(if active { pal.accent } else { pal.input_bg })
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    if active { pal.accent_bright } else { pal.border },
+                                ))
+                                .corner_radius(CornerRadius::same(6))
+                                .min_size(Vec2::new(78.0, 26.0)),
+                            );
+                            if r.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                             }
+                            if r.clicked() {
+                                config.watermark_text = preset_txt.to_string();
+                                config.watermark_color_rgb = preset_rgb;
+                            }
+                        }
+                        let clear_r = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Yalnızca Başlık")
+                                    .font(regular_font(10.4))
+                                    .color(pal.text_muted),
+                            )
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(96.0, 26.0)),
+                        );
+                        if clear_r.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if clear_r.clicked() {
+                            config.watermark_text.clear();
                         }
                     });
                     ui.add_space(6.0);
-                    let wm_preview = if text.trim().is_empty() { "TASLAK" } else { text.trim() };
-                    let wm_col = Color32::from_rgba_unmultiplied(
-                        (color[0] * 255.0) as u8,
-                        (color[1] * 255.0) as u8,
-                        (color[2] * 255.0) as u8,
-                        ((*opacity * 255.0).clamp(40.0, 230.0)) as u8,
-                    );
-                    egui::Frame::new()
-                        .fill(Color32::WHITE)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
+
+                    egui::Grid::new("ap_wm_grid")
+                        .num_columns(2)
+                        .spacing([10.0, 6.0])
                         .show(ui, |ui| {
-                            ui.set_min_width(340.0);
-                            ui.centered_and_justified(|ui| {
-                                ui.label(
-                                    egui::RichText::new(wm_preview)
-                                        .font(crate::pdf_engine::PdfFontChoice::HelveticaBold.preview_font((*font_size * 0.45).clamp(14.0, 28.0)))
-                                        .color(wm_col),
+                            ui.label("Filigran metni:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut config.watermark_text)
+                                    .desired_width(355.0)
+                                    .hint_text("Boş bırakılırsa yalnızca üst/alt bilgi eklenir"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Açı (°):");
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Slider::new(&mut config.watermark_angle_deg, -90.0..=90.0)
+                                        .step_by(1.0)
+                                        .suffix("°"),
                                 );
+                                for &(lbl, deg) in &[("-45°", -45.0_f32), ("0°", 0.0), ("45°", 45.0)]
+                                {
+                                    let sel = (config.watermark_angle_deg - deg).abs() < 0.5;
+                                    let b = ui.selectable_label(sel, lbl);
+                                    if b.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if b.clicked() {
+                                        config.watermark_angle_deg = deg;
+                                    }
+                                }
                             });
+                            ui.end_row();
+
+                            ui.label("Saydamlık:");
+                            ui.add(
+                                egui::Slider::new(&mut config.watermark_opacity, 0.06..=0.80)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0)),
+                            );
+                            ui.end_row();
+
+                            ui.label("Punto:");
+                            ui.add(
+                                egui::Slider::new(&mut config.watermark_font_size, 18.0..=110.0)
+                                    .step_by(1.0)
+                                    .suffix(" pt"),
+                            );
+                            ui.end_row();
+
+                            ui.label("Renk:");
+                            ui.horizontal(|ui| {
+                                for &(cname, cval) in &[
+                                    ("Gri", [0.45_f32, 0.48, 0.54]),
+                                    ("Kırmızı", [0.82, 0.16, 0.18]),
+                                    ("Lacivert", [0.14, 0.28, 0.68]),
+                                    ("Yeşil", [0.09, 0.54, 0.28]),
+                                    ("Mor", [0.43, 0.16, 0.85]),
+                                ] {
+                                    let active = (config.watermark_color_rgb[0] - cval[0]).abs() < 0.05
+                                        && (config.watermark_color_rgb[1] - cval[1]).abs() < 0.05;
+                                    let b = ui.selectable_label(active, cname);
+                                    if b.hovered() {
+                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    }
+                                    if b.clicked() {
+                                        config.watermark_color_rgb = cval;
+                                    }
+                                }
+                            });
+                            ui.end_row();
                         });
+
+                    ui.add_space(6.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Üst Bilgi & Alt Bilgi (3 Sütun)")
+                                .font(bold_font(11.0))
+                                .color(pal.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::DragValue::new(&mut config.hf_font_size)
+                                    .range(7.0..=22.0)
+                                    .speed(0.5)
+                                    .suffix(" pt"),
+                            );
+                            ui.label(
+                                egui::RichText::new("Başlık puntosu:")
+                                    .font(regular_font(10.4))
+                                    .color(pal.text_muted),
+                            );
+                        });
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "Dinamik yer tutucular: {{sayfa}} / {{toplam}} veya {{page}} / {{total}}",
+                        )
+                        .font(regular_font(10.2))
+                        .color(pal.text_muted),
+                    );
+                    ui.add_space(4.0);
+
+                    let col_w = 156.0;
+                    egui::Grid::new("ap_wm_hf_grid")
+                        .num_columns(3)
+                        .spacing([8.0, 5.0])
+                        .show(ui, |ui| {
+                            ui.label(egui::RichText::new("Üst Sol").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.label(egui::RichText::new("Üst Orta").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.label(egui::RichText::new("Üst Sağ").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.end_row();
+
+                            ui.add(egui::TextEdit::singleline(&mut config.header_left).desired_width(col_w).hint_text("Kurum / Başlık"));
+                            ui.add(egui::TextEdit::singleline(&mut config.header_center).desired_width(col_w).hint_text("Belge Adı"));
+                            ui.add(egui::TextEdit::singleline(&mut config.header_right).desired_width(col_w).hint_text("Tarih / Kod"));
+                            ui.end_row();
+
+                            ui.label(egui::RichText::new("Alt Sol").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.label(egui::RichText::new("Alt Orta").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.label(egui::RichText::new("Alt Sağ").font(bold_font(10.0)).color(pal.text_muted));
+                            ui.end_row();
+
+                            ui.add(egui::TextEdit::singleline(&mut config.footer_left).desired_width(col_w).hint_text("Gizlilik notu"));
+                            ui.add(egui::TextEdit::singleline(&mut config.footer_center).desired_width(col_w).hint_text("Sayfa {{sayfa}} / {{toplam}}"));
+                            ui.add(egui::TextEdit::singleline(&mut config.footer_right).desired_width(col_w).hint_text("Revizyon"));
+                            ui.end_row();
+                        });
+
                     ui.add_space(10.0);
+                    let has_any = !config.watermark_text.trim().is_empty()
+                        || !config.header_left.trim().is_empty()
+                        || !config.header_center.trim().is_empty()
+                        || !config.header_right.trim().is_empty()
+                        || !config.footer_left.trim().is_empty()
+                        || !config.footer_center.trim().is_empty()
+                        || !config.footer_right.trim().is_empty();
                     ui.horizontal(|ui| {
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if fluent_primary_btn(ui, pal.accent, "Filigran Uygula", 132.0)
+                        ui.add_enabled_ui(!busy && has_any, |ui| {
+                            if fluent_secondary_btn(ui, pal, "Farklı Kaydet", 118.0).clicked() {
+                                if let Some(dst) = rfd::FileDialog::new()
+                                    .set_title("Filigranlı PDF'i Farklı Kaydet")
+                                    .set_file_name("filigranli.pdf")
+                                    .add_filter("PDF", &["pdf"])
+                                    .save_file()
+                                {
+                                    app.request_apply_watermark_header_async(
+                                        config.clone(),
+                                        Some(dst),
+                                    );
+                                    close_now = true;
+                                }
+                            }
+                            if fluent_primary_btn(ui, pal.accent, "Belgeye Uygula", 136.0)
                                 .clicked()
                             {
-                                let pages = if range.trim().is_empty() {
-                                    Ok((0..total).collect())
-                                } else {
-                                    parse_page_range(range, total)
-                                };
-                                match pages {
-                                    Ok(p) => {
-                                        app.request_watermark_async(
-                                            p,
-                                            text.clone(),
-                                            *font_size,
-                                            *opacity,
-                                            *color,
-                                            *angle,
-                                        );
-                                        close_now = true;
-                                    }
-                                    Err(e) => app.modal_error = Some(e),
-                                }
+                                app.request_apply_watermark_header_async(config.clone(), None);
+                                close_now = true;
                             }
                         });
                     });
                 }
                 CommandModal::PageNumbers {
-                    template,
-                    pos,
-                    font_size,
-                    start_num,
-                    skip_first,
+                    config,
+                    all_pages,
+                    start_page_1,
+                    end_page_1,
                 } => {
-                    ui.horizontal(|ui| {
-                        ui.label("Biçim:");
-                        ui.add(
-                            egui::TextEdit::singleline(template)
-                                .desired_width(240.0)
-                                .hint_text("Sayfa {n} / {total}"),
-                        );
-                    });
+                    let doc_total = total.max(1);
+                    *start_page_1 = (*start_page_1).clamp(1, doc_total);
+                    *end_page_1 = (*end_page_1).clamp(*start_page_1, doc_total);
+
                     ui.label(
-                        egui::RichText::new("İpucu: {n} geçerli sayfa numarası, {total} toplam sayfa sayısıdır.")
-                            .font(regular_font(10.3))
-                            .color(pal.text_muted),
+                        egui::RichText::new("Hızlı Şablonlar")
+                            .font(bold_font(11.0))
+                            .color(pal.text_primary),
                     );
-                    ui.add_space(6.0);
-                    ui.label("Konum:");
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        for &p in HeaderFooterPos::ALL {
-                            ui.radio_value(pos, p, p.label_tr());
+                        let p1 = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("1 / N")
+                                    .font(bold_font(10.6))
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(72.0, 26.0)),
+                        );
+                        if p1.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if p1.clicked() {
+                            config.prefix.clear();
+                            config.suffix.clear();
+                            config.start_number = 1;
+                            config.zero_pad = 0;
+                            config.include_total = true;
+                            config.anchor = StampAnchor::BottomCenter;
+                        }
+
+                        let p2 = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Sayfa 1")
+                                    .font(bold_font(10.6))
+                                    .color(pal.text_primary),
+                            )
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(84.0, 26.0)),
+                        );
+                        if p2.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if p2.clicked() {
+                            config.prefix = "Sayfa ".to_string();
+                            config.suffix.clear();
+                            config.start_number = 1;
+                            config.zero_pad = 0;
+                            config.include_total = false;
+                            config.anchor = StampAnchor::BottomCenter;
+                        }
+
+                        let p3 = ui.add(
+                            egui::Button::new(
+                                egui::RichText::new("Bates: DAVA-2026-0001")
+                                    .font(bold_font(10.6))
+                                    .color(pal.accent_bright),
+                            )
+                            .fill(pal.btn_active_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.accent_bright))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(172.0, 26.0)),
+                        );
+                        if p3.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if p3.clicked() {
+                            config.prefix = "DAVA-2026-".to_string();
+                            config.suffix.clear();
+                            config.start_number = 1;
+                            config.zero_pad = 4;
+                            config.include_total = false;
+                            config.anchor = StampAnchor::BottomRight;
                         }
                     });
-                    ui.add_space(6.0);
+                    ui.add_space(8.0);
+
                     ui.horizontal(|ui| {
-                        ui.label("Punto:");
-                        ui.add(egui::DragValue::new(font_size).range(8.0..=24.0).speed(0.5));
+                        // Sol sütun: biçim & aralık girişleri
+                        ui.vertical(|ui| {
+                            ui.set_width(305.0);
+                            egui::Grid::new("ap_bates_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("Ön Ek (Prefix):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut config.prefix)
+                                            .desired_width(185.0)
+                                            .hint_text("ör. Sayfa  veya DAVA-2026-"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Son Ek (Suffix):");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut config.suffix)
+                                            .desired_width(185.0)
+                                            .hint_text("İsteğe bağlı"),
+                                    );
+                                    ui.end_row();
+
+                                    ui.label("Başlangıç & Dolgu:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut config.start_number)
+                                                .range(1..=999_999),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.label("Hane:");
+                                        ui.add(
+                                            egui::DragValue::new(&mut config.zero_pad)
+                                                .range(0..=8),
+                                        );
+                                    });
+                                    ui.end_row();
+
+                                    ui.label("Punto & Kenar:");
+                                    ui.horizontal(|ui| {
+                                        ui.add(
+                                            egui::DragValue::new(&mut config.font_size)
+                                                .range(7.0..=32.0)
+                                                .speed(0.5)
+                                                .suffix(" pt"),
+                                        );
+                                        ui.add_space(6.0);
+                                        ui.add(
+                                            egui::DragValue::new(&mut config.margin_pt)
+                                                .range(8.0..=96.0)
+                                                .speed(1.0)
+                                                .suffix(" pt"),
+                                        );
+                                    });
+                                    ui.end_row();
+                                });
+
+                            ui.add_space(4.0);
+                            ui.checkbox(
+                                &mut config.include_total,
+                                "Toplam sayfa sayısını ekle (/ N)",
+                            );
+                            ui.checkbox(all_pages, format!("Tüm sayfalar (1–{})", doc_total));
+                            if !*all_pages {
+                                ui.horizontal(|ui| {
+                                    ui.label("Sayfa aralığı:");
+                                    ui.add(
+                                        egui::DragValue::new(start_page_1).range(1..=doc_total),
+                                    );
+                                    ui.label("—");
+                                    ui.add(
+                                        egui::DragValue::new(end_page_1)
+                                            .range(*start_page_1..=doc_total),
+                                    );
+                                });
+                            }
+                        });
+
                         ui.add_space(10.0);
-                        ui.label("Başlangıç:");
-                        ui.add(egui::DragValue::new(start_num).range(1..=9999));
+
+                        // Sağ sütun: 6 konumlu görsel sayfa ızgara seçici
+                        ui.vertical(|ui| {
+                            ui.label(
+                                egui::RichText::new("Konum Seçici (6 Bölge)")
+                                    .font(bold_font(10.6))
+                                    .color(pal.text_primary),
+                            );
+                            ui.add_space(4.0);
+                            Frame::new()
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    let rows: [[(StampAnchor, &str); 3]; 2] = [
+                                        [
+                                            (StampAnchor::TopLeft, "Üst Sol"),
+                                            (StampAnchor::TopCenter, "Üst Orta"),
+                                            (StampAnchor::TopRight, "Üst Sağ"),
+                                        ],
+                                        [
+                                            (StampAnchor::BottomLeft, "Alt Sol"),
+                                            (StampAnchor::BottomCenter, "Alt Orta"),
+                                            (StampAnchor::BottomRight, "Alt Sağ"),
+                                        ],
+                                    ];
+                                    for (ri, row) in rows.iter().enumerate() {
+                                        if ri == 1 {
+                                            ui.add_space(28.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(34.0);
+                                                ui.label(
+                                                    egui::RichText::new("SAYFA ALANI")
+                                                        .font(regular_font(9.2))
+                                                        .color(pal.text_muted),
+                                                );
+                                            });
+                                            ui.add_space(28.0);
+                                        }
+                                        ui.horizontal(|ui| {
+                                            for &(anc, short_lbl) in row {
+                                                let sel = config.anchor == anc;
+                                                let btn = ui.add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new(short_lbl)
+                                                            .font(if sel {
+                                                                bold_font(9.6)
+                                                            } else {
+                                                                regular_font(9.4)
+                                                            })
+                                                            .color(if sel {
+                                                                Color32::WHITE
+                                                            } else {
+                                                                pal.text_primary
+                                                            }),
+                                                    )
+                                                    .fill(if sel {
+                                                        pal.accent
+                                                    } else {
+                                                        pal.card_bg
+                                                    })
+                                                    .stroke(Stroke::new(
+                                                        1.0_f32,
+                                                        if sel {
+                                                            pal.accent_bright
+                                                        } else {
+                                                            pal.border
+                                                        },
+                                                    ))
+                                                    .corner_radius(CornerRadius::same(5))
+                                                    .min_size(Vec2::new(54.0, 26.0)),
+                                                );
+                                                if btn.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if btn.clicked() {
+                                                    config.anchor = anc;
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                        });
                     });
-                    ui.checkbox(skip_first, "İlk sayfayı (kapak sayfasını) atla");
+
+                    // Canlı önizleme şeridi
+                    ui.add_space(8.0);
+                    let sample_1 = format_page_or_bates_label(config, 0, doc_total);
+                    let sample_2 = format_page_or_bates_label(config, 1, doc_total);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width() - 4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Canlı Önizleme:")
+                                        .font(bold_font(10.6))
+                                        .color(pal.text_muted),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}   •   {}   ({})",
+                                        sample_1,
+                                        sample_2,
+                                        config.anchor.label_tr()
+                                    ))
+                                    .font(bold_font(11.2))
+                                    .color(pal.accent_bright),
+                                );
+                            });
+                        });
+
                     ui.add_space(10.0);
+                    let mut effective_cfg = config.clone();
+                    if *all_pages {
+                        effective_cfg.start_page = 0;
+                        effective_cfg.end_page = doc_total.saturating_sub(1);
+                    } else {
+                        effective_cfg.start_page = start_page_1.saturating_sub(1);
+                        effective_cfg.end_page = end_page_1.saturating_sub(1);
+                    }
                     ui.horizontal(|ui| {
                         if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy, |ui| {
-                            if fluent_primary_btn(ui, pal.accent, "Numaralandır", 120.0).clicked() {
-                                app.request_page_numbers_async(
-                                    (0..total).collect(),
-                                    template.clone(),
-                                    *pos,
-                                    *font_size,
-                                    *start_num,
-                                    *skip_first,
-                                );
+                            if fluent_secondary_btn(ui, pal, "Farklı Kaydet", 118.0).clicked() {
+                                if let Some(dst) = rfd::FileDialog::new()
+                                    .set_title("Numaralandırılmış PDF'i Farklı Kaydet")
+                                    .set_file_name("numarali.pdf")
+                                    .add_filter("PDF", &["pdf"])
+                                    .save_file()
+                                {
+                                    app.request_apply_page_numbers_async(
+                                        effective_cfg.clone(),
+                                        Some(dst),
+                                    );
+                                    close_now = true;
+                                }
+                            }
+                            if fluent_primary_btn(ui, pal.accent, "Belgeye Uygula", 136.0)
+                                .clicked()
+                            {
+                                app.request_apply_page_numbers_async(effective_cfg, None);
                                 close_now = true;
                             }
                         });
                     });
                 }
                 CommandModal::DocProperties {
+                    info,
                     title,
                     author,
                     subject,
                     keywords,
-                    pdf_version,
-                    page_count,
                     page_w_mm,
                     page_h_mm,
-                    file_bytes,
                 } => {
-                    let size_lbl = if *file_bytes >= 1_048_576 {
-                        format!("{:.2} MB", *file_bytes as f64 / 1_048_576.0)
+                    let size_lbl = if info.file_size_bytes >= 1_048_576 {
+                        format!("{:.2} MB", info.file_size_bytes as f64 / 1_048_576.0)
                     } else {
-                        format!("{:.1} KB", *file_bytes as f64 / 1024.0)
+                        format!("{:.1} KB", info.file_size_bytes as f64 / 1024.0)
                     };
-                    Frame::new()
-                        .fill(pal.input_bg)
-                        .stroke(Stroke::new(1.0_f32, pal.border))
-                        .corner_radius(CornerRadius::same(6))
-                        .inner_margin(Margin::symmetric(10, 8))
+
+                    // 6 KPI rozeti (3×2 ızgara)
+                    let kpis: [(&str, String); 6] = [
+                        ("PDF Sürümü", info.pdf_version.clone()),
+                        ("Sayfa", info.page_count.to_string()),
+                        ("Görsel", info.image_count.to_string()),
+                        ("Form Alanı", info.form_field_count.to_string()),
+                        ("Yer İmi", info.bookmark_count.to_string()),
+                        ("Boyut", size_lbl),
+                    ];
+                    egui::Grid::new("ap_meta_kpi_grid")
+                        .num_columns(3)
+                        .spacing([8.0, 8.0])
                         .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "PDF Sürümü: {}  •  {} sayfa  •  {}",
-                                    pdf_version, page_count, size_lbl
-                                ))
-                                .font(bold_font(11.0))
-                                .color(pal.text_primary),
-                            );
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "Sayfa Boyutu: {:.1} × {:.1} mm",
-                                    page_w_mm, page_h_mm
-                                ))
-                                .font(regular_font(10.8))
-                                .color(pal.text_muted),
-                            );
+                            for (i, (k_lbl, k_val)) in kpis.iter().enumerate() {
+                                Frame::new()
+                                    .fill(pal.input_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .inner_margin(Margin::symmetric(10, 7))
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(136.0);
+                                        ui.label(
+                                            egui::RichText::new(*k_lbl)
+                                                .font(regular_font(9.8))
+                                                .color(pal.text_muted),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(k_val)
+                                                .font(bold_font(13.0))
+                                                .color(pal.text_primary),
+                                        );
+                                    });
+                                if i % 3 == 2 {
+                                    ui.end_row();
+                                }
+                            }
                         });
+
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Sayfa Boyutu: {:.1} × {:.1} mm  •  Üretici: {}  •  Oluşturucu: {}",
+                            page_w_mm,
+                            page_h_mm,
+                            if info.producer.is_empty() { "—" } else { info.producer.as_str() },
+                            if info.creator.is_empty() { "—" } else { info.creator.as_str() }
+                        ))
+                        .font(regular_font(10.2))
+                        .color(pal.text_muted),
+                    );
                     ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+
                     egui::Grid::new("ap_meta_grid")
                         .num_columns(2)
                         .spacing([10.0, 6.0])
                         .show(ui, |ui| {
                             ui.label("Başlık:");
-                            ui.add(egui::TextEdit::singleline(title).desired_width(248.0));
+                            ui.add(egui::TextEdit::singleline(title).desired_width(345.0));
                             ui.end_row();
                             ui.label("Yazar:");
-                            ui.add(egui::TextEdit::singleline(author).desired_width(248.0));
+                            ui.add(egui::TextEdit::singleline(author).desired_width(345.0));
                             ui.end_row();
                             ui.label("Konu:");
-                            ui.add(egui::TextEdit::singleline(subject).desired_width(248.0));
+                            ui.add(egui::TextEdit::singleline(subject).desired_width(345.0));
                             ui.end_row();
                             ui.label("Anahtar kelimeler:");
-                            ui.add(egui::TextEdit::singleline(keywords).desired_width(248.0));
+                            ui.add(egui::TextEdit::singleline(keywords).desired_width(345.0));
                             ui.end_row();
                         });
+
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Kapat", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "Kapat", 74.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy, |ui| {
-                            if fluent_primary_btn(ui, pal.accent, "Üst Veriyi Kaydet", 136.0)
+                            if fluent_primary_btn(ui, pal.accent, "Özellikleri Kaydet", 136.0)
                                 .clicked()
                             {
                                 app.request_update_metadata_async(
@@ -2395,6 +2819,34 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     author.clone(),
                                     subject.clone(),
                                     keywords.clone(),
+                                    false,
+                                );
+                                close_now = true;
+                            }
+                            let scrub_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Tüm Gizli Meta Verileri Temizle")
+                                            .font(bold_font(11.0))
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(pal.danger)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(212.0, 30.0)),
+                                )
+                                .on_hover_text(
+                                    "/Info alanlarını, XMP /Metadata akışını ve özel gizli izleri kalıcı olarak temizler.",
+                                );
+                            if scrub_btn.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if scrub_btn.clicked() {
+                                app.request_update_metadata_async(
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    String::new(),
+                                    true,
                                 );
                                 close_now = true;
                             }

@@ -19,19 +19,22 @@ use crate::converter::{
 use crate::icons::{paint_icon, Icon};
 use crate::modals::{self, FeedbackCategory};
 use crate::pdf_engine::{
-    add_page_numbers_to_slice, add_watermark_to_slice, apply_image_transforms_bytes,
-    apply_true_redaction_to_slice_ex, auto_generate_bookmarks_from_slice, compare_pdf_bytes,
-    compress_pdf_bytes, create_sample_pdf, default_stamps_dir, embed_signature_or_stamp_in_slice,
-    encode_rgba_to_png, extract_form_fields_from_slice, extract_image_preview_rgba,
-    extract_outlines_from_slice, extract_pages_from_slice, extract_single_page_text_from_slice,
-    fill_form_in_slice, inspect_page_images_from_slice, load_stamp_library_from_dir,
-    parse_pdf_metadata_only, read_metadata_from_slice, read_pdf_bookmarks_from_slice,
-    remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
-    search_text_in_bytes, split_pdf_at_page_to_files, transform_page_image_from_slice,
-    update_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice, CompressionPreset,
-    HeaderFooterPos, OutlineItem, PageImageInfo, PdfBookmarkItem, PdfDiffReport, PdfFontChoice,
-    PdfFormField, PdfMetadata, PdfWorkspace, RedactionRect, RedactionReport, RenderEngine,
-    SearchHit, ShapeKind, StampLibraryEntry, StampPlacement,
+    apply_image_transforms_bytes, apply_page_or_bates_numbering_to_slice,
+    apply_true_redaction_to_slice_ex, apply_watermark_and_headers_to_slice,
+    auto_generate_bookmarks_from_slice, compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf,
+    default_stamps_dir, embed_signature_or_stamp_in_slice, encode_rgba_to_png,
+    extract_embedded_images_from_slice, extract_form_fields_from_slice,
+    extract_image_preview_rgba, extract_outlines_from_slice, extract_pages_from_slice,
+    extract_single_page_text_from_slice, fill_form_in_slice, inspect_page_images_from_slice,
+    inspect_pdf_metadata_from_slice, load_stamp_library_from_dir, parse_pdf_metadata_only,
+    read_metadata_from_slice, read_pdf_bookmarks_from_slice, remove_page_image_from_slice,
+    replace_page_image_from_slice, run_windows_ocr_on_bytes, search_text_in_bytes,
+    split_pdf_at_page_to_files, transform_page_image_from_slice,
+    update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice,
+    CompressionPreset, ExtractedImageInfo, OutlineItem, PageImageInfo, PageNumberConfig,
+    PdfBookmarkItem, PdfDiffReport, PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfWorkspace,
+    RedactionRect, RedactionReport, RenderEngine, SearchHit, ShapeKind, StampLibraryEntry,
+    StampPlacement, WatermarkHeaderConfig,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -151,30 +154,22 @@ pub enum CommandModal {
         norm_rect: [f32; 4],
     },
     Watermark {
-        text: String,
-        range: String,
-        opacity: f32,
-        font_size: f32,
-        angle: f32,
-        color: [f32; 3],
+        config: WatermarkHeaderConfig,
     },
     PageNumbers {
-        template: String,
-        pos: HeaderFooterPos,
-        font_size: f32,
-        start_num: usize,
-        skip_first: bool,
+        config: PageNumberConfig,
+        all_pages: bool,
+        start_page_1: usize,
+        end_page_1: usize,
     },
     DocProperties {
+        info: PdfMetadataInfo,
         title: String,
         author: String,
         subject: String,
         keywords: String,
-        pdf_version: String,
-        page_count: usize,
         page_w_mm: f32,
         page_h_mm: f32,
-        file_bytes: usize,
     },
     PageTextViewer {
         page_idx: usize,
@@ -317,31 +312,28 @@ enum WorkerReq {
         author: String,
         subject: String,
         keywords: String,
+        scrub_all: bool,
     },
     ExtractPageText {
         rev: u64,
         bytes: Arc<Vec<u8>>,
         page_idx: usize,
     },
-    AddWatermark {
+    ApplyWatermarkHeader {
         rev: u64,
         bytes: Arc<Vec<u8>>,
-        pages: Vec<usize>,
-        text: String,
-        font_size: f32,
-        opacity: f32,
-        color: [f32; 3],
-        angle: f32,
+        config: WatermarkHeaderConfig,
+        save_as: Option<PathBuf>,
     },
-    AddPageNumbers {
+    ApplyPageOrBates {
         rev: u64,
         bytes: Arc<Vec<u8>>,
-        pages: Vec<usize>,
-        template: String,
-        pos: HeaderFooterPos,
-        font_size: f32,
-        start_num: usize,
-        skip_first: bool,
+        config: PageNumberConfig,
+        save_as: Option<PathBuf>,
+    },
+    ExtractEmbeddedImages {
+        bytes: Arc<Vec<u8>>,
+        out_dir: PathBuf,
     },
     SplitTwoPdfs {
         bytes: Arc<Vec<u8>>,
@@ -444,7 +436,11 @@ enum WorkerResp {
     },
     MetadataLoaded {
         rev: u64,
-        result: Result<PdfMetadata, String>,
+        result: Result<(PdfMetadataInfo, f32, f32), String>,
+    },
+    EmbeddedImagesExtracted {
+        out_dir: PathBuf,
+        result: Result<Vec<ExtractedImageInfo>, String>,
     },
     PageTextExtracted {
         rev: u64,
@@ -952,7 +948,12 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                         WorkerResp::OutlinesLoaded { rev, items }
                     }
                     WorkerReq::ReadMetadata { rev, bytes } => {
-                        let res = read_metadata_from_slice(bytes.as_slice());
+                        let res = inspect_pdf_metadata_from_slice(bytes.as_slice()).map(|info| {
+                            let (pw, ph) = read_metadata_from_slice(bytes.as_slice())
+                                .map(|m| (m.page_w_mm, m.page_h_mm))
+                                .unwrap_or((210.0, 297.0));
+                            (info, pw, ph)
+                        });
                         WorkerResp::MetadataLoaded { rev, result: res }
                     }
                     WorkerReq::UpdateMetadata {
@@ -962,17 +963,25 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                         author,
                         subject,
                         keywords,
+                        scrub_all,
                     } => {
-                        let res = update_metadata_in_slice(
+                        let res = update_or_scrub_pdf_metadata_in_slice(
                             bytes.as_slice(),
                             &title,
                             &author,
                             &subject,
                             &keywords,
+                            scrub_all,
                         );
+                        let label = if scrub_all {
+                            "Tüm gizli meta veriler ve XMP izleri belgeden kalıcı olarak temizlendi."
+                                .to_string()
+                        } else {
+                            "Belge üst verileri güncellendi.".to_string()
+                        };
                         WorkerResp::ImageOpDone {
                             rev,
-                            label: "Belge üst verileri güncellendi.".to_string(),
+                            label,
                             result: res,
                         }
                     }
@@ -988,53 +997,66 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                             result: res,
                         }
                     }
-                    WorkerReq::AddWatermark {
+                    WorkerReq::ApplyWatermarkHeader {
                         rev,
                         bytes,
-                        pages,
-                        text,
-                        font_size,
-                        opacity,
-                        color,
-                        angle,
+                        config,
+                        save_as,
                     } => {
-                        let res = add_watermark_to_slice(
-                            bytes.as_slice(),
-                            &pages,
-                            &text,
-                            font_size,
-                            opacity,
-                            color,
-                            angle,
-                        );
-                        WorkerResp::ImageOpDone {
-                            rev,
-                            label: format!("{} sayfaya filigran uygulandı.", pages.len()),
-                            result: res,
+                        let res = apply_watermark_and_headers_to_slice(bytes.as_slice(), &config);
+                        if let Some(target) = save_as {
+                            let write_res = res.and_then(|(out, _)| write_bytes_atomic(&target, &out));
+                            WorkerResp::ConvertDone {
+                                target,
+                                result: write_res,
+                            }
+                        } else {
+                            let (label, out_res) = match res {
+                                Ok((out, cnt)) => (
+                                    format!("{} sayfaya filigran / üst-alt bilgi uygulandı.", cnt),
+                                    Ok(out),
+                                ),
+                                Err(e) => (String::new(), Err(e)),
+                            };
+                            WorkerResp::ImageOpDone {
+                                rev,
+                                label,
+                                result: out_res,
+                            }
                         }
                     }
-                    WorkerReq::AddPageNumbers {
+                    WorkerReq::ApplyPageOrBates {
                         rev,
                         bytes,
-                        pages,
-                        template,
-                        pos,
-                        font_size,
-                        start_num,
-                        skip_first,
+                        config,
+                        save_as,
                     } => {
-                        let res = add_page_numbers_to_slice(
-                            bytes.as_slice(),
-                            &pages,
-                            &template,
-                            pos,
-                            font_size,
-                            start_num,
-                            skip_first,
-                        );
-                        WorkerResp::ImageOpDone {
-                            rev,
-                            label: "Sayfa numaraları eklendi.".to_string(),
+                        let res = apply_page_or_bates_numbering_to_slice(bytes.as_slice(), &config);
+                        if let Some(target) = save_as {
+                            let write_res = res.and_then(|(out, _)| write_bytes_atomic(&target, &out));
+                            WorkerResp::ConvertDone {
+                                target,
+                                result: write_res,
+                            }
+                        } else {
+                            let (label, out_res) = match res {
+                                Ok((out, cnt)) => (
+                                    format!("{} sayfaya sayfa / Bates numarası uygulandı.", cnt),
+                                    Ok(out),
+                                ),
+                                Err(e) => (String::new(), Err(e)),
+                            };
+                            WorkerResp::ImageOpDone {
+                                rev,
+                                label,
+                                result: out_res,
+                            }
+                        }
+                    }
+                    WorkerReq::ExtractEmbeddedImages { bytes, out_dir } => {
+                        let res = extract_embedded_images_from_slice(bytes.as_slice(), &out_dir);
+                        WorkerResp::EmbeddedImagesExtracted {
+                            out_dir,
                             result: res,
                         }
                     }
@@ -1415,49 +1437,33 @@ impl AnvilPressApp {
         self.live_pen_points.clear();
     }
 
-    pub fn request_watermark_async(
+    pub fn request_apply_watermark_header_async(
         &mut self,
-        pages: Vec<usize>,
-        text: String,
-        font_size: f32,
-        opacity: f32,
-        color: [f32; 3],
-        angle: f32,
+        config: WatermarkHeaderConfig,
+        save_as: Option<PathBuf>,
     ) {
         let Some(ref bytes) = self.ws.bytes else { return };
-        self.busy_label = Some("Filigran uygulanıyor...".into());
-        let _ = self.worker_tx.send(WorkerReq::AddWatermark {
+        self.busy_label = Some("Filigran ve üst/alt bilgi uygulanıyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::ApplyWatermarkHeader {
             rev: self.ws.revision,
             bytes: Arc::clone(bytes),
-            pages,
-            text,
-            font_size,
-            opacity,
-            color,
-            angle,
+            config,
+            save_as,
         });
     }
 
-    pub fn request_page_numbers_async(
+    pub fn request_apply_page_numbers_async(
         &mut self,
-        pages: Vec<usize>,
-        template: String,
-        pos: HeaderFooterPos,
-        font_size: f32,
-        start_num: usize,
-        skip_first: bool,
+        config: PageNumberConfig,
+        save_as: Option<PathBuf>,
     ) {
         let Some(ref bytes) = self.ws.bytes else { return };
-        self.busy_label = Some("Sayfa numaraları ekleniyor...".into());
-        let _ = self.worker_tx.send(WorkerReq::AddPageNumbers {
+        self.busy_label = Some("Sayfa / Bates numaraları uygulanıyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::ApplyPageOrBates {
             rev: self.ws.revision,
             bytes: Arc::clone(bytes),
-            pages,
-            template,
-            pos,
-            font_size,
-            start_num,
-            skip_first,
+            config,
+            save_as,
         });
     }
 
@@ -1467,9 +1473,14 @@ impl AnvilPressApp {
         author: String,
         subject: String,
         keywords: String,
+        scrub_all: bool,
     ) {
         let Some(ref bytes) = self.ws.bytes else { return };
-        self.busy_label = Some("Belge üst verileri kaydediliyor...".into());
+        self.busy_label = Some(if scrub_all {
+            "Gizli meta veriler ve XMP izleri temizleniyor...".into()
+        } else {
+            "Belge özellikleri kaydediliyor...".into()
+        });
         let _ = self.worker_tx.send(WorkerReq::UpdateMetadata {
             rev: self.ws.revision,
             bytes: Arc::clone(bytes),
@@ -1477,6 +1488,16 @@ impl AnvilPressApp {
             author,
             subject,
             keywords,
+            scrub_all,
+        });
+    }
+
+    pub fn request_extract_embedded_images_async(&mut self, out_dir: PathBuf) {
+        let Some(ref bytes) = self.ws.bytes else { return };
+        self.busy_label = Some("Gömülü görseller çıkarılıyor...".into());
+        let _ = self.worker_tx.send(WorkerReq::ExtractEmbeddedImages {
+            bytes: Arc::clone(bytes),
+            out_dir,
         });
     }
 
@@ -2597,18 +2618,44 @@ impl AnvilPressApp {
                     }
                     self.busy_label = None;
                     match result {
-                        Ok(m) => {
+                        Ok((info, page_w_mm, page_h_mm)) => {
+                            let title = info.title.clone();
+                            let author = info.author.clone();
+                            let subject = info.subject.clone();
+                            let keywords = info.keywords.clone();
                             self.command_modal = Some(CommandModal::DocProperties {
-                                title: m.title,
-                                author: m.author,
-                                subject: m.subject,
-                                keywords: m.keywords,
-                                pdf_version: m.pdf_version,
-                                page_count: m.page_count,
-                                page_w_mm: m.page_w_mm,
-                                page_h_mm: m.page_h_mm,
-                                file_bytes: m.file_bytes,
+                                info,
+                                title,
+                                author,
+                                subject,
+                                keywords,
+                                page_w_mm,
+                                page_h_mm,
                             });
+                        }
+                        Err(e) => self.status_msg = Some((e, true)),
+                    }
+                }
+                WorkerResp::EmbeddedImagesExtracted { out_dir, result } => {
+                    self.busy_label = None;
+                    match result {
+                        Ok(list) => {
+                            if list.is_empty() {
+                                self.status_msg = Some((
+                                    "Bu PDF belgesinde çıkarılabilir gömülü görsel bulunamadı."
+                                        .to_string(),
+                                    false,
+                                ));
+                            } else {
+                                self.status_msg = Some((
+                                    format!(
+                                        "{} görsel çıkarıldı: {}",
+                                        list.len(),
+                                        out_dir.display()
+                                    ),
+                                    false,
+                                ));
+                            }
                         }
                         Err(e) => self.status_msg = Some((e, true)),
                     }
@@ -3458,6 +3505,21 @@ impl AnvilPressApp {
                             .clicked()
                             {
                                 self.open_bookmarks_modal();
+                            }
+                        });
+                    }
+                    if screen_w >= 960.0 {
+                        ui.add_enabled_ui(self.ws.is_open() && self.busy_label.is_none(), |ui| {
+                            if top_icon_btn(
+                                ui,
+                                Icon::Info,
+                                top_icon,
+                                light_top,
+                                "Belge Özellikleri & Gizlilik Denetçisi (Ctrl+D)",
+                            )
+                            .clicked()
+                            {
+                                self.request_read_metadata_async();
                             }
                         });
                     }
@@ -4390,21 +4452,30 @@ impl AnvilPressApp {
                     ),
                     (
                         "page_numbers",
-                        "Sayfa No",
+                        "Sayfa / Bates No",
                         Icon::PageNumber,
                         "belge",
                         true,
                         false,
-                        "Tüm sayfalara otomatik sayfa numarası veya üstbilgi/altbilgi ekler.",
+                        "Sayfa numaralandırma ve hukuki Bates damgalama (DAVA-2026-0001) uygular.",
                     ),
                     (
                         "watermark",
-                        "Filigran",
+                        "Filigran & Başlık",
                         Icon::Watermark,
                         "belge",
                         true,
                         false,
-                        "Sayfalara yarı saydam çapraz metin filigranı (GİZLİ, TASLAK vb.) ekler.",
+                        "Açılı metin filigranı (GİZLİ, TASLAK vb.) ve 6 bölgeli üst/alt bilgi ekler.",
+                    ),
+                    (
+                        "extract_images",
+                        "Görselleri Çıkar",
+                        Icon::ExtractImages,
+                        "belge",
+                        true,
+                        false,
+                        "PDF içine gömülü tüm görselleri (JPG/PNG) seçilen klasöre toplu çıkarır.",
                     ),
                     (
                         "copy_text",
@@ -4444,12 +4515,12 @@ impl AnvilPressApp {
                     ),
                     (
                         "properties",
-                        "Belge özellikleri",
+                        "Belge Özellikleri",
                         Icon::Info,
                         "belge",
                         true,
                         false,
-                        "PDF sürümü, sayfa boyutu (mm), başlık, yazar ve anahtar kelimeleri düzenler (Ctrl+D).",
+                        "KPI denetimi, meta veri düzenleme ve tek tıkla gizlilik temizliği (Ctrl+D).",
                     ),
                 ];
 
@@ -4702,22 +4773,25 @@ impl AnvilPressApp {
             }
             "watermark" => {
                 self.command_modal = Some(CommandModal::Watermark {
-                    text: "TASLAK".to_string(),
-                    range: String::new(),
-                    opacity: 0.22,
-                    font_size: 56.0,
-                    angle: 45.0,
-                    color: [0.45, 0.48, 0.54],
+                    config: WatermarkHeaderConfig::default(),
                 });
             }
             "page_numbers" => {
+                let total = self.ws.page_count().max(1);
                 self.command_modal = Some(CommandModal::PageNumbers {
-                    template: "Sayfa {n} / {total}".to_string(),
-                    pos: HeaderFooterPos::BottomCenter,
-                    font_size: 10.0,
-                    start_num: 1,
-                    skip_first: false,
+                    config: PageNumberConfig::default(),
+                    all_pages: true,
+                    start_page_1: 1,
+                    end_page_1: total,
                 });
+            }
+            "extract_images" => {
+                if let Some(folder) = rfd::FileDialog::new()
+                    .set_title("Gömülü Görsellerin Çıkarılacağı Klasörü Seçin")
+                    .pick_folder()
+                {
+                    self.request_extract_embedded_images_async(folder);
+                }
             }
             "copy_text" => {
                 self.request_extract_page_text_async(self.current_page);
@@ -5719,6 +5793,10 @@ impl AnvilPressApp {
                                         ctx_act = Some("copy_text");
                                         ui.close_menu();
                                     }
+                                    if ui.button("Gömülü Görselleri Çıkar...").clicked() {
+                                        ctx_act = Some("extract_images");
+                                        ui.close_menu();
+                                    }
                                     if ui.button("Belge Özellikleri (Ctrl+D)").clicked() {
                                         ctx_act = Some("props");
                                         ui.close_menu();
@@ -5749,6 +5827,14 @@ impl AnvilPressApp {
                                     }
                                     Some("copy_text") => {
                                         self.request_extract_page_text_async(idx);
+                                    }
+                                    Some("extract_images") => {
+                                        if let Some(folder) = rfd::FileDialog::new()
+                                            .set_title("Gömülü Görsellerin Çıkarılacağı Klasörü Seçin")
+                                            .pick_folder()
+                                        {
+                                            self.request_extract_embedded_images_async(folder);
+                                        }
                                     }
                                     Some("props") => {
                                         self.request_read_metadata_async();

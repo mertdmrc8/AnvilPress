@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.6.0");
+    assert_eq!(sys.app_version, "1.7.0");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.6.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.7.0"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -1508,5 +1508,282 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
             _ => StampStudioTab::OfficeStamps,
         };
         run_frame(&mut app, &ui_ctx, Vec2::new(1340.0, 820.0), Vec::new());
+    }
+}
+
+#[test]
+fn test_v170_bates_numbering_watermark_metadata_scrub_and_image_extract() {
+    use crate::app::CommandModal;
+    use crate::converter::export_images_to_pdf;
+    use crate::pdf_engine::{
+        apply_page_or_bates_numbering, apply_watermark_and_headers, create_sample_acroform_pdf,
+        extract_embedded_images, extract_embedded_images_from_slice, fold_turkish,
+        format_page_or_bates_label, inspect_pdf_metadata, inspect_pdf_metadata_from_slice,
+        update_or_scrub_pdf_metadata_in_slice, write_pdf_bookmarks_to_slice, PageNumberConfig,
+        PdfBookmarkItem, StampAnchor, WatermarkHeaderConfig,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // ─── 1) Sayfa & Bates Numaralandırma (DAVA-2026-0001, DAVA-2026-0002) ───
+    let base_src = dir.path().join("bates_src.pdf");
+    let bates_dst = dir.path().join("bates_out.pdf");
+    std::fs::write(
+        &base_src,
+        create_sample_pdf(&["Dava Dilekcesi Sayfa Bir", "Ek Belge Sayfa Iki"]).unwrap(),
+    )
+    .unwrap();
+
+    let bates_cfg = PageNumberConfig {
+        prefix: "DAVA-2026-".to_string(),
+        suffix: String::new(),
+        start_number: 1,
+        zero_pad: 4,
+        include_total: false,
+        anchor: StampAnchor::BottomRight,
+        font_size: 10.0,
+        color_rgb: [0.15, 0.18, 0.25],
+        margin_pt: 24.0,
+        start_page: 0,
+        end_page: 1,
+    };
+    assert_eq!(format_page_or_bates_label(&bates_cfg, 0, 2), "DAVA-2026-0001");
+    assert_eq!(format_page_or_bates_label(&bates_cfg, 1, 2), "DAVA-2026-0002");
+
+    let stamped_pages = apply_page_or_bates_numbering(&base_src, &bates_dst, &bates_cfg).unwrap();
+    assert_eq!(stamped_pages, 2);
+
+    let bates_doc = lopdf::Document::load(&bates_dst).unwrap();
+    let p1_txt = bates_doc.extract_text(&[1]).unwrap_or_default();
+    let p2_txt = bates_doc.extract_text(&[2]).unwrap_or_default();
+    assert!(
+        p1_txt.contains("DAVA-2026-0001"),
+        "Sayfa 1 Bates numarası bulunamadı: {}",
+        p1_txt
+    );
+    assert!(
+        p2_txt.contains("DAVA-2026-0002"),
+        "Sayfa 2 Bates numarası bulunamadı: {}",
+        p2_txt
+    );
+    let mut bws = PdfWorkspace::default();
+    bws.open_file(&bates_dst).unwrap();
+    let (bw, bh, brgba) = bws.render_page_rgba(0, 600).unwrap();
+    assert!(bw > 100 && bh > 100 && brgba.len() == bw * bh * 4);
+
+    // ─── 2) Açılı Metin Filigranı (GİZLİ) & Üst/Alt Bilgi Yer Tutucuları ───
+    let wm_dst = dir.path().join("watermark_hf_out.pdf");
+    let wm_cfg = WatermarkHeaderConfig {
+        watermark_text: "GİZLİ".to_string(),
+        watermark_angle_deg: 45.0,
+        watermark_font_size: 60.0,
+        watermark_opacity: 0.25,
+        watermark_color_rgb: [0.82, 0.16, 0.18],
+        header_left: "AnvilPress Rapor".to_string(),
+        header_center: String::new(),
+        header_right: "Kod: 2026".to_string(),
+        footer_left: "Gizli Belge".to_string(),
+        footer_center: "Sayfa {{sayfa}} / {{toplam}}".to_string(),
+        footer_right: "P{{page}}-{{total}}".to_string(),
+        hf_font_size: 9.5,
+    };
+    let wm_pages = apply_watermark_and_headers(&base_src, &wm_dst, &wm_cfg).unwrap();
+    assert_eq!(wm_pages, 2);
+
+    let wm_doc = lopdf::Document::load(&wm_dst).unwrap();
+    let wp1 = wm_doc.extract_text(&[1]).unwrap_or_default();
+    let wp2 = wm_doc.extract_text(&[2]).unwrap_or_default();
+    assert!(
+        fold_turkish(&wp1).contains("gizli"),
+        "Sayfa 1 açılı filigran metni bulunamadı: {}",
+        wp1
+    );
+    assert!(
+        wp1.contains("Sayfa 1 / 2") && wp1.contains("P1-2"),
+        "Sayfa 1 alt bilgi yer tutucusu çözülemedi: {}",
+        wp1
+    );
+    assert!(
+        wp2.contains("Sayfa 2 / 2") && wp2.contains("P2-2"),
+        "Sayfa 2 alt bilgi yer tutucusu çözülemedi: {}",
+        wp2
+    );
+    assert!(wp1.contains("AnvilPress Rapor") && wp1.contains("Kod: 2026"));
+
+    // hayro ile sorunsuz render doğrula
+    let mut wws = PdfWorkspace::default();
+    wws.open_file(&wm_dst).unwrap();
+    let (ww, wh, wrgba) = wws.render_page_rgba(1, 600).unwrap();
+    assert!(ww > 100 && wh > 100 && wrgba.len() == ww * wh * 4);
+
+    // ─── 3) Meta Veri & Gizlilik Denetçisi (İncele, Düzenle, Tam Temizlik) ───
+    let meta_src = dir.path().join("meta_form.pdf");
+    create_sample_acroform_pdf(&meta_src).unwrap();
+    let raw_form = std::fs::read(&meta_src).unwrap();
+    let with_bm = write_pdf_bookmarks_to_slice(
+        &raw_form,
+        &[PdfBookmarkItem {
+            title: "Form Sayfası".to_string(),
+            page_index: 0,
+            level: 0,
+        }],
+    )
+    .unwrap();
+    let with_meta = update_or_scrub_pdf_metadata_in_slice(
+        &with_bm,
+        "Gizli Denetim Dosyası",
+        "Hukuk Birimi",
+        "Gizlilik Kontrolü",
+        "denetim, gizli, meta",
+        false,
+    )
+    .unwrap();
+    // Ayrıca sahte bir XMP /Metadata akışı ekleyip scrub_all=true ile silindiğini kanıtla
+    let mut xmp_doc = lopdf::Document::load_mem(&with_meta).unwrap();
+    let xmp_stream_id = xmp_doc.add_object(lopdf::Stream::new(
+        lopdf::dictionary! { "Type" => "Metadata", "Subtype" => "XML" },
+        b"<x:xmpmeta><dc:creator>GizliXmpYazar</dc:creator></x:xmpmeta>".to_vec(),
+    ));
+    let root_id = xmp_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    xmp_doc
+        .get_object_mut(root_id)
+        .unwrap()
+        .as_dict_mut()
+        .unwrap()
+        .set("Metadata", lopdf::Object::Reference(xmp_stream_id));
+    let mut with_xmp = Vec::new();
+    xmp_doc.save_to(&mut with_xmp).unwrap();
+    let xmp_path = dir.path().join("meta_xmp.pdf");
+    std::fs::write(&xmp_path, &with_xmp).unwrap();
+
+    let info_before = inspect_pdf_metadata(&xmp_path).unwrap();
+    assert_eq!(info_before.title, "Gizli Denetim Dosyası");
+    assert_eq!(info_before.author, "Hukuk Birimi");
+    assert_eq!(info_before.subject, "Gizlilik Kontrolü");
+    assert_eq!(info_before.keywords, "denetim, gizli, meta");
+    assert_eq!(info_before.producer, "AnvilPress");
+    assert_eq!(info_before.page_count, 1);
+    assert!(info_before.form_field_count >= 1);
+    assert_eq!(info_before.bookmark_count, 1);
+    assert!(info_before.file_size_bytes > 100);
+
+    let scrubbed = update_or_scrub_pdf_metadata_in_slice(&with_xmp, "", "", "", "", true).unwrap();
+    let info_after = inspect_pdf_metadata_from_slice(&scrubbed).unwrap();
+    assert!(info_after.title.is_empty());
+    assert!(info_after.author.is_empty());
+    assert!(info_after.subject.is_empty());
+    assert!(info_after.keywords.is_empty());
+    assert!(info_after.creator.is_empty());
+    assert!(info_after.producer.is_empty());
+
+    let scrubbed_doc = lopdf::Document::load_mem(&scrubbed).unwrap();
+    assert!(!scrubbed_doc.trailer.has(b"Info"));
+    let s_root = scrubbed_doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+    let s_cat = scrubbed_doc.get_object(s_root).unwrap().as_dict().unwrap();
+    assert!(
+        !s_cat.has(b"Metadata"),
+        "XMP /Metadata akışı scrub_all=true ile tamamen silinmeli!"
+    );
+
+    // ─── 4) PDF'ten Gömülü Görselleri Toplu Çıkar (DCTDecode JPG + FlateDecode PNG) ───
+    let img_src_1 = dir.path().join("sample_photo_1.png");
+    let img_src_2 = dir.path().join("sample_photo_2.png");
+    let mut r1 = image::RgbaImage::new(64, 48);
+    for (x, y, px) in r1.enumerate_pixels_mut() {
+        *px = image::Rgba([(x * 3) as u8, (y * 4) as u8, 180, 255]);
+    }
+    r1.save(&img_src_1).unwrap();
+    let mut r2 = image::RgbaImage::new(40, 40);
+    for px in r2.pixels_mut() {
+        *px = image::Rgba([30, 190, 90, 255]);
+    }
+    r2.save(&img_src_2).unwrap();
+
+    let imgs_pdf = dir.path().join("from_images.pdf");
+    export_images_to_pdf(&[img_src_1.clone(), img_src_2.clone()], &imgs_pdf).unwrap();
+
+    let img_meta = inspect_pdf_metadata(&imgs_pdf).unwrap();
+    assert_eq!(img_meta.image_count, 2, "2 gömülü görsel sayılmalı!");
+
+    let extract_dir = dir.path().join("extracted_imgs");
+    let extracted = extract_embedded_images(&imgs_pdf, &extract_dir).unwrap();
+    assert_eq!(extracted.len(), 2, "2 gömülü görsel çıkarılmalı!");
+    assert_eq!(extracted[0].width, 64);
+    assert_eq!(extracted[0].height, 48);
+    assert_eq!(extracted[0].format, "jpg");
+    assert_eq!(extracted[1].width, 40);
+    assert_eq!(extracted[1].height, 40);
+    for item in &extracted {
+        assert!(item.file_path.is_file(), "Çıkarılan görsel dosyası diskte olmalı");
+        let opened = image::open(&item.file_path).expect("Çıkarılan görsel geçerli okunabilir olmalı");
+        assert_eq!(opened.width(), item.width);
+        assert_eq!(opened.height(), item.height);
+    }
+
+    // FlateDecode + SMask şeffaf PNG gömülü görsel çıkarma doğrulaması
+    let mut png_ws = PdfWorkspace::default();
+    png_ws.open_bytes(create_sample_pdf(&["PNG Gömme Testi"]).unwrap(), None).unwrap();
+    let sig_png = rasterize_signature_png(&[vec![[0.1, 0.5], [0.9, 0.5]]], [20, 48, 138], 3.0).unwrap();
+    png_ws.add_image_overlay(0, [0.2, 0.2, 0.6, 0.4], &sig_png).unwrap();
+    let flate_dir = dir.path().join("extracted_flate");
+    let flate_imgs =
+        extract_embedded_images_from_slice(png_ws.bytes.as_ref().unwrap(), &flate_dir).unwrap();
+    assert_eq!(flate_imgs.len(), 1);
+    assert_eq!(flate_imgs[0].format, "png");
+    let decoded_png = image::open(&flate_imgs[0].file_path).unwrap();
+    assert_eq!(decoded_png.width(), flate_imgs[0].width);
+    assert_eq!(decoded_png.height(), flate_imgs[0].height);
+
+    // ─── 5) 5 Tema Başsız UI Render & Yasaklı Marka Dizgesi Kontrolü ───
+    let ui_ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ui_ctx, None);
+    app.ws.open_file(&bates_dst).unwrap();
+
+    let modal_variants = [
+        CommandModal::PageNumbers {
+            config: bates_cfg,
+            all_pages: true,
+            start_page_1: 1,
+            end_page_1: 2,
+        },
+        CommandModal::Watermark { config: wm_cfg },
+        CommandModal::DocProperties {
+            info: info_before.clone(),
+            title: info_before.title.clone(),
+            author: info_before.author.clone(),
+            subject: info_before.subject.clone(),
+            keywords: info_before.keywords.clone(),
+            page_w_mm: 210.0,
+            page_h_mm: 297.0,
+        },
+    ];
+
+    for &mode in ThemeMode::ALL {
+        app.settings.theme = mode;
+        for mv in &modal_variants {
+            app.command_modal = Some(mv.clone());
+            run_frame(&mut app, &ui_ctx, Vec2::new(1340.0, 820.0), Vec::new());
+        }
+    }
+    app.command_modal = None;
+
+    // Tüm UI kaynak dosyalarında yasaklı marka metni olmadığını doğrula
+    let src_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file_name in ["app.rs", "modals.rs", "theme.rs", "icons.rs", "quick_wheel.rs"] {
+        let content = std::fs::read_to_string(src_dir.join(file_name)).unwrap();
+        for forbidden in [
+            "Anvil Office Suite",
+            "MS Word",
+            "MS Excel",
+            "MS Office",
+            "Tugbay",
+        ] {
+            assert!(
+                !content.contains(forbidden),
+                "Yasaklı marka dizgesi {} dosyasında bulundu: {}",
+                file_name,
+                forbidden
+            );
+        }
     }
 }

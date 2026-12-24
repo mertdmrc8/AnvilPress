@@ -48,6 +48,7 @@ pub enum Icon {
     FormFill,
     Bookmark,
     Feedback,
+    ExtractImages,
 }
 
 fn fluent_glyph(icon: Icon) -> Option<&'static str> {
@@ -530,6 +531,21 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([p(-4.0, 5.6), p(0.4, 2.6)], st);
             painter.line_segment([p(0.0, -3.2), p(0.0, -0.4)], st);
             painter.circle_filled(p(0.0, 1.1), 0.85 * u, color);
+        }
+        Icon::ExtractImages => {
+            // Görsel çerçevesi + dışa çıkarma aşağı oku
+            painter.rect_stroke(
+                Rect::from_min_max(p(-5.8, -5.4), p(4.0, 2.2)),
+                CornerRadius::same(1),
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.circle_filled(p(-3.0, -2.8), 0.95 * u, color);
+            painter.line_segment([p(-5.0, 1.4), p(-1.5, -1.2)], st);
+            painter.line_segment([p(-1.5, -1.2), p(1.0, 0.8)], st);
+            painter.line_segment([p(3.2, -0.5), p(3.2, 5.4)], st);
+            painter.line_segment([p(0.8, 3.0), p(3.2, 5.4)], st);
+            painter.line_segment([p(5.6, 3.0), p(3.2, 5.4)], st);
         }
     }
     let _ = Vec2::ZERO;
