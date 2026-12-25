@@ -144,12 +144,30 @@ impl PressSettings {
         local_app_data_root().join("AnvilPress").join("settings.json")
     }
 
+    pub fn sanitize(&mut self) {
+        if self.quick_wheel_jpeg_quality == 0 {
+            self.quick_wheel_jpeg_quality = 90;
+        } else {
+            self.quick_wheel_jpeg_quality = self.quick_wheel_jpeg_quality.clamp(50, 100);
+        }
+        if self.quick_wheel_compress_preset > 2 {
+            self.quick_wheel_compress_preset = 1;
+        }
+        self.quick_wheel_subfolder_name =
+            crate::converter::sanitize_subfolder_name(&self.quick_wheel_subfolder_name);
+        self.recent_files.truncate(20);
+    }
+
+    pub fn from_json_str(raw: &str) -> Self {
+        let mut parsed = serde_json::from_str::<Self>(raw).unwrap_or_default();
+        parsed.sanitize();
+        parsed
+    }
+
     pub fn load() -> Self {
         let p = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&p) {
-            if let Ok(parsed) = serde_json::from_str::<Self>(&raw) {
-                return parsed;
-            }
+            return Self::from_json_str(&raw);
         }
         Self::default()
     }

@@ -433,9 +433,15 @@ pub fn parse_pdf_metadata_with_password(
         }
     } else {
         // Sahip (owner) parolasıyla kısıtlı ama kullanıcı parolasız PDF'leri de temizce kontrol et
-        if let Ok(mut doc) = Document::load_mem(raw_arc.as_slice()) {
+        if let Ok(Ok(mut doc)) = catch_unwind(AssertUnwindSafe(|| {
+            Document::load_mem(raw_arc.as_slice())
+        })) {
             if doc.is_encrypted() && doc.decrypt("").is_ok() {
+                if let Ok(enc_id) = doc.trailer.get(b"Encrypt").and_then(Object::as_reference) {
+                    doc.objects.remove(&enc_id);
+                }
                 doc.trailer.remove(b"Encrypt");
+                doc.encryption_state = None;
                 if let Ok(clean) = save_doc_to_bytes(&mut doc) {
                     let clean_arc = Arc::new(clean);
                     if let Ok(Ok(_)) = catch_unwind(AssertUnwindSafe(|| {
@@ -1349,14 +1355,24 @@ impl PdfWorkspace {
         norm_rect: [f32; 4],
         rgb: [f32; 3],
     ) -> Result<(), String> {
+        self.add_highlights_batch(page_idx, &[norm_rect], rgb)
+    }
+
+    /// Birden fazla vurgu kutusunu tek atomik Geri Al (Undo) adımıyla sayfaya ekler (v1.11.1).
+    pub fn add_highlights_batch(
+        &mut self,
+        page_idx: usize,
+        norm_rects: &[[f32; 4]],
+        rgb: [f32; 3],
+    ) -> Result<(), String> {
+        if norm_rects.is_empty() {
+            return Ok(());
+        }
         let mut doc = self.load_lopdf()?;
         let page_ids = ordered_page_ids(&doc)?;
         let pid = *page_ids
             .get(page_idx)
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
-        let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
-        let w = (pdf_box[2] - pdf_box[0]).max(4.0);
-        let h = (pdf_box[3] - pdf_box[1]).max(4.0);
 
         let gs_id = doc.add_object(dictionary! {
             "Type" => "ExtGState",
@@ -1373,17 +1389,24 @@ impl PdfWorkspace {
             Object::Reference(gs_id),
         )?;
 
-        let ops = vec![
-            Operation::new("q", vec![]),
-            Operation::new("gs", vec![Object::Name(gs_name.into_bytes())]),
-            Operation::new("rg", vec![rgb[0].into(), rgb[1].into(), rgb[2].into()]),
-            Operation::new(
+        let mut ops = Vec::with_capacity(norm_rects.len() * 2 + 4);
+        ops.push(Operation::new("q", vec![]));
+        ops.push(Operation::new("gs", vec![Object::Name(gs_name.into_bytes())]));
+        ops.push(Operation::new(
+            "rg",
+            vec![rgb[0].into(), rgb[1].into(), rgb[2].into()],
+        ));
+        for &norm_rect in norm_rects {
+            let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
+            let w = (pdf_box[2] - pdf_box[0]).max(4.0);
+            let h = (pdf_box[3] - pdf_box[1]).max(4.0);
+            ops.push(Operation::new(
                 "re",
                 vec![pdf_box[0].into(), pdf_box[1].into(), w.into(), h.into()],
-            ),
-            Operation::new("f", vec![]),
-            Operation::new("Q", vec![]),
-        ];
+            ));
+            ops.push(Operation::new("f", vec![]));
+        }
+        ops.push(Operation::new("Q", vec![]));
         append_page_operations(&mut doc, pid, ops)?;
 
         let out = save_doc_to_bytes(&mut doc)?;
@@ -4678,10 +4701,10 @@ fn pdf_box_to_norm_rect(page_box: [f32; 4], rot: i32, img_box: [f32; 4]) -> [f32
         (img_box[0], img_box[3]),
         (img_box[2], img_box[3]),
     ];
-    let mut nx0 = 1.0_f32;
-    let mut ny0 = 1.0_f32;
-    let mut nx1 = 0.0_f32;
-    let mut ny1 = 0.0_f32;
+    let mut nx0 = f32::INFINITY;
+    let mut ny0 = f32::INFINITY;
+    let mut nx1 = f32::NEG_INFINITY;
+    let mut ny1 = f32::NEG_INFINITY;
     for (px, py) in pts {
         let (nx, ny) = match rot {
             90 => ((py - page_box[1]) / ph, (px - page_box[0]) / pw),
@@ -7642,7 +7665,68 @@ fn fold_single_turkish_char(ch: char) -> char {
 
 /// Metin içerisindeki hassas veri aralıklarını (karakter indeksleri `[start, end)`) tespit eder:
 /// - 11 haneli Türk T.C. Kimlik Numaraları (`redact_tc`)
-/// - `TR` ile başlayan 26 karakterlik IBAN numaraları (boşluklu veya bitişik, `redact_iban`)
+/// 11 haneli T.C. Kimlik Numarası resmi sağlama (checksum) doğrulaması.
+/// Rastgele 11 haneli fatura/sipariş/barkod sayılarında yanlış pozitifleri engeller.
+pub fn is_valid_tc_kimlik(digits: &[char]) -> bool {
+    if digits.len() != 11 {
+        return false;
+    }
+    let mut d = [0i32; 11];
+    for (idx, &ch) in digits.iter().enumerate() {
+        let Some(v) = ch.to_digit(10) else {
+            return false;
+        };
+        d[idx] = v as i32;
+    }
+    if d[0] == 0 {
+        return false;
+    }
+    let odd_sum = d[0] + d[2] + d[4] + d[6] + d[8];
+    let even_sum = d[1] + d[3] + d[5] + d[7];
+    let d10 = (odd_sum * 7 - even_sum).rem_euclid(10);
+    if d10 != d[9] {
+        return false;
+    }
+    let total_first_10: i32 = d[..10].iter().sum();
+    (total_first_10 % 10) == d[10]
+}
+
+/// 26 karakterlik Türk IBAN (TR + 24 rakam) ISO-7064 mod-97 sağlama doğrulaması.
+pub fn is_valid_tr_iban(chars: &[char]) -> bool {
+    let mut compact = Vec::with_capacity(26);
+    for &c in chars {
+        if c == ' ' || c == '-' {
+            continue;
+        }
+        compact.push(c);
+    }
+    if compact.len() != 26 {
+        return false;
+    }
+    if !matches!(compact[0], 'T' | 't') || !matches!(compact[1], 'R' | 'r') {
+        return false;
+    }
+    if !compact[2..].iter().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    // ISO-7064 mod-97: [4..26] + "2927" (T=29, R=27) + [2..4] % 97 == 1
+    let mut rem: u32 = 0;
+    let feed_digit = |r: &mut u32, digit: u32| {
+        *r = (*r * 10 + digit) % 97;
+    };
+    for &ch in &compact[4..26] {
+        feed_digit(&mut rem, (ch as u8 - b'0') as u32);
+    }
+    for digit in [2u32, 9, 2, 7] {
+        feed_digit(&mut rem, digit);
+    }
+    for &ch in &compact[2..4] {
+        feed_digit(&mut rem, (ch as u8 - b'0') as u32);
+    }
+    rem == 1
+}
+
+/// - `TR` ile başlayan 26 karakterlik IBAN numaraları (boşluklu veya bitişik, mod-97 doğrulamalı, `redact_iban`)
 /// - Kullanıcının belirttiği özel hassas kelime/kalıplar (`sensitive_patterns`)
 fn find_sensitive_char_spans(
     chars: &[char],
@@ -7662,7 +7746,7 @@ fn find_sensitive_char_spans(
                     i += 1;
                 }
                 let len = i - start;
-                if len == 11 && chars[start] != '0' {
+                if len == 11 && is_valid_tc_kimlik(&chars[start..i]) {
                     spans.push((start, i));
                 }
             } else {
@@ -7693,7 +7777,7 @@ fn find_sensitive_char_spans(
                     }
                 }
                 let boundary_after = j >= n || !chars[j].is_ascii_alphanumeric();
-                if digits == 24 && boundary_after {
+                if digits == 24 && boundary_after && is_valid_tr_iban(&chars[i..j]) {
                     spans.push((i, j));
                     i = j;
                     continue;
@@ -11335,6 +11419,19 @@ impl PdfEncryptionAlg {
     }
 }
 
+/// Hassas parola dizgesinin bellek tamponunu derleyici tarafından kaldırılmayacak biçimde sıfırlar.
+pub fn zeroize_string(s: &mut String) {
+    // SAFETY: Sıfır baytı (0x00) geçerli ASCII/UTF-8'dir; hemen ardından `clear()` ve `shrink_to_fit()` çağrılır.
+    unsafe {
+        for b in s.as_bytes_mut() {
+            std::ptr::write_volatile(b, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    s.clear();
+    s.shrink_to_fit();
+}
+
 #[derive(Clone, Debug)]
 pub struct PdfSecurityConfig {
     pub user_password: String,
@@ -11344,6 +11441,13 @@ pub struct PdfSecurityConfig {
     pub allow_copy: bool,
     pub allow_modify: bool,
     pub allow_annotate: bool,
+}
+
+impl Drop for PdfSecurityConfig {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.user_password);
+        zeroize_string(&mut self.owner_password);
+    }
 }
 
 impl Default for PdfSecurityConfig {
@@ -11367,6 +11471,7 @@ pub struct PdfEncryptionInfo {
     pub version_code: i64,
     pub revision_code: i64,
     pub algorithm_label: String,
+    pub permissions_bits: Option<i32>,
 }
 
 fn fill_crypto_random_bytes(buf: &mut [u8]) -> Result<(), String> {
@@ -11420,13 +11525,28 @@ pub fn encrypt_pdf_bytes(raw: &[u8], cfg: &PdfSecurityConfig) -> Result<Vec<u8>,
     } else {
         cfg.owner_password.as_str()
     };
-    if user_pw.is_empty() && owner_pw.is_empty() {
-        return Err("En az bir açılış veya sahip parolası girmelisiniz.".to_string());
+    if user_pw.trim().is_empty() && owner_pw.trim().is_empty() {
+        return Err("En az bir açılış veya sahip parolası girmelisiniz (yalnızca boşluk olamaz).".to_string());
+    }
+    if (!user_pw.is_empty() && user_pw.trim().is_empty())
+        || (!owner_pw.is_empty() && owner_pw.trim().is_empty())
+    {
+        return Err("Parola yalnızca boşluk karakterlerinden oluşamaz.".to_string());
+    }
+    if cfg.algorithm == PdfEncryptionAlg::Aes128 && (!user_pw.is_ascii() || !owner_pw.is_ascii()) {
+        return Err(
+            "AES-128 (PDF 1.7) yalnızca ASCII karakterli parolaları destekler; Türkçe veya Unicode parola için AES-256 (PDF 2.0) seçin."
+                .to_string(),
+        );
     }
 
     let mut doc = load_lopdf_from_slice(raw)?;
     if doc.is_encrypted() {
+        if let Ok(enc_id) = doc.trailer.get(b"Encrypt").and_then(Object::as_reference) {
+            doc.objects.remove(&enc_id);
+        }
         doc.trailer.remove(b"Encrypt");
+        doc.encryption_state = None;
     }
 
     // PDF 1.6+/2.0 şifreleme için trailer /ID gereklidir
@@ -11537,15 +11657,16 @@ pub fn decrypt_pdf_bytes_with_password(raw: &[u8], password: &str) -> Result<Vec
     save_doc_to_bytes(&mut doc).map_err(PdfOpenError::Other)
 }
 
-/// PDF bayt diliminin şifreleme durumunu ve algoritma bilgilerini denetler.
+/// PDF bayt diliminin şifreleme durumunu ve algoritma/izin bilgilerini paniksiz denetler.
 pub fn inspect_pdf_encryption_from_slice(raw: &[u8]) -> PdfEncryptionInfo {
-    let Ok(doc) = Document::load_mem(raw) else {
+    let Ok(Ok(doc)) = catch_unwind(AssertUnwindSafe(|| Document::load_mem(raw))) else {
         return PdfEncryptionInfo {
             is_encrypted: false,
             requires_open_password: false,
             version_code: 0,
             revision_code: 0,
             algorithm_label: "Bilinmiyor".to_string(),
+            permissions_bits: None,
         };
     };
     if !doc.is_encrypted() {
@@ -11555,6 +11676,7 @@ pub fn inspect_pdf_encryption_from_slice(raw: &[u8]) -> PdfEncryptionInfo {
             version_code: 0,
             revision_code: 0,
             algorithm_label: "Şifresiz".to_string(),
+            permissions_bits: None,
         };
     }
 
@@ -11573,6 +11695,11 @@ pub fn inspect_pdf_encryption_from_slice(raw: &[u8]) -> PdfEncryptionInfo {
         .and_then(|d| d.get(b"R").ok())
         .and_then(|o| deref_obj(&doc, o).as_i64().ok())
         .unwrap_or(0);
+    let permissions_bits = enc_dict
+        .as_ref()
+        .and_then(|d| d.get(b"P").ok())
+        .and_then(|o| deref_obj(&doc, o).as_i64().ok())
+        .map(|v| v as i32);
 
     let algorithm_label = match version_code {
         5 => "AES-256".to_string(),
@@ -11595,6 +11722,7 @@ pub fn inspect_pdf_encryption_from_slice(raw: &[u8]) -> PdfEncryptionInfo {
         version_code,
         revision_code,
         algorithm_label,
+        permissions_bits,
     }
 }
 
@@ -11648,6 +11776,14 @@ pub fn extract_page_text_spans_from_slice(
             f32::NEG_INFINITY,
         ];
         for (ch, pbox) in raw_chars.into_iter().zip(char_boxes.into_iter()) {
+            // Kırpılmış (CropBox) görünür alanın tamamen dışındaki gizli karakterleri seçime katma
+            if pbox[2] <= page_box[0]
+                || pbox[0] >= page_box[2]
+                || pbox[3] <= page_box[1]
+                || pbox[1] >= page_box[3]
+            {
+                continue;
+            }
             let nr = pdf_box_to_norm_rect(page_box, rot, pbox);
             if !nr.iter().all(|v| v.is_finite()) {
                 continue;

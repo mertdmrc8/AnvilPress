@@ -34,7 +34,8 @@ use crate::pdf_engine::{
     scan_redaction_preview_matches, search_text_in_bytes_with_options, select_text_in_norm_rect,
     split_pdf_at_page_to_files, transform_page_image_from_slice,
     update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice,
-    CompressionPreset, ExtractedImageInfo, KvkkAuditReport, OutlineItem, PageImageInfo,
+    zeroize_string, CompressionPreset, ExtractedImageInfo, KvkkAuditReport, OutlineItem,
+    PageImageInfo,
     PageNumberConfig, PageTextSpan, PdfBookmarkItem, PdfDiffReport, PdfEncryptionAlg,
     PdfEncryptionInfo, PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfOpenError,
     PdfSecurityConfig, PdfWorkspace, RedactionPreviewMatch, RedactionRect, RedactionReport,
@@ -52,6 +53,7 @@ use crate::win_chrome;
 
 const MAX_PAGE_TEXTURES: usize = 16;
 const MAX_THUMB_TEXTURES: usize = 96;
+const MAX_TEXT_SPAN_PAGES: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolMode {
@@ -617,9 +619,16 @@ pub struct PasswordPromptState {
 impl PasswordPromptState {
     pub fn close_and_clear(&mut self) {
         self.open = false;
-        self.password_input.clear();
+        self.path = None;
+        zeroize_string(&mut self.password_input);
         self.show_password = false;
         self.error = None;
+    }
+}
+
+impl Drop for PasswordPromptState {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.password_input);
     }
 }
 
@@ -641,11 +650,19 @@ pub struct SecurityModalState {
 impl SecurityModalState {
     pub fn close_and_clear(&mut self) {
         self.open = false;
-        self.user_password.clear();
-        self.confirm_password.clear();
-        self.owner_password.clear();
+        zeroize_string(&mut self.user_password);
+        zeroize_string(&mut self.confirm_password);
+        zeroize_string(&mut self.owner_password);
         self.show_passwords = false;
         self.error = None;
+    }
+}
+
+impl Drop for SecurityModalState {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.user_password);
+        zeroize_string(&mut self.confirm_password);
+        zeroize_string(&mut self.owner_password);
     }
 }
 
@@ -829,9 +846,9 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                     WorkerReq::OpenFile {
                         gen_id,
                         path,
-                        password,
+                        mut password,
                     } => {
-                        if !path.is_file() {
+                        let out_resp = if !path.is_file() {
                             WorkerResp::Opened {
                                 gen_id,
                                 path: path.clone(),
@@ -874,7 +891,11 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                                     },
                                 },
                             }
+                        };
+                        if let Some(ref mut pw) = password {
+                            zeroize_string(pw);
                         }
+                        out_resp
                     }
                     WorkerReq::EncryptPdf {
                         bytes,
@@ -1692,10 +1713,14 @@ impl AnvilPressApp {
         self.clear_text_selection();
         let total = self.ws.page_count();
         self.grid_selected_pages.retain(|&p| p < total);
+        if self.grid_anchor_page.map(|a| a >= total).unwrap_or(false) {
+            self.grid_anchor_page = None;
+        }
         self.grid_dragging_page = None;
         if self.current_page >= total {
             self.current_page = total.saturating_sub(1);
         }
+        self.ws.selected_page = self.current_page;
         self.page_jump_buf = (self.current_page + 1).to_string();
         self.page_jump_synced_page = self.current_page;
     }
@@ -1789,13 +1814,24 @@ impl AnvilPressApp {
 
     /// Izgarada seçili sayfaları toplu döndürür.
     pub fn grid_bulk_rotate(&mut self, angle_deg: i32) -> Result<usize, String> {
+        let total = self.ws.page_count();
+        if total == 0 {
+            return Err("Açık bir PDF belgesi yok.".to_string());
+        }
         let targets: Vec<usize> = if self.grid_selected_pages.is_empty() {
-            vec![self.current_page]
+            vec![self.current_page.min(total - 1)]
         } else {
-            self.grid_selected_pages.iter().copied().collect()
+            self.grid_selected_pages
+                .iter()
+                .copied()
+                .filter(|&p| p < total)
+                .collect()
         };
+        if targets.is_empty() {
+            return Err("Döndürülecek geçerli sayfa seçin.".to_string());
+        }
         let count = targets.len();
-        self.ws.selected_page = self.current_page;
+        self.ws.selected_page = self.current_page.min(total - 1);
         self.ws.rotate_pages(&targets, angle_deg)?;
         self.clear_pending_redaction_state();
         self.invalidate_textures();
@@ -1808,16 +1844,27 @@ impl AnvilPressApp {
 
     /// Izgarada seçili sayfaları toplu siler (en az 1 sayfa kalmasını güvenceye alır).
     pub fn grid_bulk_delete(&mut self) -> Result<usize, String> {
+        let total = self.ws.page_count();
+        if total == 0 {
+            return Err("Açık bir PDF belgesi yok.".to_string());
+        }
         let targets: Vec<usize> = if self.grid_selected_pages.is_empty() {
-            vec![self.current_page]
+            vec![self.current_page.min(total - 1)]
         } else {
-            self.grid_selected_pages.iter().copied().collect()
+            self.grid_selected_pages
+                .iter()
+                .copied()
+                .filter(|&p| p < total)
+                .collect()
         };
-        if targets.len() >= self.ws.page_count() {
+        if targets.is_empty() {
+            return Err("Silinecek geçerli sayfa seçin.".to_string());
+        }
+        if targets.len() >= total {
             return Err("Belgedeki tüm sayfalar silinemez; en az 1 sayfa kalmalıdır.".to_string());
         }
         let count = targets.len();
-        self.ws.selected_page = self.current_page;
+        self.ws.selected_page = self.current_page.min(total - 1);
         self.ws.delete_pages(&targets)?;
         let new_max = self.ws.page_count().saturating_sub(1);
         self.current_page = self.current_page.min(new_max);
@@ -1834,7 +1881,8 @@ impl AnvilPressApp {
 
     /// Izgarada sürükle-bırak ile bir sayfayı yeni konumuna taşır.
     pub fn grid_reorder_page(&mut self, from_idx: usize, to_idx: usize) -> Result<(), String> {
-        if from_idx == to_idx {
+        let total = self.ws.page_count();
+        if from_idx >= total || to_idx >= total || from_idx == to_idx {
             return Ok(());
         }
         self.ws.selected_page = from_idx;
@@ -1844,6 +1892,8 @@ impl AnvilPressApp {
         self.grid_anchor_page = Some(to_idx);
         self.current_page = to_idx;
         self.ws.selected_page = to_idx;
+        self.page_jump_buf = (to_idx + 1).to_string();
+        self.page_jump_synced_page = to_idx;
         self.clear_pending_redaction_state();
         self.invalidate_textures();
         self.status_msg = Some((
@@ -2402,6 +2452,9 @@ impl AnvilPressApp {
             return;
         }
         let target = page_idx.min(total - 1);
+        if self.text_sel_page != Some(target) {
+            self.clear_text_selection();
+        }
         self.current_page = target;
         self.ws.selected_page = target;
         self.page_jump_buf = (target + 1).to_string();
@@ -2716,6 +2769,8 @@ impl AnvilPressApp {
 
     pub fn request_open_pdf_async_now(&mut self, path: PathBuf) {
         self.io_generation = self.io_generation.wrapping_add(1);
+        self.password_prompt.close_and_clear();
+        self.security_modal.close_and_clear();
         let name = path
             .file_name()
             .and_then(|s| s.to_str())
@@ -2989,6 +3044,7 @@ impl AnvilPressApp {
                             ));
                         }
                         Err(e) => {
+                            self.password_prompt.close_and_clear();
                             self.status_msg = Some((e, true));
                         }
                     }
@@ -3004,11 +3060,14 @@ impl AnvilPressApp {
                     self.busy_label = None;
                     self.password_prompt.open = true;
                     self.password_prompt.path = Some(path);
-                    self.password_prompt.error = if wrong_password {
-                        Some("Girilen parola yanlış. Lütfen tekrar deneyin.".to_string())
+                    if wrong_password {
+                        zeroize_string(&mut self.password_prompt.password_input);
+                        self.password_prompt.show_password = false;
+                        self.password_prompt.error =
+                            Some("Girilen parola yanlış. Lütfen tekrar deneyin.".to_string());
                     } else {
-                        None
-                    };
+                        self.password_prompt.error = None;
+                    }
                 }
                 WorkerResp::EncryptedSaved {
                     target,
@@ -3045,6 +3104,19 @@ impl AnvilPressApp {
                     self.in_flight_text_spans.remove(&(rev, page_idx));
                     if rev == self.ws.revision {
                         self.page_text_spans_cache.insert((rev, page_idx), spans);
+                        while self.page_text_spans_cache.len() > MAX_TEXT_SPAN_PAGES {
+                            let cur = self.current_page;
+                            if let Some(&farthest_key) = self
+                                .page_text_spans_cache
+                                .keys()
+                                .filter(|&&(_, p)| p != page_idx)
+                                .max_by_key(|&&(_, p)| p.abs_diff(cur))
+                            {
+                                self.page_text_spans_cache.remove(&farthest_key);
+                            } else {
+                                break;
+                            }
+                        }
                     }
                 }
                 WorkerResp::Merged {
@@ -3072,6 +3144,8 @@ impl AnvilPressApp {
                                 Ok(()) => {
                                     if !was_open {
                                         self.current_page = 0;
+                                        self.password_prompt.close_and_clear();
+                                        self.security_modal.close_and_clear();
                                     }
                                     self.clear_pending_overlays();
                                     self.clear_pending_redaction_state();
@@ -3729,6 +3803,7 @@ impl AnvilPressApp {
                     self.zoom_fit_width = false;
                 }
                 self.zoom_scale = (self.zoom_scale + wheel_steps as f32 * 0.10).clamp(0.25, 3.0);
+                self.clear_text_selection();
             }
         }
 
@@ -3813,13 +3888,16 @@ impl AnvilPressApp {
             if ctx.input(|i| i.key_pressed(Key::Num0)) {
                 self.zoom_fit = true;
                 self.zoom_fit_width = false;
+                self.clear_text_selection();
             } else if ctx.input(|i| i.key_pressed(Key::Num1)) {
                 self.zoom_fit = false;
                 self.zoom_fit_width = false;
                 self.zoom_scale = 1.0;
+                self.clear_text_selection();
             } else if ctx.input(|i| i.key_pressed(Key::Num2)) {
                 self.zoom_fit = false;
                 self.zoom_fit_width = true;
+                self.clear_text_selection();
             } else if ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) {
                 if self.zoom_fit || self.zoom_fit_width {
                     self.zoom_scale = self.last_effective_scale;
@@ -3827,6 +3905,7 @@ impl AnvilPressApp {
                     self.zoom_fit_width = false;
                 }
                 self.zoom_scale = (self.zoom_scale + 0.10).clamp(0.25, 3.0);
+                self.clear_text_selection();
             } else if ctx.input(|i| i.key_pressed(Key::Minus)) {
                 if self.zoom_fit || self.zoom_fit_width {
                     self.zoom_scale = self.last_effective_scale;
@@ -3834,6 +3913,7 @@ impl AnvilPressApp {
                     self.zoom_fit_width = false;
                 }
                 self.zoom_scale = (self.zoom_scale - 0.10).clamp(0.25, 3.0);
+                self.clear_text_selection();
             }
         }
 
@@ -4779,6 +4859,7 @@ impl AnvilPressApp {
                                         self.zoom_fit_width = false;
                                     }
                                     self.zoom_scale = (self.zoom_scale - 0.15).clamp(0.25, 3.0);
+                                    self.clear_text_selection();
                                 }
                                 let zoom_lbl = if self.zoom_fit {
                                     format!("Sayfa ({:.0}%)", self.last_effective_scale * 100.0)
@@ -4797,6 +4878,7 @@ impl AnvilPressApp {
                                         {
                                             self.zoom_fit = true;
                                             self.zoom_fit_width = false;
+                                            self.clear_text_selection();
                                         }
                                         if ui
                                             .selectable_label(
@@ -4807,6 +4889,7 @@ impl AnvilPressApp {
                                         {
                                             self.zoom_fit = false;
                                             self.zoom_fit_width = true;
+                                            self.clear_text_selection();
                                         }
                                         ui.separator();
                                         for pct in [50, 75, 100, 125, 150, 200, 300] {
@@ -4823,6 +4906,7 @@ impl AnvilPressApp {
                                                 self.zoom_fit = false;
                                                 self.zoom_fit_width = false;
                                                 self.zoom_scale = s;
+                                                self.clear_text_selection();
                                             }
                                         }
                                     });
@@ -4839,6 +4923,7 @@ impl AnvilPressApp {
                                         self.zoom_fit_width = false;
                                     }
                                     self.zoom_scale = (self.zoom_scale + 0.15).clamp(0.25, 3.0);
+                                    self.clear_text_selection();
                                 }
                             });
                         });
@@ -6817,6 +6902,8 @@ impl AnvilPressApp {
                         }
                         if fluent_secondary_btn(ui, pal, "Boş PDF Oluştur", 122.0).clicked() {
                             if let Ok(b) = create_sample_pdf(&[""]) {
+                                self.password_prompt.close_and_clear();
+                                self.security_modal.close_and_clear();
                                 let _ = self.ws.open_bytes(b, None);
                                 self.current_page = 0;
                                 self.invalidate_textures();
@@ -7808,21 +7895,22 @@ impl AnvilPressApp {
                                         && !self.text_sel_result.highlight_rects.is_empty()
                                     {
                                         let first_hr = self.text_sel_result.highlight_rects[0];
-                                        let anchor_x = (page_r.min.x
-                                            + ((first_hr[0] + first_hr[2]) * 0.5) * page_r.width()
-                                            - 138.0)
-                                            .clamp(
-                                                viewport_clip.min.x + 8.0,
-                                                (viewport_clip.max.x - 290.0)
-                                                    .max(viewport_clip.min.x + 8.0),
-                                            );
-                                        let anchor_y = (page_r.min.y + first_hr[1] * page_r.height()
-                                            - 40.0)
-                                            .clamp(
-                                                viewport_clip.min.y + 8.0,
-                                                (viewport_clip.max.y - 42.0)
-                                                    .max(viewport_clip.min.y + 8.0),
-                                            );
+                                        let sel_r = Rect::from_min_max(
+                                            Pos2::new(
+                                                page_r.min.x + first_hr[0] * page_r.width(),
+                                                page_r.min.y + first_hr[1] * page_r.height(),
+                                            ),
+                                            Pos2::new(
+                                                page_r.min.x + first_hr[2] * page_r.width(),
+                                                page_r.min.y + first_hr[3] * page_r.height(),
+                                            ),
+                                        );
+                                        if let Some(pill_pos) = compute_text_pill_pos(
+                                            viewport_clip,
+                                            ctx.screen_rect(),
+                                            sel_r,
+                                            Vec2::new(290.0, 34.0),
+                                        ) {
                                         let mut pill_copy = false;
                                         let mut pill_hl = false;
                                         let mut pill_redact = false;
@@ -7830,7 +7918,7 @@ impl AnvilPressApp {
 
                                         egui::Area::new(Id::new(("ap_text_sel_pill", idx)))
                                             .order(egui::Order::Foreground)
-                                            .fixed_pos(Pos2::new(anchor_x, anchor_y))
+                                            .fixed_pos(pill_pos)
                                             .show(ctx, |ui| {
                                                 Frame::new()
                                                     .fill(pal.card_bg)
@@ -7895,27 +7983,23 @@ impl AnvilPressApp {
                                         } else if pill_hl {
                                             let rects =
                                                 self.text_sel_result.highlight_rects.clone();
-                                            let mut ok_any = false;
-                                            let mut err_last = None;
-                                            for r in rects {
-                                                match self.ws.add_highlight(
-                                                    idx,
-                                                    r,
-                                                    self.highlight_color,
-                                                ) {
-                                                    Ok(()) => ok_any = true,
-                                                    Err(e) => err_last = Some(e),
-                                                }
-                                            }
+                                            let res = self.ws.add_highlights_batch(
+                                                idx,
+                                                &rects,
+                                                self.highlight_color,
+                                            );
                                             self.clear_text_selection();
-                                            if ok_any {
-                                                self.invalidate_textures();
-                                                self.status_msg = Some((
-                                                    "Seçili metin vurgulandı.".into(),
-                                                    false,
-                                                ));
-                                            } else if let Some(e) = err_last {
-                                                self.status_msg = Some((e, true));
+                                            match res {
+                                                Ok(()) => {
+                                                    self.invalidate_textures();
+                                                    self.status_msg = Some((
+                                                        "Seçili metin vurgulandı.".into(),
+                                                        false,
+                                                    ));
+                                                }
+                                                Err(e) => {
+                                                    self.status_msg = Some((e, true));
+                                                }
                                             }
                                         } else if pill_redact {
                                             let rects =
@@ -7935,6 +8019,7 @@ impl AnvilPressApp {
                                             ));
                                         } else if pill_dismiss {
                                             self.clear_text_selection();
+                                        }
                                         }
                                     }
                                 }
@@ -7958,11 +8043,13 @@ impl AnvilPressApp {
                                     if ui.button("Sayfaya Sığdır (Ctrl+0)").clicked() {
                                         self.zoom_fit = true;
                                         self.zoom_fit_width = false;
+                                        self.clear_text_selection();
                                         ui.close_menu();
                                     }
                                     if ui.button("Genişliğe Sığdır (Ctrl+2)").clicked() {
                                         self.zoom_fit = false;
                                         self.zoom_fit_width = true;
+                                        self.clear_text_selection();
                                         ui.close_menu();
                                     }
                                     ui.separator();
@@ -9214,6 +9301,44 @@ fn tool_row_btn(
     };
     let resp = resp.on_hover_text(tip_text);
     enabled && resp.clicked()
+}
+
+/// Kayan Metin Seçimi Mini Eylem Kapsülü konumunu hesaplar:
+/// - Seçim kutusu görünür alandan tamamen dışarı kaydıysa `None` döner.
+/// - Aksi halde hem `viewport_clip` hem `screen_rect` sınırları içine (4 kenar + dar ekranlar) güvenle kıstırır.
+pub fn compute_text_pill_pos(
+    viewport_clip: Rect,
+    screen_rect: Rect,
+    sel_rect: Rect,
+    pill_size: Vec2,
+) -> Option<Pos2> {
+    if !viewport_clip.intersects(sel_rect) {
+        return None;
+    }
+    let pad = 8.0_f32;
+    let bounds = viewport_clip.intersect(screen_rect);
+    let active_bounds = if bounds.width() >= pill_size.x + pad * 2.0
+        && bounds.height() >= pill_size.y + pad * 2.0
+    {
+        bounds
+    } else {
+        screen_rect
+    };
+    let min_x = active_bounds.min.x + pad;
+    let max_x = (active_bounds.max.x - pill_size.x - pad).max(min_x);
+    let min_y = active_bounds.min.y + pad;
+    let max_y = (active_bounds.max.y - pill_size.y - pad).max(min_y);
+
+    let desired_x = sel_rect.center().x - pill_size.x * 0.5;
+    let desired_y = if sel_rect.min.y - pill_size.y - 6.0 >= min_y {
+        sel_rect.min.y - pill_size.y - 6.0
+    } else {
+        sel_rect.max.y + 6.0
+    };
+    Some(Pos2::new(
+        desired_x.clamp(min_x, max_x),
+        desired_y.clamp(min_y, max_y),
+    ))
 }
 
 fn read_rss_mb() -> f64 {

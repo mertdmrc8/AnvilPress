@@ -15,8 +15,8 @@ use crate::pdf_engine::{
     default_stamps_dir, downscale_for_gpu_preview, format_local_timestamp_tr,
     format_page_or_bates_label, format_signed_timestamp_label, load_image_from_memory_safe,
     load_stamp_png_bytes, parse_page_range, parse_page_range_ordered, remove_stamp_from_library,
-    render_stamp_png, CompressionPreset, FormFieldKind, PdfBookmarkItem, PdfEncryptionAlg,
-    PdfSecurityConfig, StampAnchor, StampEntryKind, StampPlacement,
+    render_stamp_png, zeroize_string, CompressionPreset, FormFieldKind, PdfBookmarkItem,
+    PdfEncryptionAlg, PdfSecurityConfig, StampAnchor, StampEntryKind, StampPlacement,
 };
 use crate::print::PrintRangeMode;
 use crate::theme::{
@@ -4453,7 +4453,8 @@ fn draw_password_prompt_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal:
 
     if submit && !app.password_prompt.password_input.is_empty() {
         if let Some(path) = app.password_prompt.path.clone() {
-            let pw = app.password_prompt.password_input.clone();
+            let pw = std::mem::take(&mut app.password_prompt.password_input);
+            app.password_prompt.show_password = false;
             app.request_open_pdf_with_password_async(path, pw);
         }
     }
@@ -4639,15 +4640,27 @@ fn draw_security_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
         });
 
     if do_save_encrypted {
-        let u_pw = app.security_modal.user_password.clone();
-        let c_pw = app.security_modal.confirm_password.clone();
-        let o_pw = app.security_modal.owner_password.clone();
-        if u_pw.is_empty() && o_pw.is_empty() {
+        let mut u_pw = app.security_modal.user_password.clone();
+        let mut c_pw = app.security_modal.confirm_password.clone();
+        let mut o_pw = app.security_modal.owner_password.clone();
+        if u_pw.trim().is_empty() && o_pw.trim().is_empty() {
             app.security_modal.error =
-                Some("En az bir açılış veya sahip parolası girmelisiniz.".to_string());
+                Some("En az bir açılış veya sahip parolası girmelisiniz (yalnızca boşluk olamaz).".to_string());
+        } else if (!u_pw.is_empty() && u_pw.trim().is_empty())
+            || (!o_pw.is_empty() && o_pw.trim().is_empty())
+        {
+            app.security_modal.error =
+                Some("Parola yalnızca boşluk karakterlerinden oluşamaz.".to_string());
         } else if !u_pw.is_empty() && u_pw != c_pw {
             app.security_modal.error =
                 Some("Açılış parolaları eşleşmiyor. Lütfen kontrol edin.".to_string());
+        } else if app.security_modal.algorithm == PdfEncryptionAlg::Aes128
+            && (!u_pw.is_ascii() || !o_pw.is_ascii())
+        {
+            app.security_modal.error = Some(
+                "AES-128 (PDF 1.7) yalnızca ASCII karakterli parolaları destekler; Türkçe parola için AES-256 (PDF 2.0) seçin."
+                    .to_string(),
+            );
         } else {
             app.security_modal.error = None;
             let base_stem = app
@@ -4666,8 +4679,8 @@ fn draw_security_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
             }
             if let Some(target) = dlg.save_file() {
                 let cfg = PdfSecurityConfig {
-                    user_password: u_pw,
-                    owner_password: o_pw,
+                    user_password: std::mem::take(&mut u_pw),
+                    owner_password: std::mem::take(&mut o_pw),
                     algorithm: app.security_modal.algorithm,
                     allow_print: app.security_modal.allow_print,
                     allow_copy: app.security_modal.allow_copy,
@@ -4677,6 +4690,9 @@ fn draw_security_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
                 app.request_encrypt_pdf_async(cfg, target);
             }
         }
+        zeroize_string(&mut u_pw);
+        zeroize_string(&mut c_pw);
+        zeroize_string(&mut o_pw);
     }
 
     if !open || close_now {

@@ -1206,7 +1206,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
 
     // ─── 1) Hassas Veri Kalıcı Karartma (True Redaction) ───
     let raw_sensitive = create_sample_pdf(&[
-        "Sozlesme No: 42\nTC Kimlik: 12345678901\nIBAN: TR330006100519786457841326\nGizli Musteri: ACME-SECRET-99\nAcik Bilgi: Herkese Acik",
+        "Sozlesme No: 42\nTC Kimlik: 10000000146\nIBAN: TR330006100519786457841326\nGizli Musteri: ACME-SECRET-99\nAcik Bilgi: Herkese Acik",
         "Kutudaki Gizli Satir\nAlt Satir Korunmali",
     ])
     .unwrap();
@@ -1248,7 +1248,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
     let extracted_p2 = redacted_doc.extract_text(&[2]).unwrap_or_default();
     let extracted_all = format!("{}\n{}", extracted_p1, extracted_p2);
     assert!(
-        !extracted_all.contains("12345678901"),
+        !extracted_all.contains("10000000146"),
         "TC Kimlik kalıcı olarak silinmedi: {}",
         extracted_all
     );
@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.11.0");
+    assert_eq!(sys.app_version, "1.11.1");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.11.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.11.1"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -2648,7 +2648,7 @@ fn test_v191_round5_redaction_acroform_ap_search_encoding_and_spread() {
             ),
             Operation::new(
                 "Tj",
-                vec![Object::string_literal(b"TC: 12345678901 gizli".to_vec())],
+                vec![Object::string_literal(b"TC: 10000000146 gizli".to_vec())],
             ),
             Operation::new(
                 "Tm",
@@ -2705,7 +2705,7 @@ fn test_v191_round5_redaction_acroform_ap_search_encoding_and_spread() {
         assert_eq!(report.rects_drawn, 2);
 
         let after_txt = extract_single_page_text_from_slice(&redacted, 0).unwrap();
-        assert!(!after_txt.contains("12345678901"));
+        assert!(!after_txt.contains("10000000146"));
         assert!(!after_txt.contains("TR330006100519786457841326"));
 
         // Siyah kutuların yüksekliği 72pt (6×) değil ~12-16pt civarında olmalı!
@@ -3732,9 +3732,9 @@ fn round7_audit_18_fixes_regression() {
                 Operation::new("BT", vec![]),
                 Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 12.0_f32.into()]),
                 Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 700.into()]),
-                // Bölünmüş TC Kimlik (2 ayrı Tj operatörü)
+                // Bölünmüş TC Kimlik (2 ayrı Tj operatörü — geçerli checksum: 12345678950)
                 Operation::new("Tj", vec![Object::string_literal("TC: 12345")]),
-                Operation::new("Tj", vec![Object::string_literal("678901")]),
+                Operation::new("Tj", vec![Object::string_literal("678950")]),
                 // Tc/Tw ile geniş aralıklı manuel karartma metni
                 Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), 50.into(), 600.into()]),
                 Operation::new("Tc", vec![15.0_f32.into()]),
@@ -3820,7 +3820,7 @@ fn round7_audit_18_fixes_regression() {
 
         let out_str = String::from_utf8_lossy(&out);
         assert!(
-            !out_str.contains("12345") && !out_str.contains("678901"),
+            !out_str.contains("12345") && !out_str.contains("678950"),
             "Çapraz-op bölünmüş TC Kimlik tamamen silinmeli!"
         );
         assert!(
@@ -4292,7 +4292,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
     use crate::icons::{paint_icon, Icon};
     use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.1");
 
     // 1) Obsidian Bento (Dark) kesin renk belirteçleri
     let dark = PressPalette::for_mode(ThemeMode::Dark);
@@ -5051,7 +5051,7 @@ fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
     };
 
     let sample_text = concat!(
-        "TC: 12345678901\n",
+        "TC: 10000000146\n",
         "IBAN: TR330006100519786457841326\n",
         "Eposta: ali.veli@ornek.com.tr\n",
         "Tel: 0532 123 45 67\n",
@@ -5113,7 +5113,7 @@ fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
 
     let after_txt = extract_all_pages_text_from_slice(&redacted_bytes, 1).unwrap();
     let p0 = &after_txt[0];
-    assert!(!p0.contains("12345678901"), "Onaylı TC Kimlik kalıcı silinmeli: {}", p0);
+    assert!(!p0.contains("10000000146"), "Onaylı TC Kimlik kalıcı silinmeli: {}", p0);
     assert!(
         !p0.contains("TR330006100519786457841326"),
         "Onaylı IBAN kalıcı silinmeli: {}",
@@ -5130,7 +5130,7 @@ fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
     // KVKK Denetim Raporu (.txt ve .json) ham kişisel veri SIZDIRMAMALI!
     let txt_report = build_kvkk_audit_report_txt(&audit);
     assert!(txt_report.contains("ANVILPRESS KVKK KALICI KARARTMA DENETİM RAPORU"));
-    assert!(!txt_report.contains("12345678901"), "TXT raporu ham TC sızdırmamalı!");
+    assert!(!txt_report.contains("10000000146"), "TXT raporu ham TC sızdırmamalı!");
     assert!(
         !txt_report.contains("TR330006100519786457841326"),
         "TXT raporu ham IBAN sızdırmamalı!"
@@ -5140,7 +5140,7 @@ fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
     let parsed_json: serde_json::Value = serde_json::from_str(&json_report).unwrap();
     assert_eq!(parsed_json["source_file"], "kvkk_ornek.pdf");
     assert_eq!(parsed_json["total_excluded"], 1);
-    assert!(!json_report.contains("12345678901"), "JSON raporu ham TC sızdırmamalı!");
+    assert!(!json_report.contains("10000000146"), "JSON raporu ham TC sızdırmamalı!");
 
     // Başsız UI: Canlı önizleme eşleşmeleri + güncellenmiş Redaction Modal Dark & Light temada paniksiz çizilmeli
     let ctx = egui::Context::default();
@@ -5155,4 +5155,405 @@ fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
         app.set_theme(&ctx, mode);
         run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
     }
+}
+
+/// Round-9 (v1.11.1) — Adversarial Stability Audit Regresyon Testi:
+/// 1) Şifreleme: boşluk-only parola reddi, Türkçe Unicode parola (AES-256/128), /P izin bitmask doğruluğu,
+///    kilidi açılmış PDF'i yeniden şifreleme, bozuk/kesilmiş şifreli PDF çökme koruması, yeni dosya açılışında parola temizliği
+/// 2) Grid Organizer: 1 sayfalık PDF silme engeli, sınır-dışı reorder güvenliği, stale anchor sonrası Shift+Click, Undo/Redo
+/// 3) Metin Seçimi & Mini Kapsül: 90°/180°/270° döndürülmüş + kırpılmış sayfa, sıfır-alan sürükleme,
+///    4 kenar + dar ekran kapsül kıstırma & ekran dışı gizleme, atomik çok satırlı Vurgula Undo/Redo, sayfa değişiminde temizlik
+/// 4) Quick Wheel: bozuk/kötü niyetli settings.json sanitizasyonu, dosya adı çakışma koruması (üzerine yazmama), toplu alt-klasör dönüşüm
+/// 5) KVKK Karartma: TC Kimlik sağlama (rastgele 11 hane reddi), TR IBAN mod-97 (geçersiz TR IBAN reddi),
+///    tüm onayları kaldırma, 90° döndürülmüş sayfada canlı önizleme + karartma + Undo/Redo, ham veri sızıntısı = 0
+#[test]
+fn test_round9_adversarial_stability_audit_regression() {
+    use crate::app::{compute_text_pill_pos, ViewLayout};
+    use crate::converter::{
+        execute_batch_quick_convert_with_options, execute_quick_convert_with_options,
+        sanitize_subfolder_name, QuickConvertOptions, QuickTargetKind,
+    };
+    use crate::pdf_engine::{
+        apply_true_redaction_selected_matches, build_kvkk_audit_report_json,
+        build_kvkk_audit_report_txt, decrypt_pdf_bytes_with_password, encrypt_pdf_bytes,
+        extract_all_pages_text_from_slice, extract_page_text_spans_from_slice,
+        inspect_pdf_encryption_from_slice, is_valid_tc_kimlik, is_valid_tr_iban,
+        parse_pdf_metadata_with_password, scan_redaction_preview_matches,
+        select_text_in_norm_rect, zeroize_string, CompressionPreset, PdfEncryptionAlg,
+        PdfSecurityConfig, SensitiveMatchKind,
+    };
+    use crate::settings::PressSettings;
+
+    // ─── 1) PDF Şifreleme & İzinler ───
+    let base_pdf = create_sample_pdf(&["AnvilPress R9 Güvenlik Testi", "Sayfa 2"]).unwrap();
+    // Yalnızca boşluktan oluşan parola (hem birlikte hem tek başına) reddedilmeli
+    let ws_cfg = PdfSecurityConfig {
+        user_password: "   \t  ".to_string(),
+        owner_password: "  ".to_string(),
+        ..Default::default()
+    };
+    assert!(encrypt_pdf_bytes(&base_pdf, &ws_cfg).is_err());
+    let ws_user_cfg = PdfSecurityConfig {
+        user_password: "   ".to_string(),
+        owner_password: "GecerliSahip1!".to_string(),
+        ..Default::default()
+    };
+    assert!(encrypt_pdf_bytes(&base_pdf, &ws_user_cfg).is_err());
+
+    // zeroize_string parola tamponunu sıfırlayıp serbest bırakmalı
+    let mut secret = String::from("CokGizliParola2026!");
+    zeroize_string(&mut secret);
+    assert!(secret.is_empty() && secret.capacity() == 0);
+
+    // AES-128 Türkçe/Unicode parolayı (PDF 1.7 kilitlenme riskine karşı) güvenli hata ile reddetmeli
+    let aes128_unicode_cfg = PdfSecurityConfig {
+        user_password: "ŞifreĞüİı2026!".to_string(),
+        owner_password: "SahipÇağrı2026!".to_string(),
+        algorithm: PdfEncryptionAlg::Aes128,
+        allow_print: true,
+        allow_copy: false,
+        allow_modify: false,
+        allow_annotate: true,
+    };
+    assert!(
+        encrypt_pdf_bytes(&base_pdf, &aes128_unicode_cfg).is_err(),
+        "AES-128 (PDF 1.7) non-ASCII Türkçe parolada kilitlenmeyi önlemek için açık hata dönmeli"
+    );
+
+    // AES-256 tam Türkçe Unicode parola + AES-128 ASCII parola: /P izin bitmask doğruluğu + yeniden şifreleme + bozuk PDF koruması
+    for (alg, u_pw, o_pw) in [
+        (PdfEncryptionAlg::Aes256, "ŞifreĞüİı2026!", "SahipÇağrı2026!"),
+        (PdfEncryptionAlg::Aes128, "AsciiPass2026!", "OwnerPass2026!"),
+    ] {
+        let cfg = PdfSecurityConfig {
+            user_password: u_pw.to_string(),
+            owner_password: o_pw.to_string(),
+            algorithm: alg,
+            allow_print: true,
+            allow_copy: false,
+            allow_modify: false,
+            allow_annotate: true,
+        };
+        let enc = encrypt_pdf_bytes(&base_pdf, &cfg)
+            .unwrap_or_else(|e| panic!("{:?} şifreleme başarısız: {}", alg, e));
+        let info = inspect_pdf_encryption_from_slice(&enc);
+        assert!(info.is_encrypted);
+        let p_bits = info.permissions_bits.expect("/P izin bitmask'i okunabilmeli");
+        // PDF ISO 32000: bit 3 (0x0004) Print, bit 5 (0x0010) Copy, bit 4 (0x0008) Modify, bit 6 (0x0020) Annotate
+        assert_ne!(p_bits & 0x0004, 0, "{:?} yazdırma izni aktif olmalı", alg);
+        assert_eq!(p_bits & 0x0010, 0, "{:?} kopyalama izni kapalı olmalı", alg);
+        assert_eq!(p_bits & 0x0008, 0, "{:?} değiştirme izni kapalı olmalı", alg);
+        assert_ne!(p_bits & 0x0020, 0, "{:?} not ekleme izni aktif olmalı", alg);
+
+        // Kilidi aç ve yeniden farklı parolayla şifrele (re-encrypt roundtrip)
+        let (unlocked_arc, sizes) =
+            parse_pdf_metadata_with_password(enc.clone(), Some(u_pw))
+                .unwrap_or_else(|e| panic!("{:?} parolayla açılamadı: {:?}", alg, e));
+        assert_eq!(sizes.len(), 2);
+        let re_cfg = PdfSecurityConfig {
+            user_password: "YeniParola99!".to_string(),
+            owner_password: String::new(),
+            algorithm: alg,
+            allow_print: false,
+            allow_copy: true,
+            allow_modify: true,
+            allow_annotate: false,
+        };
+        let re_enc = encrypt_pdf_bytes(unlocked_arc.as_slice(), &re_cfg).unwrap();
+        let re_info = inspect_pdf_encryption_from_slice(&re_enc);
+        let rp = re_info.permissions_bits.unwrap();
+        assert_eq!(rp & 0x0004, 0);
+        assert_ne!(rp & 0x0010, 0);
+        assert_ne!(rp & 0x0008, 0);
+        assert_eq!(rp & 0x0020, 0);
+        assert!(parse_pdf_metadata_with_password(re_enc.clone(), Some("YeniParola99!")).is_ok());
+        assert!(decrypt_pdf_bytes_with_password(&re_enc, "YeniParola99!").is_ok());
+
+        // Bozuk/kesilmiş şifreli PDF çökme koruması (paniksiz hata)
+        let truncated = enc[..enc.len() / 2].to_vec();
+        let _ = inspect_pdf_encryption_from_slice(&truncated);
+        assert!(parse_pdf_metadata_with_password(truncated.clone(), Some(u_pw)).is_err());
+        assert!(decrypt_pdf_bytes_with_password(&truncated, u_pw).is_err());
+    }
+
+    // Yeni dosya açılış isteği eski parola tamponlarını anında temizlemeli
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.password_prompt.open = true;
+    app.password_prompt.password_input = "EskiGizli!".to_string();
+    app.password_prompt.show_password = true;
+    app.security_modal.open = true;
+    app.security_modal.user_password = "EskiUser!".to_string();
+    app.request_open_pdf_async_now(PathBuf::from("olmayan_r9_dosya.pdf"));
+    assert!(!app.password_prompt.open);
+    assert!(app.password_prompt.password_input.is_empty());
+    assert!(!app.password_prompt.show_password);
+    assert!(!app.security_modal.open);
+    assert!(app.security_modal.user_password.is_empty());
+
+    // ─── 2) Grid Organizer Edge Cases & Undo/Redo ───
+    let one_pg = create_sample_pdf(&["Tek Sayfa"]).unwrap();
+    app.ws.open_bytes(one_pg, None).unwrap();
+    app.view_layout = ViewLayout::GridOrganizer;
+    assert!(app.grid_bulk_delete().is_err(), "1 sayfalık PDF'de silme engellenmeli");
+
+    let four_pg = create_sample_pdf(&["P1", "P2", "P3", "P4"]).unwrap();
+    app.ws.open_bytes(four_pg, None).unwrap();
+    app.current_page = 0;
+    // Sınır dışı veya kendine reorder current_page'i bozmamalı
+    app.grid_reorder_page(0, 0).unwrap();
+    app.grid_reorder_page(0, 99).unwrap();
+    app.grid_reorder_page(99, 1).unwrap();
+    assert_eq!(app.current_page, 0);
+    assert_eq!(app.ws.page_count(), 4);
+
+    // Reorder (3 -> 0) + Undo/Redo + bulk delete + stale anchor sonrası Shift+Click
+    app.grid_reorder_page(3, 0).unwrap();
+    assert_eq!(app.current_page, 0);
+    assert_eq!(app.page_jump_buf, "1");
+    app.perform_undo().unwrap();
+    let texts_after_undo = extract_all_pages_text_from_slice(app.ws.bytes.as_ref().unwrap(), 4).unwrap();
+    assert!(texts_after_undo[0].contains("P1"));
+    app.perform_redo().unwrap();
+    let texts_after_redo = extract_all_pages_text_from_slice(app.ws.bytes.as_ref().unwrap(), 4).unwrap();
+    assert!(texts_after_redo[0].contains("P4"));
+
+    // Stale anchor temizliği + Shift+Click güvenliği
+    app.grid_anchor_page = Some(3);
+    app.grid_selected_pages.clear();
+    app.grid_selected_pages.insert(2);
+    app.grid_selected_pages.insert(3);
+    app.grid_bulk_delete().unwrap();
+    assert_eq!(app.ws.page_count(), 2);
+    assert!(app.grid_anchor_page.is_none());
+    app.grid_select_click(0, false, true);
+    assert!(app.grid_selected_pages.iter().all(|&p| p < 2));
+
+    // ─── 3) Browse Metin Seçimi, 90°/180°/270° + Kırpma, Mini Kapsül Kıstırma & Atomik Vurgula Undo ───
+    let sel_pdf = create_sample_pdf(&["Satir Bir Metin\nSatir Iki Metin", "Ikinci Sayfa"]).unwrap();
+    app.ws.open_bytes(sel_pdf, None).unwrap();
+    let orig_spans = extract_page_text_spans_from_slice(app.ws.bytes.as_ref().unwrap(), 0).unwrap();
+    // Sıfır alanlı sürükleme boş dönmeli
+    let zero_sel = select_text_in_norm_rect(&orig_spans, [0.5, 0.5, 0.5, 0.5]);
+    assert!(zero_sel.text.is_empty() && zero_sel.highlight_rects.is_empty());
+
+    // 90°, 180°, 270° döndürülmüş + kırpılmış sayfalarda koordinatlar doğru dönüşmeli ve kırpılmış gizli metin hariç tutulmalı
+    for angle in [90, 90, 90] {
+        app.ws.rotate_pages(&[0], angle).unwrap();
+        let rot_spans = extract_page_text_spans_from_slice(app.ws.bytes.as_ref().unwrap(), 0).unwrap();
+        assert!(!rot_spans.is_empty());
+        for sp in &rot_spans {
+            assert!(sp.norm_rect.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+        }
+        // Döndürülmüş sayfanın gerçek span kutusuyla seçim yapıldığında beklenen metin seçilmeli
+        let target_nr = rot_spans[0].norm_rect;
+        let rot_sel = select_text_in_norm_rect(&rot_spans, target_nr);
+        assert!(
+            rot_sel.text.contains("Satir"),
+            "Döndürülmüş sayfada konumsal seçim çalışmalı: {:?}",
+            rot_sel.text
+        );
+    }
+    app.ws.rotate_pages(&[0], 90).unwrap(); // 360° -> 0°
+    // Üst metni (y ~ 0.06..0.15) kırpıp dışarıda bırakan alt-yarı CropBox: dışarıdaki gizli metin seçilememeli!
+    let mut crop_ws = PdfWorkspace::default();
+    crop_ws
+        .open_bytes(create_sample_pdf(&["UstGizliMetin"]).unwrap(), None)
+        .unwrap();
+    crop_ws.crop_page(0, [0.0, 0.55, 1.0, 1.0]).unwrap();
+    let cropped_out_spans =
+        extract_page_text_spans_from_slice(crop_ws.bytes.as_ref().unwrap(), 0).unwrap();
+    assert!(
+        cropped_out_spans.is_empty(),
+        "CropBox dışında kalan görünmez metin seçim aralığına sızmamalı: {:?}",
+        cropped_out_spans
+    );
+    app.ws.crop_page(0, [0.05, 0.05, 0.95, 0.95]).unwrap();
+    let crop_spans = extract_page_text_spans_from_slice(app.ws.bytes.as_ref().unwrap(), 0).unwrap();
+    assert!(!crop_spans.is_empty());
+
+    // Atomik çok-satırlı Vurgula tek Undo adımıyla geri alınabilmeli
+    let rev_before_hl = app.ws.revision;
+    let bytes_before_hl = app.ws.bytes.as_ref().unwrap().as_slice().to_vec();
+    app.ws
+        .add_highlights_batch(
+            0,
+            &[[0.10, 0.10, 0.45, 0.14], [0.10, 0.16, 0.50, 0.20]],
+            [1.0, 0.92, 0.23],
+        )
+        .unwrap();
+    assert_ne!(app.ws.revision, rev_before_hl);
+    app.perform_undo().unwrap();
+    assert_eq!(app.ws.bytes.as_ref().unwrap().as_slice(), bytes_before_hl.as_slice());
+
+    // Sayfa değişimi ve yakınlaştırma (Ctrl+0) eski metin seçimini temizlemeli
+    app.text_sel_page = Some(0);
+    app.text_sel_result = select_text_in_norm_rect(&orig_spans, [0.0, 0.0, 1.0, 1.0]);
+    assert!(!app.text_sel_result.text.is_empty());
+    app.jump_to_page(1);
+    assert!(app.text_sel_page.is_none() && app.text_sel_result.text.is_empty());
+    app.view_layout = ViewLayout::SingleContinuous;
+    app.text_sel_page = Some(1);
+    app.text_sel_result = select_text_in_norm_rect(&orig_spans, [0.0, 0.0, 1.0, 1.0]);
+    let zoom_input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        modifiers: egui::Modifiers::CTRL,
+        events: vec![egui::Event::Key {
+            key: egui::Key::Num0,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(zoom_input, |c| app.render_frame(c));
+    assert!(
+        app.text_sel_page.is_none() && app.text_sel_result.text.is_empty(),
+        "Yakınlaştırma (Ctrl+0) eski metin seçimini temizlemeli"
+    );
+
+    // Mini Kapsül 4 ekran kenarı kıstırma + dar ekran + ekran dışı gizleme
+    let vp = Rect::from_min_max(Pos2::new(100.0, 60.0), Pos2::new(900.0, 700.0));
+    let scr = Rect::from_min_max(Pos2::ZERO, Pos2::new(1024.0, 768.0));
+    let pill = Vec2::new(290.0, 34.0);
+    // Ekran dışı seçim -> gizli (None)
+    assert!(compute_text_pill_pos(
+        vp,
+        scr,
+        Rect::from_min_max(Pos2::new(150.0, 800.0), Pos2::new(300.0, 820.0)),
+        pill,
+    )
+    .is_none());
+    // 4 köşe kıstırması
+    for sel_r in [
+        Rect::from_min_max(Pos2::new(101.0, 61.0), Pos2::new(120.0, 75.0)),
+        Rect::from_min_max(Pos2::new(880.0, 61.0), Pos2::new(899.0, 75.0)),
+        Rect::from_min_max(Pos2::new(101.0, 680.0), Pos2::new(120.0, 699.0)),
+        Rect::from_min_max(Pos2::new(880.0, 680.0), Pos2::new(899.0, 699.0)),
+    ] {
+        let p = compute_text_pill_pos(vp, scr, sel_r, pill).unwrap();
+        assert!(p.x >= vp.min.x + 8.0 && p.x + pill.x <= vp.max.x - 8.0 + 0.5);
+        assert!(p.y >= vp.min.y + 8.0 && p.y + pill.y <= vp.max.y - 8.0 + 0.5);
+    }
+    // Dar viewport (240px) paniksiz ekran içi kıstırma
+    let narrow_vp = Rect::from_min_max(Pos2::new(10.0, 40.0), Pos2::new(250.0, 400.0));
+    let narrow_scr = Rect::from_min_max(Pos2::ZERO, Pos2::new(360.0, 500.0));
+    let np = compute_text_pill_pos(
+        narrow_vp,
+        narrow_scr,
+        Rect::from_min_max(Pos2::new(20.0, 50.0), Pos2::new(120.0, 70.0)),
+        pill,
+    )
+    .unwrap();
+    assert!(np.x >= 8.0 && np.x + pill.x <= narrow_scr.max.x - 8.0 + 0.5);
+
+    // ─── 4) Quick Wheel Bozuk settings.json Sanitizasyonu & Dosya Çakışma Koruması ───
+    let broken_settings = PressSettings::from_json_str("{bozuk json!!!");
+    assert_eq!(broken_settings.quick_wheel_jpeg_quality, 90);
+    assert_eq!(broken_settings.quick_wheel_compress_preset, 1);
+    assert_eq!(broken_settings.quick_wheel_subfolder_name, "AnvilPress_Cikti");
+
+    let hostile_settings = PressSettings::from_json_str(
+        r#"{"quick_wheel_jpeg_quality":0,"quick_wheel_compress_preset":99,"quick_wheel_subfolder_name":"../../CON.dir"}"#,
+    );
+    assert_eq!(hostile_settings.quick_wheel_jpeg_quality, 90);
+    assert_eq!(hostile_settings.quick_wheel_compress_preset, 1);
+    assert_eq!(hostile_settings.quick_wheel_subfolder_name, "AnvilPress_Cikti");
+    assert_eq!(sanitize_subfolder_name("rapor . ."), "rapor");
+    assert_eq!(sanitize_subfolder_name("COM0"), "AnvilPress_Cikti");
+    assert_eq!(sanitize_subfolder_name("LPT0.out"), "AnvilPress_Cikti");
+    assert_eq!(sanitize_subfolder_name("...   ..."), "AnvilPress_Cikti");
+
+    let dir = std::env::temp_dir().join(format!("anvilpress_r9_conv_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf1 = dir.join("rapor.pdf");
+    let pdf2 = dir.join("ek.pdf");
+    std::fs::write(&pdf1, &base_pdf).unwrap();
+    std::fs::write(&pdf2, &base_pdf).unwrap();
+    let sub_dir = dir.join("GuvenliCikti");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let existing = sub_dir.join("rapor.txt");
+    std::fs::write(&existing, b"MEVCUT_KULLANICI_VERISI").unwrap();
+    let opts = QuickConvertOptions {
+        jpeg_quality: 85,
+        compress_preset: CompressionPreset::Medium,
+        output_subfolder: Some("GuvenliCikti".to_string()),
+    };
+    let out1 = execute_quick_convert_with_options(&pdf1, QuickTargetKind::PdfToTxt, &opts).unwrap();
+    assert_ne!(out1, existing, "Mevcut kullanıcı dosyasının üzerine yazılmamalı!");
+    assert_eq!(std::fs::read(&existing).unwrap(), b"MEVCUT_KULLANICI_VERISI");
+    let batch = execute_batch_quick_convert_with_options(
+        &[pdf1.clone(), pdf2.clone()],
+        QuickTargetKind::BatchPdfsToTxt,
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(batch.outputs.len(), 2);
+    assert_eq!(batch.failed_count, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // ─── 5) KVKK TC Kimlik Checksum & TR IBAN Mod-97 & 90° Döndürülmüş Sayfa & Sıfır Onay ───
+    assert!(is_valid_tc_kimlik(&"10000000146".chars().collect::<Vec<_>>()));
+    assert!(is_valid_tc_kimlik(&"12345678950".chars().collect::<Vec<_>>()));
+    assert!(!is_valid_tc_kimlik(&"12345678901".chars().collect::<Vec<_>>()));
+    assert!(!is_valid_tc_kimlik(&"00000000146".chars().collect::<Vec<_>>()));
+    assert!(is_valid_tr_iban(&"TR330006100519786457841326".chars().collect::<Vec<_>>()));
+    assert!(is_valid_tr_iban(&"TR33 0006 1005 1978 6457 8413 26".chars().collect::<Vec<_>>()));
+    assert!(!is_valid_tr_iban(&"TR000006100519786457841326".chars().collect::<Vec<_>>()));
+
+    let kvkk_text = concat!(
+        "FaturaNo: 12345678901\n",
+        "SahteIBAN: TR000006100519786457841326\n",
+        "GercekTC: 10000000146\n",
+        "GercekIBAN: TR330006100519786457841326"
+    );
+    let kvkk_pdf = create_sample_pdf(&[kvkk_text]).unwrap();
+    let mut kvkk_ws = PdfWorkspace::default();
+    kvkk_ws.open_bytes(kvkk_pdf, None).unwrap();
+    kvkk_ws.rotate_pages(&[0], 90).unwrap();
+    let rot_kvkk_bytes = kvkk_ws.bytes.as_ref().unwrap().as_slice().to_vec();
+
+    let mut preview = scan_redaction_preview_matches(&rot_kvkk_bytes, true, true, false, false, &[]).unwrap();
+    assert_eq!(
+        preview.iter().filter(|m| m.kind == SensitiveMatchKind::TcKimlik).count(),
+        1,
+        "Yalnızca geçerli TC Kimlik algılanmalı, sahte 12345678901 reddedilmeli"
+    );
+    assert_eq!(
+        preview.iter().filter(|m| m.kind == SensitiveMatchKind::Iban).count(),
+        1,
+        "Yalnızca geçerli mod-97 TR IBAN algılanmalı, sahte TR00... reddedilmeli"
+    );
+
+    // Tüm onaylar kaldırıldığında belgeye dokunulmamalı
+    for m in &mut preview {
+        m.approved = false;
+    }
+    let (untouched, rep0, audit0) =
+        apply_true_redaction_selected_matches(&rot_kvkk_bytes, &[], &preview, false, "test.pdf")
+            .unwrap();
+    assert_eq!(rep0.pages_modified, 0);
+    assert_eq!(audit0.total_approved, 0);
+    assert_eq!(audit0.total_excluded, 2);
+    assert_eq!(untouched, rot_kvkk_bytes);
+
+    // Onaylayıp 90° sayfada uygula + rapor ham veri sızdırmasın + sahte fatura no korunsun
+    for m in &mut preview {
+        m.approved = true;
+    }
+    let (redacted_rot, rep1, audit1) =
+        apply_true_redaction_selected_matches(&rot_kvkk_bytes, &[], &preview, true, "rot90.pdf")
+            .unwrap();
+    assert_eq!(rep1.pages_modified, 1);
+    let after_rot = extract_all_pages_text_from_slice(&redacted_rot, 1).unwrap();
+    assert!(!after_rot[0].contains("10000000146"));
+    assert!(!after_rot[0].contains("TR330006100519786457841326"));
+    assert!(after_rot[0].contains("12345678901"), "Sahte 11 haneli fatura no korunmalı");
+    assert!(after_rot[0].contains("TR000006100519786457841326"), "Geçersiz IBAN korunmalı");
+    let txt_rep = build_kvkk_audit_report_txt(&audit1);
+    let json_rep = build_kvkk_audit_report_json(&audit1).unwrap();
+    assert!(!txt_rep.contains("10000000146") && !txt_rep.contains("TR330006100519786457841326"));
+    assert!(!json_rep.contains("10000000146") && !json_rep.contains("TR330006100519786457841326"));
 }

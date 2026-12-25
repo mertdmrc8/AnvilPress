@@ -1230,13 +1230,13 @@ pub fn quick_convert_targets_for_paths(paths: &[PathBuf]) -> Vec<QuickTarget> {
 fn is_windows_reserved_device_name(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or("").trim_end();
     let upper = base.to_ascii_uppercase();
-    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") {
         return true;
     }
     let bytes = upper.as_bytes();
     bytes.len() == 4
         && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
-        && matches!(bytes[3], b'1'..=b'9')
+        && matches!(bytes[3], b'0'..=b'9')
 }
 
 /// Alt klasör adını yol geçişi (`..`, `/`, `\`), Windows ayrılmış aygıt adları ve geçersiz karakterlerden arındırır.
@@ -1254,9 +1254,9 @@ pub fn sanitize_subfolder_name(raw: &str) -> String {
         cleaned.push(ch);
     }
     let cleaned = cleaned.replace("..", "");
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     let candidate: String = trimmed.chars().take(64).collect();
-    let candidate = candidate.trim().trim_matches('.');
+    let candidate = candidate.trim_matches(|c: char| c.is_whitespace() || c == '.');
     if candidate.is_empty() || is_windows_reserved_device_name(candidate) {
         "AnvilPress_Cikti".to_string()
     } else {
