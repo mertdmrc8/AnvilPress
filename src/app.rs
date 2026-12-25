@@ -3417,7 +3417,7 @@ impl AnvilPressApp {
             if let Ok(img) = image::load_from_memory(crate::PRESS_ICON_PNG) {
                 let rgba = img.to_rgba8();
                 let large_px = (64.0 * ppp).round().clamp(64.0, 128.0) as u32;
-                let small_px = (21.0 * ppp).round().clamp(21.0, 64.0) as u32;
+                let small_px = (22.0 * ppp).round().clamp(22.0, 64.0) as u32;
                 let large_img = image::imageops::resize(
                     &rgba,
                     large_px,
@@ -3552,8 +3552,8 @@ impl AnvilPressApp {
     fn draw_busy_banner(&self, ui: &mut Ui, pal: &PressPalette, text: &str) {
         Frame::new()
             .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0_f32, pal.accent_bright))
-            .corner_radius(CornerRadius::same(7))
+            .stroke(Stroke::new(1.0_f32, pal.active_pill_stroke()))
+            .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -3569,34 +3569,50 @@ impl AnvilPressApp {
 
     fn draw_top_bar(&mut self, ctx: &egui::Context, pal: &PressPalette, screen_w: f32) {
         let light_top = self.settings.theme.has_light_title_bar();
+        let on_colored_bar = !pal.dark && !light_top;
         let is_max = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        let top_fg = if pal.dark || light_top {
+        let top_fg = if on_colored_bar {
+            Color32::WHITE
+        } else {
             pal.text_primary
-        } else {
-            Color32::WHITE
         };
-        let top_muted = if pal.dark || light_top {
-            pal.text_muted
-        } else {
+        let top_muted = if on_colored_bar {
             Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-        };
-        let top_icon = if pal.dark || light_top {
-            pal.icon_stroke
         } else {
+            pal.text_muted
+        };
+        let top_icon = if on_colored_bar {
             Color32::WHITE
+        } else {
+            pal.icon_stroke
+        };
+        let bento_bar_fill = if on_colored_bar {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 22)
+        } else {
+            pal.card_bg
+        };
+        let bento_bar_border = if on_colored_bar {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 48)
+        } else {
+            pal.border
+        };
+        let v_div_col = if on_colored_bar {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 58)
+        } else {
+            pal.border
         };
 
         egui::TopBottomPanel::top("anvilpress_top_bar")
-            .exact_height(36.0)
+            .exact_height(42.0)
             .frame(
                 Frame::new()
                     .fill(pal.title_bg)
                     .stroke(Stroke::new(
                         1.0_f32,
-                        if pal.dark || light_top {
-                            pal.divider
+                        if on_colored_bar {
+                            Color32::from_rgba_unmultiplied(0, 0, 0, 32)
                         } else {
-                            Color32::from_rgba_unmultiplied(0, 0, 0, 30)
+                            pal.border
                         },
                     ))
                     .inner_margin(Margin {
@@ -3610,7 +3626,7 @@ impl AnvilPressApp {
                 let bar_rect = ui.max_rect();
                 ui.horizontal_centered(|ui| {
                     if let Some(ref tex) = self.app_icon_small_tex.as_ref().or(self.app_icon_tex.as_ref()) {
-                        ui.image((tex.id(), Vec2::splat(21.0)));
+                        ui.image((tex.id(), Vec2::splat(22.0)));
                     }
                     ui.add_space(4.0);
                     let title_resp = ui.add(
@@ -3627,7 +3643,8 @@ impl AnvilPressApp {
                     if title_resp.double_clicked() {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_max));
                     }
-                    if screen_w >= 960.0 {
+                    if screen_w >= 1040.0 {
+                        let max_ch = if screen_w >= 1220.0 { 32 } else { 20 };
                         let doc_title = self
                             .ws
                             .source_path
@@ -3635,7 +3652,7 @@ impl AnvilPressApp {
                             .and_then(|p| p.file_name())
                             .and_then(|s| s.to_str())
                             .map(|s| {
-                                let cut: String = s.chars().take(34).collect();
+                                let cut: String = s.chars().take(max_ch).collect();
                                 if self.ws.dirty {
                                     format!("• {} *", cut)
                                 } else {
@@ -3651,149 +3668,234 @@ impl AnvilPressApp {
                     }
 
                     ui.add_space(6.0);
-                    if top_icon_btn(
-                        ui,
-                        if self.settings.show_pages_panel {
-                            Icon::ChevronLeft
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        top_icon,
-                        light_top,
-                        "Sayfalar Panelini Aç / Gizle",
-                    )
-                    .clicked()
-                    {
-                        self.settings.show_pages_panel = !self.settings.show_pages_panel;
-                        self.settings.save();
-                    }
-                    if top_icon_btn(ui, Icon::Open, top_icon, light_top, "PDF Aç (Ctrl+O)").clicked()
-                    {
-                        self.open_pdf_dialog();
-                    }
-                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                        if top_icon_btn(
-                            ui,
-                            Icon::Save,
-                            top_icon,
-                            light_top,
-                            "Kaydet (Ctrl+S) / Farklı Kaydet (Ctrl+Shift+S)",
-                        )
-                        .clicked()
-                        {
-                            self.save_pdf_smart();
-                        }
-                    });
-                    if top_icon_btn(
-                        ui,
-                        Icon::Convert,
-                        top_icon,
-                        light_top,
-                        "Dosya Dönüştür (PDF ↔ DOCX/TXT/PNG/JPEG)",
-                    )
-                    .clicked()
-                    {
-                        self.convert_modal_open = true;
-                    }
-                    if top_icon_btn(
-                        ui,
-                        Icon::Compare,
-                        top_icon,
-                        light_top,
-                        "PDF Karşılaştır (Görsel & Metin Farkı)",
-                    )
-                    .clicked()
-                    {
-                        self.open_compare_modal();
-                    }
-                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                        if top_icon_btn(
-                            ui,
-                            Icon::FormFill,
-                            top_icon,
-                            light_top,
-                            "Form Doldur (AcroForm Doldurma & Düzleştirme)",
-                        )
-                        .clicked()
-                        {
-                            self.open_form_fill_modal();
-                        }
-                    });
-                    if screen_w >= 900.0 {
-                        ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                            if top_icon_btn(
-                                ui,
-                                Icon::Redact,
-                                top_icon,
-                                light_top,
-                                "Kalıcı Karartma (True Redaction — TC/IBAN & Hassas Veri)",
-                            )
-                            .clicked()
-                            {
-                                self.open_redaction_modal();
-                            }
+                    // Floating Toolbar Bento Card with crisp 1px vertical group dividers
+                    Frame::new()
+                        .fill(bento_bar_fill)
+                        .stroke(Stroke::new(1.0_f32, bento_bar_border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(5, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            ui.horizontal_centered(|ui| {
+                                if top_icon_btn(
+                                    ui,
+                                    pal,
+                                    if self.settings.show_pages_panel {
+                                        Icon::ChevronLeft
+                                    } else {
+                                        Icon::ChevronRight
+                                    },
+                                    top_icon,
+                                    on_colored_bar,
+                                    self.settings.show_pages_panel,
+                                    "Sayfalar Panelini Aç / Gizle",
+                                )
+                                .clicked()
+                                {
+                                    self.settings.show_pages_panel = !self.settings.show_pages_panel;
+                                    self.settings.save();
+                                }
+
+                                paint_toolbar_vdiv(ui, v_div_col);
+
+                                if top_icon_btn(
+                                    ui,
+                                    pal,
+                                    Icon::Open,
+                                    top_icon,
+                                    on_colored_bar,
+                                    false,
+                                    "PDF Aç (Ctrl+O)",
+                                )
+                                .clicked()
+                                {
+                                    self.open_pdf_dialog();
+                                }
+                                ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::Save,
+                                        top_icon,
+                                        on_colored_bar,
+                                        self.ws.dirty,
+                                        "Kaydet (Ctrl+S) / Farklı Kaydet (Ctrl+Shift+S)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.save_pdf_smart();
+                                    }
+                                });
+                                ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::Print,
+                                        top_icon,
+                                        on_colored_bar,
+                                        self.print_state.open,
+                                        "Yazdır (Ctrl+P)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.print_state.open_for_doc(self.current_page, ctx);
+                                    }
+                                });
+
+                                paint_toolbar_vdiv(ui, v_div_col);
+
+                                if top_icon_btn(
+                                    ui,
+                                    pal,
+                                    Icon::Convert,
+                                    top_icon,
+                                    on_colored_bar,
+                                    self.convert_modal_open,
+                                    "Dosya Dönüştür (PDF ↔ DOCX/TXT/PNG/JPEG)",
+                                )
+                                .clicked()
+                                {
+                                    self.convert_modal_open = true;
+                                }
+                                if top_icon_btn(
+                                    ui,
+                                    pal,
+                                    Icon::Compare,
+                                    top_icon,
+                                    on_colored_bar,
+                                    self.compare_state.open,
+                                    "PDF Karşılaştır (Görsel & Metin Farkı)",
+                                )
+                                .clicked()
+                                {
+                                    self.open_compare_modal();
+                                }
+                                ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::FormFill,
+                                        top_icon,
+                                        on_colored_bar,
+                                        self.form_fill_state.open,
+                                        "Form Doldur (AcroForm Doldurma & Düzleştirme)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.open_form_fill_modal();
+                                    }
+                                });
+                                if screen_w >= 920.0 {
+                                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                        if top_icon_btn(
+                                            ui,
+                                            pal,
+                                            Icon::Redact,
+                                            top_icon,
+                                            on_colored_bar,
+                                            self.redaction_state.open
+                                                || self.tool_mode == ToolMode::Redact,
+                                            "Kalıcı Karartma (True Redaction — TC/IBAN & Hassas Veri)",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.open_redaction_modal();
+                                        }
+                                    });
+                                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                        if top_icon_btn(
+                                            ui,
+                                            pal,
+                                            Icon::Bookmark,
+                                            top_icon,
+                                            on_colored_bar,
+                                            self.bookmarks_state.open,
+                                            "Yer İmleri Düzenleyici & Otomatik İçindekiler",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.open_bookmarks_modal();
+                                        }
+                                    });
+                                }
+                                if screen_w >= 980.0 {
+                                    let props_open = matches!(
+                                        self.command_modal,
+                                        Some(CommandModal::DocProperties { .. })
+                                    );
+                                    ui.add_enabled_ui(
+                                        self.ws.is_open() && self.busy_label.is_none(),
+                                        |ui| {
+                                            if top_icon_btn(
+                                                ui,
+                                                pal,
+                                                Icon::Info,
+                                                top_icon,
+                                                on_colored_bar,
+                                                props_open,
+                                                "Belge Özellikleri & Gizlilik Denetçisi (Ctrl+D)",
+                                            )
+                                            .clicked()
+                                            {
+                                                self.request_read_metadata_async();
+                                            }
+                                        },
+                                    );
+                                }
+
+                                paint_toolbar_vdiv(ui, v_div_col);
+
+                                ui.add_enabled_ui(self.ws.can_undo(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::Undo,
+                                        top_icon,
+                                        on_colored_bar,
+                                        false,
+                                        "Geri Al (Ctrl+Z)",
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Err(e) = self.perform_undo() {
+                                            self.status_msg = Some((e, true));
+                                        }
+                                    }
+                                });
+                                ui.add_enabled_ui(self.ws.can_redo(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::Redo,
+                                        top_icon,
+                                        on_colored_bar,
+                                        false,
+                                        "Yinele (Ctrl+Y)",
+                                    )
+                                    .clicked()
+                                    {
+                                        if let Err(e) = self.perform_redo() {
+                                            self.status_msg = Some((e, true));
+                                        }
+                                    }
+                                });
+                                ui.add_enabled_ui(self.ws.is_open(), |ui| {
+                                    if top_icon_btn(
+                                        ui,
+                                        pal,
+                                        Icon::Search,
+                                        top_icon,
+                                        on_colored_bar,
+                                        self.search_open,
+                                        "Metin Ara (Ctrl+F)",
+                                    )
+                                    .clicked()
+                                    {
+                                        self.search_open = !self.search_open;
+                                    }
+                                });
+                            });
                         });
-                        ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                            if top_icon_btn(
-                                ui,
-                                Icon::Bookmark,
-                                top_icon,
-                                light_top,
-                                "Yer İmleri Düzenleyici & Otomatik İçindekiler",
-                            )
-                            .clicked()
-                            {
-                                self.open_bookmarks_modal();
-                            }
-                        });
-                    }
-                    if screen_w >= 960.0 {
-                        ui.add_enabled_ui(self.ws.is_open() && self.busy_label.is_none(), |ui| {
-                            if top_icon_btn(
-                                ui,
-                                Icon::Info,
-                                top_icon,
-                                light_top,
-                                "Belge Özellikleri & Gizlilik Denetçisi (Ctrl+D)",
-                            )
-                            .clicked()
-                            {
-                                self.request_read_metadata_async();
-                            }
-                        });
-                    }
-                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                        if top_icon_btn(ui, Icon::Print, top_icon, light_top, "Yazdır (Ctrl+P)")
-                            .clicked()
-                        {
-                            self.print_state.open_for_doc(self.current_page, ctx);
-                        }
-                    });
-                    ui.add_enabled_ui(self.ws.can_undo(), |ui| {
-                        if top_icon_btn(ui, Icon::Undo, top_icon, light_top, "Geri Al (Ctrl+Z)")
-                            .clicked()
-                        {
-                            if let Err(e) = self.perform_undo() {
-                                self.status_msg = Some((e, true));
-                            }
-                        }
-                    });
-                    ui.add_enabled_ui(self.ws.can_redo(), |ui| {
-                        if top_icon_btn(ui, Icon::Redo, top_icon, light_top, "Yinele (Ctrl+Y)")
-                            .clicked()
-                        {
-                            if let Err(e) = self.perform_redo() {
-                                self.status_msg = Some((e, true));
-                            }
-                        }
-                    });
-                    ui.add_enabled_ui(self.ws.is_open(), |ui| {
-                        if top_icon_btn(ui, Icon::Search, top_icon, light_top, "Metin Ara (Ctrl+F)")
-                            .clicked()
-                        {
-                            self.search_open = !self.search_open;
-                        }
-                    });
 
                     let left_end_x = ui.cursor().min.x;
                     let mut right_min_x = ui.max_rect().max.x;
@@ -3807,63 +3909,90 @@ impl AnvilPressApp {
                         ui.add_space(4.0);
                         let (sep, _) =
                             ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
-                        ui.painter()
-                            .rect_filled(sep, 0.0, top_icon.gamma_multiply(0.22));
+                        ui.painter().rect_filled(sep, 0.0, v_div_col);
                         ui.add_space(4.0);
                         right_min_x = right_min_x.min(sep.min.x - 4.0);
 
-                        let r_set = top_icon_btn(ui, Icon::Settings, top_icon, light_top, "Ayarlar");
-                        right_min_x = right_min_x.min(r_set.rect.min.x);
-                        if r_set.clicked() {
-                            self.settings_modal_open = true;
-                        }
+                        let util_fr = Frame::new()
+                            .fill(bento_bar_fill)
+                            .stroke(Stroke::new(1.0_f32, bento_bar_border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(4, 2))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let r_set = top_icon_btn(
+                                            ui,
+                                            pal,
+                                            Icon::Settings,
+                                            top_icon,
+                                            on_colored_bar,
+                                            self.settings_modal_open,
+                                            "Ayarlar",
+                                        );
+                                        if r_set.clicked() {
+                                            self.settings_modal_open = true;
+                                        }
 
-                        let r_fb = top_icon_btn(
-                            ui,
-                            Icon::Feedback,
-                            top_icon,
-                            light_top,
-                            "Sorun Bildir / Geri Bildirim",
-                        );
-                        right_min_x = right_min_x.min(r_fb.rect.min.x);
-                        if r_fb.clicked() {
-                            self.open_feedback_modal();
-                        }
+                                        let r_fb = top_icon_btn(
+                                            ui,
+                                            pal,
+                                            Icon::Feedback,
+                                            top_icon,
+                                            on_colored_bar,
+                                            self.feedback_state.open,
+                                            "Sorun Bildir / Geri Bildirim",
+                                        );
+                                        if r_fb.clicked() {
+                                            self.open_feedback_modal();
+                                        }
 
-                        let th_icon = if self.settings.theme.is_dark() {
-                            Icon::ThemeSun
-                        } else {
-                            Icon::ThemeMoon
-                        };
-                        let r_th = top_icon_btn(
-                            ui,
-                            th_icon,
-                            top_icon,
-                            light_top,
-                            &format!("Tema: {}", self.settings.theme.short_label_tr()),
-                        );
-                        right_min_x = right_min_x.min(r_th.rect.min.x);
-                        if r_th.clicked() {
-                            let next = self.settings.theme.next();
-                            self.set_theme(ctx, next);
-                        }
+                                        let th_icon = if self.settings.theme.is_dark() {
+                                            Icon::ThemeSun
+                                        } else {
+                                            Icon::ThemeMoon
+                                        };
+                                        let r_th = top_icon_btn(
+                                            ui,
+                                            pal,
+                                            th_icon,
+                                            top_icon,
+                                            on_colored_bar,
+                                            false,
+                                            &format!(
+                                                "Tema: {}",
+                                                self.settings.theme.short_label_tr()
+                                            ),
+                                        );
+                                        if r_th.clicked() {
+                                            let next = self.settings.theme.next();
+                                            self.set_theme(ctx, next);
+                                        }
 
-                        let r_tp = top_icon_btn(
-                            ui,
-                            if self.settings.show_tools_panel {
-                                Icon::ChevronRight
-                            } else {
-                                Icon::ChevronLeft
-                            },
-                            top_icon,
-                            light_top,
-                            "Araçlar Panelini Aç / Gizle",
-                        );
-                        right_min_x = right_min_x.min(r_tp.rect.min.x);
-                        if r_tp.clicked() {
-                            self.settings.show_tools_panel = !self.settings.show_tools_panel;
-                            self.settings.save();
-                        }
+                                        let r_tp = top_icon_btn(
+                                            ui,
+                                            pal,
+                                            if self.settings.show_tools_panel {
+                                                Icon::ChevronRight
+                                            } else {
+                                                Icon::ChevronLeft
+                                            },
+                                            top_icon,
+                                            on_colored_bar,
+                                            self.settings.show_tools_panel,
+                                            "Araçlar Panelini Aç / Gizle",
+                                        );
+                                        if r_tp.clicked() {
+                                            self.settings.show_tools_panel =
+                                                !self.settings.show_tools_panel;
+                                            self.settings.save();
+                                        }
+                                    },
+                                );
+                            });
+                        right_min_x = right_min_x.min(util_fr.response.rect.min.x);
 
                         if self.available_update.is_some() && right_min_x - left_end_x >= 120.0 {
                             let btn = egui::Button::new(
@@ -3871,9 +4000,12 @@ impl AnvilPressApp {
                                     .font(bold_font(10.8))
                                     .color(Color32::WHITE),
                             )
-                            .fill(Color32::from_rgb(217, 119, 6))
+                            .fill(pal.accent)
                             .corner_radius(CornerRadius::same(10));
                             let r = ui.add(btn);
+                            if r.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
                             right_min_x = right_min_x.min(r.rect.min.x);
                             if r.clicked() {
                                 self.settings_modal_open = true;
@@ -3908,11 +4040,11 @@ impl AnvilPressApp {
 
     fn draw_viewer_bar(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::TopBottomPanel::bottom("anvilpress_viewer_bar")
-            .exact_height(34.0)
+            .exact_height(38.0)
             .frame(
                 Frame::new()
                     .fill(pal.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.divider))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .inner_margin(Margin::symmetric(12, 4)),
             )
             .show(ctx, |ui| {
@@ -3922,151 +4054,201 @@ impl AnvilPressApp {
                         self.page_jump_buf = (self.current_page + 1).to_string();
                         self.page_jump_synced_page = self.current_page;
                     }
-                    if ui
-                        .small_button("‹")
-                        .on_hover_text("Önceki sayfa (PageUp)")
-                        .clicked()
-                        && self.current_page > 0
-                    {
-                        self.jump_to_page(self.current_page - 1);
-                    }
-                    // Doğrudan sayfa numarası yazıp Enter ile atlama kutusu (`Ctrl+G`)
-                    let jump_resp = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.page_jump_buf)
-                                .desired_width(40.0)
-                                .horizontal_align(egui::Align::Center),
-                        )
-                        .on_hover_text("Sayfa numarası yazıp Enter'a basın (Ctrl+G)");
-                    if self.focus_page_jump {
-                        jump_resp.request_focus();
-                        self.focus_page_jump = false;
-                    }
-                    if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                        if let Ok(p) = self.page_jump_buf.trim().parse::<usize>() {
-                            if p >= 1 && p <= total {
-                                self.jump_to_page(p - 1);
-                            } else {
-                                self.page_jump_buf = (self.current_page + 1).to_string();
-                            }
-                        } else {
-                            self.page_jump_buf = (self.current_page + 1).to_string();
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new(format!("/ {}", total))
-                            .font(bold_font(11.3))
-                            .color(pal.text_muted),
-                    );
-                    if ui
-                        .small_button("›")
-                        .on_hover_text("Sonraki sayfa (PageDown)")
-                        .clicked()
-                        && self.current_page + 1 < total
-                    {
-                        self.jump_to_page(self.current_page + 1);
-                    }
 
-                    ui.add_space(10.0);
-                    // Tek Sayfa / Çift Sayfa (Kitap / Katalog) Görünümü
-                    let spread = self.view_layout == ViewLayout::FacingPages;
-                    if ui
-                        .selectable_label(!spread, "Tek")
-                        .on_hover_text("Tek sütun sürekli sayfa görünümü")
-                        .clicked()
-                    {
-                        self.view_layout = ViewLayout::SingleContinuous;
-                        self.lock_page_view(self.current_page);
-                    }
-                    if ui
-                        .selectable_label(spread, "Çift")
-                        .on_hover_text("Çift sayfa (kitap / katalog yan yana görünüm)")
-                        .clicked()
-                    {
-                        self.view_layout = ViewLayout::FacingPages;
-                        self.lock_page_view(self.current_page);
-                    }
-
-                    ui.add_space(8.0);
-                    // Göz Koruma Okuma Tonu (yalnızca ekranda, belgeyi değiştirmez)
-                    if ui
-                        .small_button(format!("Okuma: {}", self.reading_tint.label_tr()))
-                        .on_hover_text(
-                            "Göz koruma okuma tonunu değiştirir (Normal / Sepya / Gece — PDF dosyasını değiştirmez)",
-                        )
-                        .clicked()
-                    {
-                        self.reading_tint = self.reading_tint.next();
-                    }
-
-                    ui.add_space(10.0);
-                    if ui
-                        .small_button("−")
-                        .on_hover_text("Uzaklaştır (Ctrl+- veya Ctrl+Tekerlek)")
-                        .clicked()
-                    {
-                        if self.zoom_fit || self.zoom_fit_width {
-                            self.zoom_scale = self.last_effective_scale;
-                            self.zoom_fit = false;
-                            self.zoom_fit_width = false;
-                        }
-                        self.zoom_scale = (self.zoom_scale - 0.15).clamp(0.25, 3.0);
-                    }
-                    let zoom_lbl = if self.zoom_fit {
-                        format!("Sayfa ({:.0}%)", self.last_effective_scale * 100.0)
-                    } else if self.zoom_fit_width {
-                        format!("Genişlik ({:.0}%)", self.last_effective_scale * 100.0)
-                    } else {
-                        format!("{:.0}%", self.zoom_scale * 100.0)
-                    };
-                    egui::ComboBox::from_id_salt("ap_zoom_combo")
-                        .width(114.0)
-                        .selected_text(zoom_lbl)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(self.zoom_fit, "Sayfaya Sığdır (Ctrl+0)")
-                                .clicked()
-                            {
-                                self.zoom_fit = true;
-                                self.zoom_fit_width = false;
-                            }
-                            if ui
-                                .selectable_label(self.zoom_fit_width, "Genişliğe Sığdır (Ctrl+2)")
-                                .clicked()
-                            {
-                                self.zoom_fit = false;
-                                self.zoom_fit_width = true;
-                            }
-                            ui.separator();
-                            for pct in [50, 75, 100, 125, 150, 200, 300] {
-                                let s = pct as f32 / 100.0;
-                                if ui
-                                    .selectable_label(
-                                        !self.zoom_fit
-                                            && !self.zoom_fit_width
-                                            && (self.zoom_scale - s).abs() < 0.02,
-                                        format!("{}%", pct),
-                                    )
-                                    .clicked()
-                                {
-                                    self.zoom_fit = false;
-                                    self.zoom_fit_width = false;
-                                    self.zoom_scale = s;
+                    // Bento Page Navigation Pill
+                    Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.horizontal_centered(|ui| {
+                                let prev_r = ui
+                                    .small_button("‹")
+                                    .on_hover_text("Önceki sayfa (PageUp)");
+                                if prev_r.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                                 }
-                            }
+                                if prev_r.clicked() && self.current_page > 0 {
+                                    self.jump_to_page(self.current_page - 1);
+                                }
+                                let jump_resp = ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.page_jump_buf)
+                                            .desired_width(38.0)
+                                            .horizontal_align(egui::Align::Center),
+                                    )
+                                    .on_hover_text("Sayfa numarası yazıp Enter'a basın (Ctrl+G)");
+                                if self.focus_page_jump {
+                                    jump_resp.request_focus();
+                                    self.focus_page_jump = false;
+                                }
+                                if jump_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                                    if let Ok(p) = self.page_jump_buf.trim().parse::<usize>() {
+                                        if p >= 1 && p <= total {
+                                            self.jump_to_page(p - 1);
+                                        } else {
+                                            self.page_jump_buf = (self.current_page + 1).to_string();
+                                        }
+                                    } else {
+                                        self.page_jump_buf = (self.current_page + 1).to_string();
+                                    }
+                                }
+                                ui.label(
+                                    egui::RichText::new(format!("/ {}", total))
+                                        .font(bold_font(11.0))
+                                        .color(pal.text_muted),
+                                );
+                                let next_r = ui
+                                    .small_button("›")
+                                    .on_hover_text("Sonraki sayfa (PageDown)");
+                                if next_r.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if next_r.clicked() && self.current_page + 1 < total {
+                                    self.jump_to_page(self.current_page + 1);
+                                }
+                            });
                         });
-                    if ui
-                        .small_button("+")
-                        .on_hover_text("Yakınlaştır (Ctrl++ veya Ctrl+Tekerlek)")
-                        .clicked()
-                    {
-                        if self.zoom_fit || self.zoom_fit_width {
-                            self.zoom_scale = self.last_effective_scale;
-                            self.zoom_fit = false;
-                            self.zoom_fit_width = false;
-                        }
-                        self.zoom_scale = (self.zoom_scale + 0.15).clamp(0.25, 3.0);
-                    }
+
+                    ui.add_space(6.0);
+                    // Bento Layout & Reading Tint Pill
+                    Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.horizontal_centered(|ui| {
+                                let spread = self.view_layout == ViewLayout::FacingPages;
+                                if pill_toggle_btn(
+                                    ui,
+                                    pal,
+                                    "Tek",
+                                    !spread,
+                                    "Tek sütun sürekli sayfa görünümü",
+                                )
+                                .clicked()
+                                {
+                                    self.view_layout = ViewLayout::SingleContinuous;
+                                    self.lock_page_view(self.current_page);
+                                }
+                                if pill_toggle_btn(
+                                    ui,
+                                    pal,
+                                    "Çift",
+                                    spread,
+                                    "Çift sayfa (kitap / katalog yan yana görünüm)",
+                                )
+                                .clicked()
+                                {
+                                    self.view_layout = ViewLayout::FacingPages;
+                                    self.lock_page_view(self.current_page);
+                                }
+                                paint_toolbar_vdiv(ui, pal.border);
+                                let tint_active = self.reading_tint != ReadingTint::Normal;
+                                if pill_toggle_btn(
+                                    ui,
+                                    pal,
+                                    &format!("Okuma: {}", self.reading_tint.label_tr()),
+                                    tint_active,
+                                    "Göz koruma okuma tonunu değiştirir (Normal / Sepya / Gece — PDF dosyasını değiştirmez)",
+                                )
+                                .clicked()
+                                {
+                                    self.reading_tint = self.reading_tint.next();
+                                }
+                            });
+                        });
+
+                    ui.add_space(6.0);
+                    // Bento Zoom Pill
+                    Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.horizontal_centered(|ui| {
+                                let zm_out = ui
+                                    .small_button("−")
+                                    .on_hover_text("Uzaklaştır (Ctrl+- veya Ctrl+Tekerlek)");
+                                if zm_out.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if zm_out.clicked() {
+                                    if self.zoom_fit || self.zoom_fit_width {
+                                        self.zoom_scale = self.last_effective_scale;
+                                        self.zoom_fit = false;
+                                        self.zoom_fit_width = false;
+                                    }
+                                    self.zoom_scale = (self.zoom_scale - 0.15).clamp(0.25, 3.0);
+                                }
+                                let zoom_lbl = if self.zoom_fit {
+                                    format!("Sayfa ({:.0}%)", self.last_effective_scale * 100.0)
+                                } else if self.zoom_fit_width {
+                                    format!("Genişlik ({:.0}%)", self.last_effective_scale * 100.0)
+                                } else {
+                                    format!("{:.0}%", self.zoom_scale * 100.0)
+                                };
+                                egui::ComboBox::from_id_salt("ap_zoom_combo")
+                                    .width(114.0)
+                                    .selected_text(zoom_lbl)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_label(self.zoom_fit, "Sayfaya Sığdır (Ctrl+0)")
+                                            .clicked()
+                                        {
+                                            self.zoom_fit = true;
+                                            self.zoom_fit_width = false;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                self.zoom_fit_width,
+                                                "Genişliğe Sığdır (Ctrl+2)",
+                                            )
+                                            .clicked()
+                                        {
+                                            self.zoom_fit = false;
+                                            self.zoom_fit_width = true;
+                                        }
+                                        ui.separator();
+                                        for pct in [50, 75, 100, 125, 150, 200, 300] {
+                                            let s = pct as f32 / 100.0;
+                                            if ui
+                                                .selectable_label(
+                                                    !self.zoom_fit
+                                                        && !self.zoom_fit_width
+                                                        && (self.zoom_scale - s).abs() < 0.02,
+                                                    format!("{}%", pct),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.zoom_fit = false;
+                                                self.zoom_fit_width = false;
+                                                self.zoom_scale = s;
+                                            }
+                                        }
+                                    });
+                                let zm_in = ui
+                                    .small_button("+")
+                                    .on_hover_text("Yakınlaştır (Ctrl++ veya Ctrl+Tekerlek)");
+                                if zm_in.hovered() {
+                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                }
+                                if zm_in.clicked() {
+                                    if self.zoom_fit || self.zoom_fit_width {
+                                        self.zoom_scale = self.last_effective_scale;
+                                        self.zoom_fit = false;
+                                        self.zoom_fit_width = false;
+                                    }
+                                    self.zoom_scale = (self.zoom_scale + 0.15).clamp(0.25, 3.0);
+                                }
+                            });
+                        });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let size_str = if self.ws.byte_len() >= 1_048_576 {
@@ -4074,14 +4256,21 @@ impl AnvilPressApp {
                         } else {
                             format!("{:.0} KB", self.ws.byte_len() as f64 / 1024.0)
                         };
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "RAM: {:.0} MB  •  {}",
-                                self.ram_mb, size_str
-                            ))
-                            .font(regular_font(10.5))
-                            .color(pal.text_muted),
-                        );
+                        Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::symmetric(10, 3))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "RAM: {:.0} MB  •  {}",
+                                        self.ram_mb, size_str
+                                    ))
+                                    .font(regular_font(10.3))
+                                    .color(pal.text_muted),
+                                );
+                            });
                     });
                 });
             });
@@ -4089,195 +4278,216 @@ impl AnvilPressApp {
 
     fn draw_pages_panel(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::SidePanel::left("anvilpress_pages_panel")
-            .default_width(210.0)
-            .min_width(170.0)
+            .default_width(218.0)
+            .min_width(204.0)
             .max_width(420.0)
             .resizable(true)
             .frame(
                 Frame::new()
                     .fill(pal.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.divider))
-                    .inner_margin(Margin::symmetric(8, 10)),
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(8, 8)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let r_pg = ui
-                        .selectable_label(
-                            self.left_tab == LeftTab::Pages,
-                            egui::RichText::new(format!("Sayfalar ({})", self.ws.page_count()))
-                                .font(bold_font(11.0)),
-                        )
-                        .on_hover_text("Sayfa küçük resimleri (sağ tık ile sayfa işlemleri)");
-                    if r_pg.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if r_pg.clicked() {
-                        self.left_tab = LeftTab::Pages;
-                    }
-                    let r_bm = ui
-                        .selectable_label(
-                            self.left_tab == LeftTab::Bookmarks,
-                            egui::RichText::new("İçindekiler").font(bold_font(11.0)),
-                        )
-                        .on_hover_text("PDF içindeki bölüm başlıkları / yer imleri");
-                    if r_bm.hovered() {
-                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                    }
-                    if r_bm.clicked() {
-                        self.left_tab = LeftTab::Bookmarks;
-                        if self.ws.is_open() {
-                            self.ensure_outlines_loaded();
-                        }
-                    }
-                });
+                // Bento Segmented Tab Card
+                Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin::same(4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            let tab_w = ((ui.available_width() - 4.0) * 0.5).max(80.0);
+                            if pill_toggle_btn_sized(
+                                ui,
+                                pal,
+                                &format!("Sayfalar ({})", self.ws.page_count()),
+                                self.left_tab == LeftTab::Pages,
+                                "Sayfa küçük resimleri (sağ tık ile sayfa işlemleri)",
+                                Some(tab_w),
+                            )
+                            .clicked()
+                            {
+                                self.left_tab = LeftTab::Pages;
+                            }
+                            if pill_toggle_btn_sized(
+                                ui,
+                                pal,
+                                "İçindekiler",
+                                self.left_tab == LeftTab::Bookmarks,
+                                "PDF içindeki bölüm başlıkları / yer imleri",
+                                Some(tab_w),
+                            )
+                            .clicked()
+                            {
+                                self.left_tab = LeftTab::Bookmarks;
+                                if self.ws.is_open() {
+                                    self.ensure_outlines_loaded();
+                                }
+                            }
+                        });
+                    });
                 ui.add_space(6.0);
 
                 if !self.ws.is_open() {
-                    ui.label(
-                        egui::RichText::new("PDF açtığınızda sayfa önizlemeleri ve içindekiler burada görünür.")
-                            .font(regular_font(10.8))
-                            .color(pal.text_muted),
-                    );
+                    Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new("PDF açtığınızda sayfa önizlemeleri ve içindekiler burada görünür.")
+                                    .font(regular_font(10.8))
+                                    .color(pal.text_muted),
+                            );
+                        });
                     return;
                 }
 
                 if self.left_tab == LeftTab::Bookmarks {
                     self.ensure_outlines_loaded();
-                    let btn_w = ui.available_width().max(140.0);
-                    ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Yer İmlerini Düzenle", btn_w)
-                            .on_hover_text(
-                                "Yer imi ekle, düzenle, sırala veya otomatik içindekiler üret",
-                            )
-                            .clicked()
-                        {
-                            self.open_bookmarks_modal();
-                        }
-                    });
-                    ui.add_space(6.0);
-                    if self.outlines_loading {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(
-                                egui::RichText::new("İçindekiler okunuyor...")
+                    Frame::new()
+                        .fill(pal.card_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(6))
+                        .show(ui, |ui| {
+                            let btn_w = ui.available_width().max(130.0);
+                            if fluent_secondary_btn(ui, pal, "Yer İmlerini Düzenle", btn_w)
+                                .on_hover_text(
+                                    "Yer imi ekle, düzenle, sırala veya otomatik içindekiler üret",
+                                )
+                                .clicked()
+                            {
+                                self.open_bookmarks_modal();
+                            }
+                            ui.add_space(6.0);
+                            if self.outlines_loading {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        egui::RichText::new("İçindekiler okunuyor...")
+                                            .font(regular_font(10.8))
+                                            .color(pal.text_muted),
+                                    );
+                                });
+                            } else if self.outlines.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Bu PDF belgesinde gömülü içindekiler (yer imi) başlığı bulunmuyor.",
+                                    )
                                     .font(regular_font(10.8))
                                     .color(pal.text_muted),
-                            );
-                        });
-                    } else if self.outlines.is_empty() {
-                        ui.label(
-                            egui::RichText::new(
-                                "Bu PDF belgesinde gömülü içindekiler (yer imi) başlığı bulunmuyor.",
-                            )
-                            .font(regular_font(10.8))
-                            .color(pal.text_muted),
-                        );
-                    } else {
-                        let items = self.outlines.clone();
-                        egui::ScrollArea::vertical()
-                            .id_salt("ap_outlines_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let row_w = ui.available_width().max(140.0);
-                                let page_col_w = 38.0_f32;
-                                for item in &items {
-                                    let indent = (item.depth as f32 * 10.0).min(36.0);
-                                    let active = item.page_index == self.current_page;
-                                    let title_w =
-                                        (row_w - indent - page_col_w - 18.0).max(60.0);
-                                    let fr = Frame::new()
-                                        .fill(if active {
-                                            pal.btn_active_bg
-                                        } else {
-                                            Color32::TRANSPARENT
-                                        })
-                                        .stroke(if active {
-                                            Stroke::new(1.0_f32, pal.accent_bright)
-                                        } else {
-                                            Stroke::NONE
-                                        })
-                                        .corner_radius(CornerRadius::same(5))
-                                        .inner_margin(Margin::symmetric(5, 4))
-                                        .show(ui, |ui| {
-                                            ui.set_width((row_w - 4.0).max(130.0));
-                                            ui.horizontal_top(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 4.0;
-                                                if indent > 0.0 {
-                                                    ui.add_space(indent);
+                                );
+                            } else {
+                                let items = self.outlines.clone();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("ap_outlines_scroll")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        let row_w = ui.available_width().max(130.0);
+                                        let page_col_w = 38.0_f32;
+                                        for item in &items {
+                                            let indent = (item.depth as f32 * 10.0).min(36.0);
+                                            let active = item.page_index == self.current_page;
+                                            let title_w =
+                                                (row_w - indent - page_col_w - 18.0).max(54.0);
+                                            let fr = Frame::new()
+                                                .fill(if active {
+                                                    pal.active_pill_fill()
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .stroke(if active {
+                                                    Stroke::new(1.0_f32, pal.active_pill_stroke())
+                                                } else {
+                                                    Stroke::NONE
+                                                })
+                                                .corner_radius(CornerRadius::same(7))
+                                                .inner_margin(Margin::symmetric(5, 4))
+                                                .show(ui, |ui| {
+                                                    ui.set_width((row_w - 4.0).max(120.0));
+                                                    ui.horizontal_top(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        if indent > 0.0 {
+                                                            ui.add_space(indent);
+                                                        }
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(title_w, 0.0),
+                                                            egui::Layout::top_down(egui::Align::LEFT),
+                                                            |ui| {
+                                                                ui.set_width(title_w);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&item.title)
+                                                                            .font(if active {
+                                                                                bold_font(10.6)
+                                                                            } else {
+                                                                                regular_font(10.4)
+                                                                            })
+                                                                            .color(if active {
+                                                                                pal.accent_bright
+                                                                            } else {
+                                                                                pal.text_primary
+                                                                            }),
+                                                                    )
+                                                                    .wrap()
+                                                                    .selectable(false),
+                                                                );
+                                                            },
+                                                        );
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(page_col_w, 0.0),
+                                                            egui::Layout::top_down(egui::Align::RIGHT),
+                                                            |ui| {
+                                                                ui.set_width(page_col_w);
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(format!(
+                                                                            "s.{}",
+                                                                            item.page_index + 1
+                                                                        ))
+                                                                        .font(bold_font(10.0))
+                                                                        .color(if active {
+                                                                            pal.accent_bright
+                                                                        } else {
+                                                                            pal.text_muted
+                                                                        }),
+                                                                    )
+                                                                    .selectable(false),
+                                                                );
+                                                            },
+                                                        );
+                                                    });
+                                                });
+                                            let r = fr.response.interact(Sense::click());
+                                            if r.hovered() {
+                                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                                if !active {
+                                                    ui.painter().rect_stroke(
+                                                        r.rect,
+                                                        CornerRadius::same(7),
+                                                        Stroke::new(1.0_f32, pal.border),
+                                                        egui::StrokeKind::Inside,
+                                                    );
                                                 }
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(title_w, 0.0),
-                                                    egui::Layout::top_down(egui::Align::LEFT),
-                                                    |ui| {
-                                                        ui.set_width(title_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&item.title)
-                                                                    .font(if active {
-                                                                        bold_font(10.6)
-                                                                    } else {
-                                                                        regular_font(10.4)
-                                                                    })
-                                                                    .color(if active {
-                                                                        pal.accent_bright
-                                                                    } else {
-                                                                        pal.text_primary
-                                                                    }),
-                                                            )
-                                                            .wrap()
-                                                            .selectable(false),
-                                                        );
-                                                    },
-                                                );
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(page_col_w, 0.0),
-                                                    egui::Layout::top_down(egui::Align::RIGHT),
-                                                    |ui| {
-                                                        ui.set_width(page_col_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(format!(
-                                                                    "s.{}",
-                                                                    item.page_index + 1
-                                                                ))
-                                                                .font(bold_font(10.0))
-                                                                .color(if active {
-                                                                    pal.accent_bright
-                                                                } else {
-                                                                    pal.text_muted
-                                                                }),
-                                                            )
-                                                            .selectable(false),
-                                                        );
-                                                    },
-                                                );
-                                            });
-                                        });
-                                    let r = fr.response.interact(Sense::click());
-                                    if r.hovered() {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                        if !active {
-                                            ui.painter().rect_stroke(
-                                                r.rect,
-                                                CornerRadius::same(5),
-                                                Stroke::new(1.0_f32, pal.border),
-                                                egui::StrokeKind::Inside,
-                                            );
+                                            }
+                                            if r.on_hover_text(format!(
+                                                "{}\nSayfa {} konumuna git",
+                                                item.title,
+                                                item.page_index + 1
+                                            ))
+                                            .clicked()
+                                            {
+                                                self.jump_to_page(item.page_index);
+                                            }
+                                            ui.add_space(2.0);
                                         }
-                                    }
-                                    if r.on_hover_text(format!(
-                                        "{}\nSayfa {} konumuna git",
-                                        item.title,
-                                        item.page_index + 1
-                                    ))
-                                    .clicked()
-                                    {
-                                        self.jump_to_page(item.page_index);
-                                    }
-                                    ui.add_space(2.0);
-                                }
-                            });
-                    }
+                                    });
+                            }
+                        });
                     return;
                 }
 
@@ -4291,178 +4501,225 @@ impl AnvilPressApp {
                 let mut action: Option<ThumbCtxAction> = None;
                 let total = self.ws.page_count();
 
-                egui::ScrollArea::vertical()
-                    .id_salt("ap_thumbs_scroll")
-                    .auto_shrink([false, false])
+                // Cohesive Bento Card container for Thumbnail Rail
+                Frame::new()
+                    .fill(pal.card_bg)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(6))
                     .show(ui, |ui| {
-                        let card_w = (ui.available_width() - 6.0).clamp(138.0, 260.0);
-                        let thumb_w = (card_w - 14.0).clamp(118.0, 232.0);
-                        for idx in 0..total {
-                            let active = idx == self.current_page;
-                            let (pw, ph) = self
-                                .ws
-                                .page_sizes
-                                .get(idx)
-                                .copied()
-                                .unwrap_or((595.0, 842.0));
-                            let thumb_h = (thumb_w * (ph / pw.max(1.0))).clamp(64.0, 220.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ap_thumbs_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let card_w = (ui.available_width() - 4.0).clamp(132.0, 260.0);
+                                let thumb_w = (card_w - 14.0).clamp(114.0, 232.0);
+                                for idx in 0..total {
+                                    let active = idx == self.current_page;
+                                    let (pw, ph) = self
+                                        .ws
+                                        .page_sizes
+                                        .get(idx)
+                                        .copied()
+                                        .unwrap_or((595.0, 842.0));
+                                    let thumb_h = (thumb_w * (ph / pw.max(1.0))).clamp(64.0, 220.0);
 
-                            let (card_r, resp) = ui.allocate_exact_size(
-                                Vec2::new(card_w, thumb_h + 26.0),
-                                Sense::click(),
-                            );
-                            // GÖRÜNÜR ALAN SANALLAŞTIRMASI (C2): yalnızca ekranda görünen sayfalar çizilir!
-                            let visible = ui.is_rect_visible(card_r.expand2(Vec2::new(0.0, 260.0)));
-                            if visible {
-                                if resp.hovered() {
-                                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                }
-                                ui.painter().rect_filled(
-                                    card_r,
-                                    CornerRadius::same(7),
-                                    if active {
-                                        pal.btn_active_bg
-                                    } else if resp.hovered() {
-                                        pal.btn_hover_bg
-                                    } else {
-                                        pal.card_bg
-                                    },
-                                );
-                                ui.painter().rect_stroke(
-                                    card_r,
-                                    CornerRadius::same(7),
-                                    Stroke::new(
-                                        if active { 1.8_f32 } else { 1.0_f32 },
-                                        if active { pal.accent_bright } else { pal.border },
-                                    ),
-                                    egui::StrokeKind::Inside,
-                                );
-
-                                let img_r = Rect::from_min_size(
-                                    Pos2::new(card_r.center().x - thumb_w * 0.5, card_r.min.y + 6.0),
-                                    Vec2::new(thumb_w, thumb_h),
-                                );
-                                if let Some(tex) = self.get_or_request_thumb_texture(idx) {
-                                    ui.painter().image(
-                                        tex.id(),
-                                        img_r,
-                                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                        Color32::WHITE,
+                                    let (card_r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(card_w, thumb_h + 28.0),
+                                        Sense::click(),
                                     );
-                                } else {
-                                    ui.painter().rect_filled(
-                                        img_r,
-                                        CornerRadius::same(2),
-                                        Color32::from_rgb(245, 247, 250),
-                                    );
-                                    ui.painter().text(
-                                        img_r.center(),
-                                        Align2::CENTER_CENTER,
-                                        format!("{}", idx + 1),
-                                        bold_font(14.0),
-                                        Color32::from_rgb(148, 163, 184),
-                                    );
-                                }
-
-                                ui.painter().text(
-                                    Pos2::new(card_r.min.x + 10.0, card_r.max.y - 10.0),
-                                    Align2::LEFT_CENTER,
-                                    format!("Sayfa {}", idx + 1),
-                                    if active { bold_font(10.5) } else { regular_font(10.5) },
-                                    pal.text_primary,
-                                );
-
-                                if total > 1 {
-                                    let up_r = Rect::from_center_size(
-                                        Pos2::new(card_r.max.x - 28.0, card_r.max.y - 10.0),
-                                        Vec2::splat(16.0),
-                                    );
-                                    let dn_r = Rect::from_center_size(
-                                        Pos2::new(card_r.max.x - 10.0, card_r.max.y - 10.0),
-                                        Vec2::splat(16.0),
-                                    );
-                                    if idx > 0 {
-                                        let ur =
-                                            ui.interact(up_r, Id::new(("pg_up", idx)), Sense::click());
-                                        ui.painter().text(
-                                            up_r.center(),
-                                            Align2::CENTER_CENTER,
-                                            "▲",
-                                            regular_font(8.5),
-                                            if ur.hovered() {
-                                                pal.accent_bright
+                                    // GÖRÜNÜR ALAN SANALLAŞTIRMASI (C2): yalnızca ekranda görünen sayfalar çizilir!
+                                    let visible =
+                                        ui.is_rect_visible(card_r.expand2(Vec2::new(0.0, 260.0)));
+                                    if visible {
+                                        if resp.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        ui.painter().rect_filled(
+                                            card_r,
+                                            CornerRadius::same(8),
+                                            if active {
+                                                pal.btn_active_bg
+                                            } else if resp.hovered() {
+                                                pal.btn_hover_bg
                                             } else {
-                                                pal.text_muted
+                                                pal.input_bg
                                             },
                                         );
-                                        if ur.on_hover_text("Yukarı taşı").clicked() {
-                                            action = Some(ThumbCtxAction::Reorder(idx, idx - 1));
-                                        }
-                                    }
-                                    if idx + 1 < total {
-                                        let dr =
-                                            ui.interact(dn_r, Id::new(("pg_dn", idx)), Sense::click());
-                                        ui.painter().text(
-                                            dn_r.center(),
-                                            Align2::CENTER_CENTER,
-                                            "▼",
-                                            regular_font(8.5),
-                                            if dr.hovered() {
-                                                pal.accent_bright
-                                            } else {
-                                                pal.text_muted
-                                            },
+                                        // Active page thumbnail: crisp 2px amethyst outline!
+                                        ui.painter().rect_stroke(
+                                            card_r,
+                                            CornerRadius::same(8),
+                                            Stroke::new(
+                                                if active { 2.0_f32 } else { 1.0_f32 },
+                                                if active { pal.accent } else { pal.border },
+                                            ),
+                                            egui::StrokeKind::Inside,
                                         );
-                                        if dr.on_hover_text("Aşağı taşı").clicked() {
-                                            action = Some(ThumbCtxAction::Reorder(idx, idx + 1));
+
+                                        let img_r = Rect::from_min_size(
+                                            Pos2::new(
+                                                card_r.center().x - thumb_w * 0.5,
+                                                card_r.min.y + 7.0,
+                                            ),
+                                            Vec2::new(thumb_w, thumb_h),
+                                        );
+                                        if let Some(tex) = self.get_or_request_thumb_texture(idx) {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                img_r,
+                                                Rect::from_min_max(
+                                                    Pos2::ZERO,
+                                                    Pos2::new(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                            ui.painter().rect_stroke(
+                                                img_r,
+                                                CornerRadius::same(2),
+                                                Stroke::new(1.0_f32, pal.border.gamma_multiply(0.65)),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        } else {
+                                            ui.painter().rect_filled(
+                                                img_r,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgb(245, 247, 250),
+                                            );
+                                            ui.painter().text(
+                                                img_r.center(),
+                                                Align2::CENTER_CENTER,
+                                                format!("{}", idx + 1),
+                                                bold_font(14.0),
+                                                Color32::from_rgb(148, 163, 184),
+                                            );
+                                        }
+
+                                        ui.painter().text(
+                                            Pos2::new(card_r.min.x + 10.0, card_r.max.y - 10.5),
+                                            Align2::LEFT_CENTER,
+                                            format!("Sayfa {}", idx + 1),
+                                            if active {
+                                                bold_font(10.5)
+                                            } else {
+                                                regular_font(10.5)
+                                            },
+                                            if active { pal.accent_bright } else { pal.text_primary },
+                                        );
+
+                                        if total > 1 {
+                                            let up_r = Rect::from_center_size(
+                                                Pos2::new(card_r.max.x - 28.0, card_r.max.y - 10.5),
+                                                Vec2::splat(16.0),
+                                            );
+                                            let dn_r = Rect::from_center_size(
+                                                Pos2::new(card_r.max.x - 10.0, card_r.max.y - 10.5),
+                                                Vec2::splat(16.0),
+                                            );
+                                            if idx > 0 {
+                                                let ur = ui.interact(
+                                                    up_r,
+                                                    Id::new(("pg_up", idx)),
+                                                    Sense::click(),
+                                                );
+                                                if ur.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    up_r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    "▲",
+                                                    regular_font(8.5),
+                                                    if ur.hovered() {
+                                                        pal.accent_bright
+                                                    } else {
+                                                        pal.text_muted
+                                                    },
+                                                );
+                                                if ur.on_hover_text("Yukarı taşı").clicked() {
+                                                    action =
+                                                        Some(ThumbCtxAction::Reorder(idx, idx - 1));
+                                                }
+                                            }
+                                            if idx + 1 < total {
+                                                let dr = ui.interact(
+                                                    dn_r,
+                                                    Id::new(("pg_dn", idx)),
+                                                    Sense::click(),
+                                                );
+                                                if dr.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    dn_r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    "▼",
+                                                    regular_font(8.5),
+                                                    if dr.hovered() {
+                                                        pal.accent_bright
+                                                    } else {
+                                                        pal.text_muted
+                                                    },
+                                                );
+                                                if dr.on_hover_text("Aşağı taşı").clicked() {
+                                                    action =
+                                                        Some(ThumbCtxAction::Reorder(idx, idx + 1));
+                                                }
+                                            }
+                                        }
+
+                                        // Küçük resim sağ tık bağlam menüsü
+                                        resp.context_menu(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!("Sayfa {}", idx + 1))
+                                                    .font(bold_font(11.0)),
+                                            );
+                                            ui.separator();
+                                            if ui.button("↻ 90° Sağ Döndür").clicked() {
+                                                action = Some(ThumbCtxAction::Rotate(idx, 90));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("↺ 90° Sol Döndür").clicked() {
+                                                action = Some(ThumbCtxAction::Rotate(idx, -90));
+                                                ui.close_menu();
+                                            }
+                                            if ui
+                                                .button(format!("{}. sayfayı çoğalt", idx + 1))
+                                                .clicked()
+                                            {
+                                                action = Some(ThumbCtxAction::Duplicate(idx));
+                                                ui.close_menu();
+                                            }
+                                            if ui.button("Sonrasına Boş Sayfa Ekle").clicked() {
+                                                action = Some(ThumbCtxAction::InsertBlank(idx));
+                                                ui.close_menu();
+                                            }
+                                            if total > 1 {
+                                                ui.separator();
+                                                if ui
+                                                    .button(
+                                                        egui::RichText::new("Sayfayı Sil")
+                                                            .color(pal.danger),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    action = Some(ThumbCtxAction::Delete(idx));
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+
+                                        if resp.clicked() {
+                                            self.jump_to_page(idx);
                                         }
                                     }
+                                    ui.add_space(6.0);
                                 }
-
-                                // Küçük resim sağ tık bağlam menüsü
-                                resp.context_menu(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(format!("Sayfa {}", idx + 1))
-                                            .font(bold_font(11.0)),
-                                    );
-                                    ui.separator();
-                                    if ui.button("↻ 90° Sağ Döndür").clicked() {
-                                        action = Some(ThumbCtxAction::Rotate(idx, 90));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("↺ 90° Sol Döndür").clicked() {
-                                        action = Some(ThumbCtxAction::Rotate(idx, -90));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button(format!("{}. sayfayı çoğalt", idx + 1)).clicked() {
-                                        action = Some(ThumbCtxAction::Duplicate(idx));
-                                        ui.close_menu();
-                                    }
-                                    if ui.button("Sonrasına Boş Sayfa Ekle").clicked() {
-                                        action = Some(ThumbCtxAction::InsertBlank(idx));
-                                        ui.close_menu();
-                                    }
-                                    if total > 1 {
-                                        ui.separator();
-                                        if ui
-                                            .button(
-                                                egui::RichText::new("Sayfayı Sil")
-                                                    .color(pal.danger),
-                                            )
-                                            .clicked()
-                                        {
-                                            action = Some(ThumbCtxAction::Delete(idx));
-                                            ui.close_menu();
-                                        }
-                                    }
-                                });
-
-                                if resp.clicked() {
-                                    self.jump_to_page(idx);
-                                }
-                            }
-                            ui.add_space(6.0);
-                        }
+                            });
                     });
 
                 match action {
@@ -4542,20 +4799,23 @@ impl AnvilPressApp {
 
     fn draw_tools_panel(&mut self, ctx: &egui::Context, pal: &PressPalette) {
         egui::SidePanel::right("anvilpress_tools_panel")
-            .exact_width(226.0)
+            .exact_width(236.0)
             .resizable(false)
             .frame(
                 Frame::new()
                     .fill(pal.sidebar_bg)
-                    .stroke(Stroke::new(1.0_f32, pal.divider))
-                    .inner_margin(Margin::symmetric(10, 10)),
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .inner_margin(Margin::symmetric(8, 8)),
             )
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new("Araçlar")
-                        .font(bold_font(13.0))
-                        .color(pal.text_primary),
-                );
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Araçlar")
+                            .font(bold_font(13.0))
+                            .color(pal.text_primary),
+                    );
+                });
                 ui.add_space(6.0);
 
                 let has_doc = self.ws.is_open() && self.busy_label.is_none();
@@ -4868,42 +5128,52 @@ impl AnvilPressApp {
                     .max_height(avail_h)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.label(
-                            egui::RichText::new("FAVORİLER")
-                                .font(bold_font(9.8))
-                                .color(pal.accent_bright),
-                        );
-                        ui.add_space(3.0);
-                        if self.settings.favorite_tools.is_empty() {
-                            ui.label(
-                                egui::RichText::new(
-                                    "Favoriye eklemek için aracın yanındaki yıldıza bas.",
-                                )
-                                .font(regular_font(10.2))
-                                .color(pal.text_muted),
-                            );
-                        } else {
-                            let dup_dyn_label = format!("{}. sayfayı çoğalt", self.current_page + 1);
-                            for &(id, lbl, icon, _, needs_doc, is_danger, tip) in all_tools {
-                                if !self.settings.is_favorite(id) {
-                                    continue;
-                                }
-                                let enabled = (!needs_doc || has_doc) && self.busy_label.is_none();
-                                let active = self.is_tool_active(id);
-                                let display_lbl = if id == "duplicate" && self.ws.is_open() {
-                                    dup_dyn_label.as_str()
+                        // Favoriler Bento Kartı
+                        Frame::new()
+                            .fill(pal.card_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("FAVORİLER")
+                                        .font(bold_font(9.6))
+                                        .color(pal.accent),
+                                );
+                                ui.add_space(3.0);
+                                if self.settings.favorite_tools.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Favoriye eklemek için aracın yanındaki yıldıza bas.",
+                                        )
+                                        .font(regular_font(10.0))
+                                        .color(pal.text_muted),
+                                    );
                                 } else {
-                                    lbl
-                                };
-                                if tool_row_btn(
-                                    ui, ctx, pal, icon, display_lbl, tip, active, enabled,
-                                    is_danger, true, &mut toggle_fav, "fav", id,
-                                ) {
-                                    triggered = Some(id);
+                                    let dup_dyn_label =
+                                        format!("{}. sayfayı çoğalt", self.current_page + 1);
+                                    for &(id, lbl, icon, _, needs_doc, is_danger, tip) in all_tools {
+                                        if !self.settings.is_favorite(id) {
+                                            continue;
+                                        }
+                                        let enabled =
+                                            (!needs_doc || has_doc) && self.busy_label.is_none();
+                                        let active = self.is_tool_active(id);
+                                        let display_lbl = if id == "duplicate" && self.ws.is_open() {
+                                            dup_dyn_label.as_str()
+                                        } else {
+                                            lbl
+                                        };
+                                        if tool_row_btn(
+                                            ui, ctx, pal, icon, display_lbl, tip, active, enabled,
+                                            is_danger, true, &mut toggle_fav, "fav", id,
+                                        ) {
+                                            triggered = Some(id);
+                                        }
+                                    }
                                 }
-                            }
-                        }
-                        ui.add_space(8.0);
+                            });
+                        ui.add_space(6.0);
 
                         let dup_dyn_label = format!("{}. sayfayı çoğalt", self.current_page + 1);
                         for (group_key, group_title) in [
@@ -4911,32 +5181,42 @@ impl AnvilPressApp {
                             ("duzen", "DÜZENLEME"),
                             ("belge", "BELGE ARAÇLARI"),
                         ] {
-                            ui.label(
-                                egui::RichText::new(group_title)
-                                    .font(bold_font(9.8))
-                                    .color(pal.text_muted),
-                            );
-                            ui.add_space(3.0);
-                            for &(id, lbl, icon, grp, needs_doc, is_danger, tip) in all_tools {
-                                if grp != group_key {
-                                    continue;
-                                }
-                                let enabled = (!needs_doc || has_doc) && self.busy_label.is_none();
-                                let active = self.is_tool_active(id);
-                                let fav = self.settings.is_favorite(id);
-                                let display_lbl = if id == "duplicate" && self.ws.is_open() {
-                                    dup_dyn_label.as_str()
-                                } else {
-                                    lbl
-                                };
-                                if tool_row_btn(
-                                    ui, ctx, pal, icon, display_lbl, tip, active, enabled,
-                                    is_danger, fav, &mut toggle_fav, group_key, id,
-                                ) {
-                                    triggered = Some(id);
-                                }
-                            }
-                            ui.add_space(8.0);
+                            Frame::new()
+                                .fill(pal.card_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(9))
+                                .inner_margin(Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(group_title)
+                                            .font(bold_font(9.6))
+                                            .color(pal.text_muted),
+                                    );
+                                    ui.add_space(3.0);
+                                    for &(id, lbl, icon, grp, needs_doc, is_danger, tip) in
+                                        all_tools
+                                    {
+                                        if grp != group_key {
+                                            continue;
+                                        }
+                                        let enabled =
+                                            (!needs_doc || has_doc) && self.busy_label.is_none();
+                                        let active = self.is_tool_active(id);
+                                        let fav = self.settings.is_favorite(id);
+                                        let display_lbl = if id == "duplicate" && self.ws.is_open() {
+                                            dup_dyn_label.as_str()
+                                        } else {
+                                            lbl
+                                        };
+                                        if tool_row_btn(
+                                            ui, ctx, pal, icon, display_lbl, tip, active, enabled,
+                                            is_danger, fav, &mut toggle_fav, group_key, id,
+                                        ) {
+                                            triggered = Some(id);
+                                        }
+                                    }
+                                });
+                            ui.add_space(6.0);
                         }
                     });
 
@@ -5192,12 +5472,8 @@ impl AnvilPressApp {
             )
         } else {
             (
-                if pal.dark {
-                    Color32::from_rgb(38, 28, 66)
-                } else {
-                    Color32::from_rgb(243, 238, 255)
-                },
-                pal.accent_bright,
+                pal.btn_active_bg,
+                pal.active_pill_stroke(),
                 pal.text_primary,
             )
         };
@@ -5212,7 +5488,7 @@ impl AnvilPressApp {
         let fr = Frame::new()
             .fill(bg)
             .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(CornerRadius::same(7))
+            .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(12, 6))
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(180.0);
@@ -5270,8 +5546,8 @@ impl AnvilPressApp {
         let ctx = ui.ctx().clone();
         Frame::new()
             .fill(pal.card_bg)
-            .stroke(Stroke::new(1.0_f32, pal.accent_bright))
-            .corner_radius(CornerRadius::same(7))
+            .stroke(Stroke::new(1.0_f32, pal.active_pill_stroke()))
+            .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -5611,7 +5887,11 @@ impl AnvilPressApp {
                                 if sel { pal.accent_bright } else { pal.border },
                             ))
                             .corner_radius(CornerRadius::same(5));
-                            if ui.add(btn).clicked() {
+                            if ui
+                                .add(btn)
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .clicked()
+                            {
                                 self.highlight_color = rgb;
                             }
                         }
@@ -5627,6 +5907,7 @@ impl AnvilPressApp {
                             ] {
                                 if ui
                                     .selectable_label(self.draw_shape_kind == kind, kind.label_tr())
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                                     .clicked()
                                 {
                                     self.draw_shape_kind = kind;
@@ -5717,7 +5998,7 @@ impl AnvilPressApp {
         Frame::new()
             .fill(pal.card_bg)
             .stroke(Stroke::new(1.0_f32, pal.border))
-            .corner_radius(CornerRadius::same(7))
+            .corner_radius(CornerRadius::same(9))
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -5843,7 +6124,9 @@ impl AnvilPressApp {
                             );
                         }
                     }
-                    let close_btn = ui.small_button("×");
+                    let close_btn = ui
+                        .small_button("×")
+                        .on_hover_text("Aramayı kapat (Esc)");
                     if close_btn.hovered() {
                         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                     }
@@ -6189,8 +6472,8 @@ impl AnvilPressApp {
                                     page_r,
                                     0.0,
                                     Stroke::new(
-                                        if spread_mode { 2.6_f32 } else { 1.8_f32 },
-                                        pal.accent_bright,
+                                        if spread_mode { 2.4_f32 } else { 2.0_f32 },
+                                        pal.accent,
                                     ),
                                     egui::StrokeKind::Outside,
                                 );
@@ -6662,32 +6945,46 @@ impl AnvilPressApp {
                                             egui::StrokeKind::Inside,
                                         );
                                         if ir.width() >= 48.0 && ir.height() >= 28.0 {
-                                            let badge_text = format!(
+                                            let avail_badge_w = (ir.width() - 8.0).max(24.0);
+                                            let compact_text = format!("#{}", info.index + 1);
+                                            let full_text = format!(
                                                 "Görsel {} • {}×{}",
                                                 info.index + 1,
                                                 info.pixel_size.0,
                                                 info.pixel_size.1
                                             );
+                                            let badge_text = if avail_badge_w < 86.0 {
+                                                compact_text.clone()
+                                            } else {
+                                                full_text
+                                            };
+                                            let desired_w = (badge_text.chars().count() as f32 * 6.2
+                                                + 12.0)
+                                                .max(26.0);
                                             let badge_r = Rect::from_min_size(
                                                 Pos2::new(ir.min.x + 4.0, ir.min.y + 4.0),
-                                                Vec2::new(
-                                                    (badge_text.len() as f32 * 6.0 + 10.0)
-                                                        .min(ir.width() - 8.0),
-                                                    18.0,
-                                                ),
+                                                Vec2::new(desired_w.min(avail_badge_w), 18.0),
                                             );
+                                            let display_text = if badge_r.width() < 86.0 {
+                                                compact_text
+                                            } else {
+                                                badge_text
+                                            };
                                             ui.painter().rect_filled(
                                                 badge_r,
                                                 CornerRadius::same(4),
                                                 Color32::from_rgba_unmultiplied(15, 23, 42, 205),
                                             );
-                                            ui.painter().text(
-                                                badge_r.center(),
-                                                Align2::CENTER_CENTER,
-                                                badge_text,
-                                                bold_font(9.5),
-                                                Color32::WHITE,
-                                            );
+                                            let badge_clip = badge_r.intersect(ui.clip_rect());
+                                            if badge_clip.is_positive() {
+                                                ui.painter().with_clip_rect(badge_clip).text(
+                                                    badge_r.center(),
+                                                    Align2::CENTER_CENTER,
+                                                    display_text,
+                                                    bold_font(9.5),
+                                                    Color32::WHITE,
+                                                );
+                                            }
                                         }
                                         if iresp
                                             .on_hover_text(format!(
@@ -7275,29 +7572,143 @@ impl eframe::App for AnvilPressApp {
     }
 }
 
-fn top_icon_btn(
+fn paint_toolbar_vdiv(ui: &mut Ui, color: Color32) {
+    ui.add_space(2.0);
+    let (sep, _) = ui.allocate_exact_size(Vec2::new(1.0, 16.0), Sense::hover());
+    ui.painter().rect_filled(sep, 0.0, color);
+    ui.add_space(2.0);
+}
+
+fn pill_toggle_btn(
     ui: &mut Ui,
-    icon: Icon,
-    color: Color32,
-    light_top: bool,
+    pal: &PressPalette,
+    label: &str,
+    active: bool,
     tooltip: &str,
 ) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
-    if resp.hovered() && ui.is_enabled() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        let bg = if light_top {
-            Color32::from_rgba_unmultiplied(15, 23, 42, 16)
-        } else {
-            Color32::from_rgba_unmultiplied(255, 255, 255, 26)
-        };
-        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
-    }
-    let col = if ui.is_enabled() {
-        color
+    pill_toggle_btn_sized(ui, pal, label, active, tooltip, None)
+}
+
+fn pill_toggle_btn_sized(
+    ui: &mut Ui,
+    pal: &PressPalette,
+    label: &str,
+    active: bool,
+    tooltip: &str,
+    fixed_width: Option<f32>,
+) -> egui::Response {
+    let fg = if active { pal.accent_bright } else { pal.text_muted };
+    let font = if active {
+        bold_font(10.8)
     } else {
-        color.gamma_multiply(0.35)
+        regular_font(10.8)
     };
-    paint_icon(ui.painter(), rect.shrink(6.0), icon, col);
+    let w = match fixed_width {
+        Some(fw) => fw.max(36.0),
+        None => {
+            let g = ui
+                .painter()
+                .layout_no_wrap(label.to_string(), font.clone(), fg);
+            (g.size().x + 16.0).max(36.0)
+        }
+    };
+    let sz = Vec2::new(w, 22.0);
+    let (rect, resp) = ui.allocate_exact_size(sz, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if active {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.active_pill_fill());
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(6),
+            Stroke::new(1.0_f32, pal.active_pill_stroke()),
+            egui::StrokeKind::Inside,
+        );
+    } else if resp.hovered() {
+        ui.painter()
+            .rect_filled(rect, CornerRadius::same(6), pal.btn_hover_bg);
+    }
+    let text_col = if active {
+        pal.accent_bright
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.text_muted
+    };
+    let clip_r = rect.shrink2(Vec2::new(4.0, 0.0)).intersect(ui.clip_rect());
+    if clip_r.is_positive() {
+        ui.painter()
+            .with_clip_rect(clip_r)
+            .text(rect.center(), Align2::CENTER_CENTER, label, font, text_col);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn top_icon_btn(
+    ui: &mut Ui,
+    pal: &PressPalette,
+    icon: Icon,
+    color: Color32,
+    on_colored_bar: bool,
+    active: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(27.0), Sense::click());
+    let enabled = ui.is_enabled();
+    if resp.hovered() && enabled {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if active && enabled {
+        if on_colored_bar {
+            ui.painter().rect_filled(
+                rect,
+                CornerRadius::same(6),
+                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+            );
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 130)),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(6), pal.active_pill_fill());
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, pal.active_pill_stroke()),
+                egui::StrokeKind::Inside,
+            );
+        }
+    } else if resp.hovered() && enabled {
+        let bg = if on_colored_bar {
+            Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        } else {
+            pal.btn_hover_bg
+        };
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    let col = if !enabled {
+        color.gamma_multiply(0.32)
+    } else if active {
+        if on_colored_bar {
+            Color32::WHITE
+        } else {
+            pal.accent_bright
+        }
+    } else if resp.hovered() {
+        if on_colored_bar {
+            Color32::WHITE
+        } else {
+            pal.text_primary
+        }
+    } else {
+        color
+    };
+    paint_icon(ui.painter(), rect.shrink(5.5), icon, col);
     resp.on_hover_text(tooltip)
 }
 
@@ -7319,7 +7730,7 @@ fn tool_row_btn(
 ) -> bool {
     let w = ui.available_width();
     let (r, resp) = ui.allocate_exact_size(
-        Vec2::new(w, 30.0),
+        Vec2::new(w, 29.0),
         if enabled { Sense::click() } else { Sense::hover() },
     );
     let star_r = Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(22.0));
@@ -7334,11 +7745,11 @@ fn tool_row_btn(
     }
     if active {
         ui.painter()
-            .rect_filled(r, CornerRadius::same(6), pal.btn_active_bg);
+            .rect_filled(r, CornerRadius::same(7), pal.active_pill_fill());
         ui.painter().rect_stroke(
             r,
-            CornerRadius::same(6),
-            Stroke::new(1.2_f32, pal.accent_bright),
+            CornerRadius::same(7),
+            Stroke::new(1.0_f32, pal.active_pill_stroke()),
             egui::StrokeKind::Inside,
         );
     } else if resp.hovered() && enabled {
@@ -7351,10 +7762,21 @@ fn tool_row_btn(
         } else {
             pal.btn_hover_bg
         };
-        ui.painter().rect_filled(r, CornerRadius::same(6), hover_bg);
+        ui.painter().rect_filled(r, CornerRadius::same(7), hover_bg);
     }
 
-    let fg = if !enabled {
+    let icon_col = if !enabled {
+        pal.icon_stroke.gamma_multiply(0.38)
+    } else if active {
+        pal.accent_bright
+    } else if is_danger && resp.hovered() {
+        pal.danger
+    } else if resp.hovered() {
+        pal.text_primary
+    } else {
+        pal.icon_stroke
+    };
+    let text_col = if !enabled {
         pal.text_muted.gamma_multiply(0.45)
     } else if active {
         pal.accent_bright
@@ -7364,7 +7786,7 @@ fn tool_row_btn(
         pal.text_primary
     };
     let icon_r = Rect::from_min_size(Pos2::new(r.min.x + 8.0, r.center().y - 7.5), Vec2::splat(15.0));
-    paint_icon(ui.painter(), icon_r, icon, fg);
+    paint_icon(ui.painter(), icon_r, icon, icon_col);
     let clip_r = Rect::from_min_max(
         Pos2::new(icon_r.max.x + 6.0, r.min.y),
         Pos2::new(star_r.min.x - 4.0, r.max.y),
@@ -7376,8 +7798,8 @@ fn tool_row_btn(
             Pos2::new(icon_r.max.x + 8.0, r.center().y),
             Align2::LEFT_CENTER,
             label,
-            if active { bold_font(11.3) } else { regular_font(11.3) },
-            fg,
+            if active { bold_font(11.2) } else { regular_font(11.2) },
+            text_col,
         );
     }
 
@@ -7390,7 +7812,7 @@ fn tool_row_btn(
         } else if star_resp.hovered() {
             pal.text_primary
         } else {
-            pal.text_muted.gamma_multiply(0.55)
+            pal.icon_stroke.gamma_multiply(0.50)
         },
     );
 

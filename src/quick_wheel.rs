@@ -8,8 +8,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
 use egui::{
-    Align2, Color32, CornerRadius, CursorIcon, Key, Painter, Pos2, Rect, Sense, Shape, Stroke,
-    Vec2,
+    Align2, Color32, ColorImage, CornerRadius, CursorIcon, Key, Painter, Pos2, Rect, Sense, Shape,
+    Stroke, TextureHandle, TextureOptions, Vec2,
 };
 
 use crate::converter::{
@@ -69,6 +69,7 @@ pub struct QuickConvertWheelApp {
     transparent_chrome_applied: bool,
     had_focus_once: bool,
     auto_close_requested: bool,
+    hub_icon_tex: Option<TextureHandle>,
 }
 
 impl QuickConvertWheelApp {
@@ -87,6 +88,20 @@ impl QuickConvertWheelApp {
         let targets = quick_convert_targets_for_paths(&source_paths);
         let n = targets.len();
         let now = Instant::now();
+        let hub_icon_tex = image::load_from_memory(crate::PRESS_ICON_PNG).ok().map(|img| {
+            let rgba = img.to_rgba8();
+            let resized = image::imageops::resize(
+                &rgba,
+                48,
+                48,
+                image::imageops::FilterType::Lanczos3,
+            );
+            ctx.load_texture(
+                "anvilpress_wheel_hub_emblem",
+                ColorImage::from_rgba_unmultiplied([48, 48], resized.as_raw()),
+                TextureOptions::LINEAR,
+            )
+        });
         Self {
             source_paths,
             targets,
@@ -101,6 +116,7 @@ impl QuickConvertWheelApp {
             transparent_chrome_applied: false,
             had_focus_once: false,
             auto_close_requested: false,
+            hub_icon_tex,
         }
     }
 
@@ -424,17 +440,13 @@ impl QuickConvertWheelApp {
                 };
                 painter.circle_filled(center, outer_halo_r, halo_col);
 
-                // İnce dış referans çemberi
-                let track_bg = if pal.dark {
-                    with_alpha(pal.canvas_bg, (238.0 * ease) as u8)
-                } else {
-                    with_alpha(Color32::from_rgb(241, 245, 249), (242.0 * ease) as u8)
-                };
+                // İnce dış referans çemberi (Obsidian / Alabaster Bento)
+                let track_bg = with_alpha(pal.canvas_bg, (242.0 * ease) as u8);
                 painter.circle_filled(center, (OUTER_RADIUS + 3.0) * scale, track_bg);
                 painter.circle_stroke(
                     center,
                     (OUTER_RADIUS + 3.0) * scale,
-                    Stroke::new(1.0_f32, with_alpha(pal.border, (210.0 * ease) as u8)),
+                    Stroke::new(1.0_f32, with_alpha(pal.border, (220.0 * ease) as u8)),
                 );
 
                 // 2) Radyal dönüştürme dilimleri
@@ -454,6 +466,11 @@ impl QuickConvertWheelApp {
                         target.accent_rgb[1],
                         target.accent_rgb[2],
                     );
+                    let fg_accent = if pal.dark {
+                        blend_color(accent, Color32::WHITE, 0.32)
+                    } else {
+                        accent
+                    };
 
                     let is_active_conv = converting_target
                         .map(|ct| ct.kind == target.kind)
@@ -527,7 +544,7 @@ impl QuickConvertWheelApp {
                             accent
                         }
                     } else {
-                        with_alpha(accent, (245.0 * ease * dim_factor) as u8)
+                        with_alpha(fg_accent, (245.0 * ease * dim_factor) as u8)
                     };
 
                     let icon_rect = Rect::from_center_size(
@@ -560,7 +577,7 @@ impl QuickConvertWheelApp {
                         center.y + mid_a.sin() * num_r,
                     );
                     let num_col = if highlighted == Some(i) {
-                        with_alpha(accent, (230.0 * ease) as u8)
+                        with_alpha(fg_accent, (235.0 * ease) as u8)
                     } else {
                         with_alpha(pal.text_muted, (150.0 * ease * dim_factor) as u8)
                     };
@@ -573,32 +590,33 @@ impl QuickConvertWheelApp {
                     );
                 }
 
-                // 3) Merkez Göbek (Dinamik Önizleme / İlerleme Halkası)
+                // 3) Merkez Göbek (Obsidian Bento Hub + Geometric Fold Anvil Amblemi)
                 let hub_r = HUB_RADIUS * scale;
                 let active_target = converting_target
                     .or_else(|| highlighted.and_then(|idx| self.targets.get(idx).copied()));
                 let hub_accent = active_target
                     .map(|t| Color32::from_rgb(t.accent_rgb[0], t.accent_rgb[1], t.accent_rgb[2]))
                     .unwrap_or(pal.accent);
-
-                let hub_fill = if pal.dark {
-                    with_alpha(pal.title_bg, (252.0 * ease) as u8)
+                let hub_fg_accent = if pal.dark {
+                    blend_color(hub_accent, Color32::WHITE, 0.32)
                 } else {
-                    with_alpha(Color32::WHITE, (252.0 * ease) as u8)
+                    hub_accent
                 };
+
+                let hub_fill = with_alpha(pal.card_bg, (252.0 * ease) as u8);
                 painter.circle_filled(center, hub_r, hub_fill);
                 painter.circle_stroke(
                     center,
                     hub_r,
                     Stroke::new(
-                        if active_target.is_some() { 2.0_f32 } else { 1.5_f32 },
+                        if active_target.is_some() { 2.0_f32 } else { 1.25_f32 },
                         with_alpha(
                             if active_target.is_some() {
                                 hub_accent
                             } else {
                                 pal.border
                             },
-                            (235.0 * ease) as u8,
+                            (240.0 * ease) as u8,
                         ),
                     ),
                 );
@@ -618,7 +636,7 @@ impl QuickConvertWheelApp {
                         Align2::CENTER_CENTER,
                         ct.short_label,
                         bold_font(15.0),
-                        hub_accent,
+                        hub_fg_accent,
                     );
                     painter.text(
                         Pos2::new(center.x, center.y + 8.0),
@@ -641,7 +659,7 @@ impl QuickConvertWheelApp {
                         Align2::CENTER_CENTER,
                         if self.is_batch() { "TOPLU İŞLEM" } else { "DÖNÜŞTÜR" },
                         bold_font(8.5),
-                        hub_accent,
+                        hub_fg_accent,
                     );
                     painter.text(
                         Pos2::new(center.x, center.y - 6.0),
@@ -676,45 +694,68 @@ impl QuickConvertWheelApp {
                         with_alpha(pal.text_muted, 200),
                     );
                 } else if self.is_batch() {
-                    // Çoklu dosya boşta merkez durumu: "N Dosya" rozeti + tür özeti
+                    // Çoklu dosya boşta merkez durumu: Geometric Fold Anvil amblemi + "N Dosya" rozeti
+                    if let Some(ref tex) = self.hub_icon_tex {
+                        let em_r = Rect::from_center_size(
+                            Pos2::new(center.x, center.y - 31.0),
+                            Vec2::splat(22.0),
+                        );
+                        painter.image(
+                            tex.id(),
+                            em_r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                     let badge_txt = format!("{} Dosya", self.source_paths.len());
                     let badge_rect = Rect::from_center_size(
-                        Pos2::new(center.x, center.y - 24.0),
-                        Vec2::new(66.0, 19.0),
+                        Pos2::new(center.x, center.y - 8.0),
+                        Vec2::new(66.0, 18.0),
                     );
-                    painter.rect_filled(badge_rect, CornerRadius::same(9), pal.accent);
+                    painter.rect_filled(badge_rect, CornerRadius::same(9), pal.active_pill_fill());
+                    painter.rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(9),
+                        Stroke::new(1.0_f32, pal.active_pill_stroke()),
+                        egui::StrokeKind::Inside,
+                    );
                     painter.text(
                         badge_rect.center(),
                         Align2::CENTER_CENTER,
                         truncate_chars(&badge_txt, 10),
                         bold_font(9.5),
-                        Color32::WHITE,
+                        pal.accent_bright,
                     );
 
                     let summary = batch_summary_label(&self.source_paths);
                     painter.text(
-                        Pos2::new(center.x, center.y + 1.0),
+                        Pos2::new(center.x, center.y + 13.0),
                         Align2::CENTER_CENTER,
                         truncate_chars(&summary, 15),
-                        bold_font(11.5),
+                        bold_font(10.8),
                         pal.text_primary,
                     );
                     painter.text(
-                        Pos2::new(center.x, center.y + 18.0),
+                        Pos2::new(center.x, center.y + 29.0),
                         Align2::CENTER_CENTER,
                         "Toplu işlem seçin",
-                        regular_font(9.2),
+                        regular_font(8.8),
                         pal.text_muted,
                     );
-                    painter.text(
-                        Pos2::new(center.x, center.y + 31.0),
-                        Align2::CENTER_CENTER,
-                        "AnvilPress",
-                        bold_font(8.5),
-                        pal.accent_bright,
-                    );
                 } else {
-                    // Tekli dosya boşta merkez durumu: kaynak uzantı rozeti + dosya adı
+                    // Tekli dosya boşta merkez durumu: Geometric Fold Anvil amblemi + kaynak uzantı rozeti
+                    if let Some(ref tex) = self.hub_icon_tex {
+                        let em_r = Rect::from_center_size(
+                            Pos2::new(center.x, center.y - 31.0),
+                            Vec2::splat(22.0),
+                        );
+                        painter.image(
+                            tex.id(),
+                            em_r,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
                     let ext_badge = self
                         .primary_source()
                         .extension()
@@ -723,16 +764,22 @@ impl QuickConvertWheelApp {
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| "DOSYA".to_string());
                     let badge_rect = Rect::from_center_size(
-                        Pos2::new(center.x, center.y - 24.0),
-                        Vec2::new(46.0, 18.0),
+                        Pos2::new(center.x, center.y - 8.0),
+                        Vec2::new(48.0, 17.0),
                     );
-                    painter.rect_filled(badge_rect, CornerRadius::same(9), pal.accent);
+                    painter.rect_filled(badge_rect, CornerRadius::same(8), pal.active_pill_fill());
+                    painter.rect_stroke(
+                        badge_rect,
+                        CornerRadius::same(8),
+                        Stroke::new(1.0_f32, pal.active_pill_stroke()),
+                        egui::StrokeKind::Inside,
+                    );
                     painter.text(
                         badge_rect.center(),
                         Align2::CENTER_CENTER,
                         truncate_chars(&ext_badge, 6),
-                        bold_font(9.5),
-                        Color32::WHITE,
+                        bold_font(9.2),
+                        pal.accent_bright,
                     );
 
                     let fname = self
@@ -741,25 +788,18 @@ impl QuickConvertWheelApp {
                         .and_then(|s| s.to_str())
                         .unwrap_or("Dosya");
                     painter.text(
-                        Pos2::new(center.x, center.y + 1.0),
+                        Pos2::new(center.x, center.y + 13.0),
                         Align2::CENTER_CENTER,
                         truncate_chars(fname, 15),
-                        bold_font(10.5),
+                        bold_font(10.4),
                         pal.text_primary,
                     );
                     painter.text(
-                        Pos2::new(center.x, center.y + 18.0),
+                        Pos2::new(center.x, center.y + 29.0),
                         Align2::CENTER_CENTER,
                         "Hedef seçin",
-                        regular_font(9.5),
+                        regular_font(9.0),
                         pal.text_muted,
-                    );
-                    painter.text(
-                        Pos2::new(center.x, center.y + 31.0),
-                        Align2::CENTER_CENTER,
-                        "AnvilPress",
-                        bold_font(8.5),
-                        pal.accent_bright,
                     );
                 }
 
@@ -896,6 +936,11 @@ impl QuickConvertWheelApp {
     ) {
         let partial = failed_count > 0;
         let accent_col = if partial { pal.warning } else { pal.success };
+        let primary_btn_fill = if partial {
+            Color32::from_rgb(180, 83, 9) // Amber-700 (>= 5.0:1 with white text)
+        } else {
+            Color32::from_rgb(21, 128, 61) // Green-700 (>= 5.1:1 with white text)
+        };
         let card = Rect::from_center_size(
             center,
             Vec2::new(330.0, if partial { 196.0 } else { 178.0 }),
@@ -984,7 +1029,7 @@ impl QuickConvertWheelApp {
         let mut action = 0u8;
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(btn_area), |ui| {
             ui.horizontal_centered(|ui| {
-                if fluent_primary_btn(ui, accent_col, "Aç", 76.0).clicked() {
+                if fluent_primary_btn(ui, primary_btn_fill, "Aç", 76.0).clicked() {
                     action = 1;
                 }
                 if fluent_secondary_btn(ui, pal, "Klasörde Göster", 122.0).clicked() {
@@ -1278,8 +1323,8 @@ fn paint_arc_stroke(
 fn paint_quick_icon(painter: &Painter, rect: Rect, kind: QuickIconKind, col: Color32) {
     let s = rect.width().min(rect.height());
     let c = rect.center();
-    let st = Stroke::new(1.5_f32, col);
-    let thin = Stroke::new(1.2_f32, col);
+    let st = Stroke::new(1.4_f32, col);
+    let thin = Stroke::new(1.25_f32, col);
 
     match kind {
         QuickIconKind::Docx | QuickIconKind::Pdf => {

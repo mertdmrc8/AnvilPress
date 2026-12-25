@@ -799,7 +799,15 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                         for (idx, &(lbl, rgb, tip)) in OFFICE_STAMP_PRESETS.iter().enumerate() {
                             let active = app.stamp_studio.office_preset == idx
                                 && app.stamp_studio.custom_stamp_label.trim().is_empty();
-                            let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                            let col = if pal.dark {
+                                Color32::from_rgb(
+                                    ((rgb[0] as f32) * 0.50 + 255.0 * 0.50).round() as u8,
+                                    ((rgb[1] as f32) * 0.50 + 255.0 * 0.50).round() as u8,
+                                    ((rgb[2] as f32) * 0.50 + 255.0 * 0.50).round() as u8,
+                                )
+                            } else {
+                                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                            };
                             let r = ui
                                 .add(
                                     egui::Button::new(
@@ -1454,7 +1462,11 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
                                     .color(pal.text_primary),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.small_button("›").clicked()
+                                if ui
+                                    .small_button("›")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Sonraki sayfa")
+                                    .clicked()
                                     && app.print_state.preview_page_pos + 1 < pages_list.len()
                                 {
                                     app.print_state.preview_page_pos += 1;
@@ -1465,7 +1477,11 @@ fn draw_print_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPal
                                     app.print_state.preview_page_pos + 1,
                                     pages_list.len()
                                 ));
-                                if ui.small_button("‹").clicked()
+                                if ui
+                                    .small_button("‹")
+                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                    .on_hover_text("Önceki sayfa")
+                                    .clicked()
                                     && app.print_state.preview_page_pos > 0
                                 {
                                     app.print_state.preview_page_pos -= 1;
@@ -1520,235 +1536,262 @@ fn draw_settings_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_width(470.0);
-            ui.label(
-                egui::RichText::new("Arayüz Teması (Anvil ekosistemi ile uyumlu 5 tema)")
-                    .font(bold_font(12.5))
-                    .color(pal.text_primary),
-            );
-            ui.add_space(6.0);
-            for &mode in ThemeMode::ALL {
-                let sel = app.settings.theme == mode;
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(452.0, 42.0), Sense::click());
-                if resp.hovered() {
-                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                let prev = PressPalette::for_mode(mode);
-                ui.painter().rect_filled(
-                    rect,
-                    CornerRadius::same(7),
-                    if sel {
-                        pal.btn_active_bg
-                    } else if resp.hovered() {
-                        pal.btn_hover_bg
-                    } else {
-                        pal.input_bg
-                    },
-                );
-                ui.painter().rect_stroke(
-                    rect,
-                    CornerRadius::same(7),
-                    Stroke::new(
-                        if sel { 1.5_f32 } else { 1.0_f32 },
-                        if sel { pal.accent_bright } else { pal.border },
-                    ),
-                    egui::StrokeKind::Inside,
-                );
-                let sw = Rect::from_min_size(
-                    Pos2::new(rect.min.x + 10.0, rect.center().y - 11.0),
-                    Vec2::new(34.0, 22.0),
-                );
-                ui.painter().rect_filled(sw, CornerRadius::same(4), prev.canvas_bg);
-                ui.painter().rect_filled(
-                    Rect::from_min_size(sw.min, Vec2::new(34.0, 7.0)),
-                    CornerRadius::same(2),
-                    prev.title_bg,
-                );
-                ui.painter().text(
-                    Pos2::new(sw.max.x + 10.0, rect.min.y + 14.0),
-                    Align2::LEFT_CENTER,
-                    mode.label_tr(),
-                    bold_font(11.5),
-                    pal.text_primary,
-                );
-                ui.painter().text(
-                    Pos2::new(sw.max.x + 10.0, rect.min.y + 29.0),
-                    Align2::LEFT_CENTER,
-                    mode.desc_tr(),
-                    regular_font(10.0),
-                    pal.text_muted,
-                );
-                if resp.clicked() {
-                    app.set_theme(ctx, mode);
-                }
-                ui.add_space(4.0);
-            }
-
-            ui.add_space(8.0);
-            let cb = ui.checkbox(
-                &mut app.settings.auto_check_updates,
-                "Başlangıçta GitHub Releases güncellemelerini otomatik denetle",
-            );
-            if cb.changed() {
-                app.settings.save();
-            }
-
-            ui.add_space(6.0);
-            let mut ctx_menu_on = crate::win_chrome::is_desktop_context_menu_registered();
-            let cb_ctx = ui.checkbox(
-                &mut ctx_menu_on,
-                "Masaüstü sağ tık menüsünde \"AnvilPress ile Dönüştür\" çarkını göster",
-            );
-            if cb_ctx.changed() {
-                let res = if ctx_menu_on {
-                    crate::win_chrome::register_desktop_context_menu()
-                } else {
-                    crate::win_chrome::unregister_desktop_context_menu()
-                };
-                match res {
-                    Ok(()) => {
-                        app.status_msg = Some((
-                            if ctx_menu_on {
-                                "Sağ tık 'AnvilPress ile Dönüştür' menüsü etkinleştirildi.".into()
-                            } else {
-                                "Sağ tık 'AnvilPress ile Dönüştür' menüsü kaldırıldı.".into()
-                            },
-                            false,
-                        ));
-                    }
-                    Err(err) => {
-                        app.status_msg = Some((err, true));
-                    }
-                }
-            }
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                let mut classic_on = crate::win_chrome::is_win11_classic_context_menu_enabled();
-                let cb_w11 = ui
-                    .checkbox(
-                        &mut classic_on,
-                        "Windows 11'de ana sağ tık menüsünde doğrudan göster",
-                    )
-                    .on_hover_text(
-                        "Windows 11 masaüstü uygulamalarını varsayılan olarak 'Daha fazla seçenek göster' altına koyar. \
-                         Bunu açtığınızda 'AnvilPress ile Dönüştür' ilk sağ tıkta doğrudan görünür.",
-                    );
-                if cb_w11.changed() {
-                    match crate::win_chrome::set_win11_classic_context_menu(classic_on) {
-                        Ok(()) => {
-                            crate::win_chrome::restart_explorer_shell();
-                            app.status_msg = Some((
-                                if classic_on {
-                                    "Windows 11 ana sağ tık menüsü etkinleştirildi (Explorer yenilendi).".into()
-                                } else {
-                                    "Windows 11 varsayılan sağ tık menüsüne dönüldü (Explorer yenilendi).".into()
-                                },
-                                false,
-                            ));
-                        }
-                        Err(err) => {
-                            app.status_msg = Some((err, true));
-                        }
-                    }
-                }
-            });
-
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Varsayılan PDF Programı")
-                    .font(bold_font(12.2))
-                    .color(pal.text_primary),
-            );
-            ui.add_space(4.0);
-            Frame::new()
-                .fill(pal.input_bg)
-                .stroke(Stroke::new(1.0_f32, pal.border))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(10, 8))
+            egui::ScrollArea::vertical()
+                .id_salt("ap_settings_scroll")
+                .max_height((ctx.screen_rect().height() - 92.0).max(280.0))
+                .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width() - 4.0);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(
-                                "AnvilPress'i kullanıcı hesabınız için (.pdf) kayıtlı uygulamalar listesine ekler ve Windows Varsayılan Uygulamalar ekranını açar.",
-                            )
-                            .font(regular_font(10.5))
-                            .color(pal.text_muted),
-                        )
-                        .wrap(),
+                    ui.label(
+                        egui::RichText::new("Arayüz Teması — Obsidian Bento Studio (5 tema)")
+                            .font(bold_font(12.5))
+                            .color(pal.text_primary),
                     );
                     ui.add_space(6.0);
-                    if fluent_primary_btn(
-                        ui,
-                        pal.accent,
-                        "AnvilPress'i Varsayılan PDF Görüntüleyici Yap",
-                        286.0,
-                    )
-                    .clicked()
-                    {
-                        match crate::settings::register_as_default_pdf_app() {
+                    let card_w = (ui.available_width() - 4.0).clamp(320.0, 452.0);
+                    for &mode in ThemeMode::ALL {
+                        let sel = app.settings.theme == mode;
+                        let (rect, resp) =
+                            ui.allocate_exact_size(Vec2::new(card_w, 44.0), Sense::click());
+                        if resp.hovered() {
+                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        let prev = PressPalette::for_mode(mode);
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(8),
+                            if sel {
+                                pal.active_pill_fill()
+                            } else if resp.hovered() {
+                                pal.btn_hover_bg
+                            } else {
+                                pal.input_bg
+                            },
+                        );
+                        ui.painter().rect_stroke(
+                            rect,
+                            CornerRadius::same(8),
+                            Stroke::new(
+                                if sel { 1.5_f32 } else { 1.0_f32 },
+                                if sel { pal.accent } else { pal.border },
+                            ),
+                            egui::StrokeKind::Inside,
+                        );
+                        let sw = Rect::from_min_size(
+                            Pos2::new(rect.min.x + 10.0, rect.center().y - 12.0),
+                            Vec2::new(36.0, 24.0),
+                        );
+                        ui.painter().rect_filled(sw, CornerRadius::same(5), prev.canvas_bg);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(sw.min, Vec2::new(36.0, 7.0)),
+                            CornerRadius::same(3),
+                            prev.title_bg,
+                        );
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                Pos2::new(sw.min.x + 4.0, sw.min.y + 10.0),
+                                Vec2::new(17.0, 10.0),
+                            ),
+                            CornerRadius::same(2),
+                            prev.card_bg,
+                        );
+                        ui.painter().circle_filled(
+                            Pos2::new(sw.max.x - 6.0, sw.max.y - 6.0),
+                            3.2,
+                            prev.accent,
+                        );
+                        ui.painter().rect_stroke(
+                            sw,
+                            CornerRadius::same(5),
+                            Stroke::new(1.0_f32, prev.border),
+                            egui::StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            Pos2::new(sw.max.x + 10.0, rect.min.y + 15.0),
+                            Align2::LEFT_CENTER,
+                            mode.label_tr(),
+                            bold_font(11.5),
+                            if sel { pal.accent_bright } else { pal.text_primary },
+                        );
+                        ui.painter().text(
+                            Pos2::new(sw.max.x + 10.0, rect.min.y + 30.0),
+                            Align2::LEFT_CENTER,
+                            mode.desc_tr(),
+                            regular_font(10.0),
+                            pal.text_muted,
+                        );
+                        if resp.clicked() {
+                            app.set_theme(ctx, mode);
+                        }
+                        ui.add_space(4.0);
+                    }
+
+                    ui.add_space(8.0);
+                    let cb = ui.checkbox(
+                        &mut app.settings.auto_check_updates,
+                        "Başlangıçta GitHub Releases güncellemelerini otomatik denetle",
+                    );
+                    if cb.changed() {
+                        app.settings.save();
+                    }
+
+                    ui.add_space(6.0);
+                    let mut ctx_menu_on = crate::win_chrome::is_desktop_context_menu_registered();
+                    let cb_ctx = ui.checkbox(
+                        &mut ctx_menu_on,
+                        "Masaüstü sağ tık menüsünde \"AnvilPress ile Dönüştür\" çarkını göster",
+                    );
+                    if cb_ctx.changed() {
+                        let res = if ctx_menu_on {
+                            crate::win_chrome::register_desktop_context_menu()
+                        } else {
+                            crate::win_chrome::unregister_desktop_context_menu()
+                        };
+                        match res {
                             Ok(()) => {
-                                let msg = "AnvilPress kaydedildi — açılan Windows Varsayılan Uygulamalar penceresinde .pdf için AnvilPress'i seçin.".to_string();
-                                app.default_app_status = Some((msg.clone(), false));
-                                app.status_msg = Some((msg, false));
+                                app.status_msg = Some((
+                                    if ctx_menu_on {
+                                        "Sağ tık 'AnvilPress ile Dönüştür' menüsü etkinleştirildi.".into()
+                                    } else {
+                                        "Sağ tık 'AnvilPress ile Dönüştür' menüsü kaldırıldı.".into()
+                                    },
+                                    false,
+                                ));
                             }
                             Err(err) => {
-                                app.default_app_status = Some((err.clone(), true));
                                 app.status_msg = Some((err, true));
                             }
                         }
                     }
-                    if let Some((ref msg, is_err)) = app.default_app_status {
-                        ui.add_space(5.0);
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(msg)
-                                    .font(regular_font(10.3))
-                                    .color(if is_err { pal.danger } else { pal.success }),
-                            )
-                            .wrap(),
-                        );
-                    }
-                });
 
-            ui.add_space(10.0);
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("AnvilPress v{}", CURRENT_VERSION))
-                        .font(bold_font(12.0))
-                        .color(pal.accent_bright),
-                );
-                ui.add_space(6.0);
-                if fluent_secondary_btn(ui, pal, "Güncellemeleri Denetle", 148.0).clicked() {
-                    app.trigger_update_check(ctx);
-                }
-                if fluent_secondary_btn(ui, pal, "Sorun Bildir", 96.0).clicked() {
-                    app.open_feedback_modal();
-                }
-                if let Some(ref rel) = app.available_update.clone() {
-                    if let Some(ref dl) = rel.download_url {
-                        if fluent_primary_btn(
-                            ui,
-                            pal.accent,
-                            &format!("v{} Güncelle", rel.version),
-                            116.0,
-                        )
-                        .clicked()
-                        {
-                            updater::download_and_install_async(
-                                dl.clone(),
-                                app.update_tx.clone(),
-                                ctx.clone(),
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let mut classic_on = crate::win_chrome::is_win11_classic_context_menu_enabled();
+                        let cb_w11 = ui
+                            .checkbox(
+                                &mut classic_on,
+                                "Windows 11'de ana sağ tık menüsünde doğrudan göster",
+                            )
+                            .on_hover_text(
+                                "Windows 11 masaüstü uygulamalarını varsayılan olarak 'Daha fazla seçenek göster' altına koyar. \
+                                 Bunu açtığınızda 'AnvilPress ile Dönüştür' ilk sağ tıkta doğrudan görünür.",
                             );
-                            app.status_msg = Some(("Güncelleme indiriliyor...".into(), false));
+                        if cb_w11.changed() {
+                            match crate::win_chrome::set_win11_classic_context_menu(classic_on) {
+                                Ok(()) => {
+                                    crate::win_chrome::restart_explorer_shell();
+                                    app.status_msg = Some((
+                                        if classic_on {
+                                            "Windows 11 ana sağ tık menüsü etkinleştirildi (Explorer yenilendi).".into()
+                                        } else {
+                                            "Windows 11 varsayılan sağ tık menüsüne dönüldü (Explorer yenilendi).".into()
+                                        },
+                                        false,
+                                    ));
+                                }
+                                Err(err) => {
+                                    app.status_msg = Some((err, true));
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new("Varsayılan PDF Programı")
+                            .font(bold_font(12.2))
+                            .color(pal.text_primary),
+                    );
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width() - 4.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(
+                                        "AnvilPress'i kullanıcı hesabınız için (.pdf) kayıtlı uygulamalar listesine ekler ve Windows Varsayılan Uygulamalar ekranını açar.",
+                                    )
+                                    .font(regular_font(10.5))
+                                    .color(pal.text_muted),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(6.0);
+                            if fluent_primary_btn(
+                                ui,
+                                pal.accent,
+                                "AnvilPress'i Varsayılan PDF Görüntüleyici Yap",
+                                286.0,
+                            )
+                            .clicked()
+                            {
+                                match crate::settings::register_as_default_pdf_app() {
+                                    Ok(()) => {
+                                        let msg = "AnvilPress kaydedildi — açılan Windows Varsayılan Uygulamalar penceresinde .pdf için AnvilPress'i seçin.".to_string();
+                                        app.default_app_status = Some((msg.clone(), false));
+                                        app.status_msg = Some((msg, false));
+                                    }
+                                    Err(err) => {
+                                        app.default_app_status = Some((err.clone(), true));
+                                        app.status_msg = Some((err, true));
+                                    }
+                                }
+                            }
+                            if let Some((ref msg, is_err)) = app.default_app_status {
+                                ui.add_space(5.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(msg)
+                                            .font(regular_font(10.3))
+                                            .color(if is_err { pal.danger } else { pal.success }),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+
+                    ui.add_space(10.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("AnvilPress v{}", CURRENT_VERSION))
+                                .font(bold_font(12.0))
+                                .color(pal.accent_bright),
+                        );
+                        ui.add_space(6.0);
+                        if fluent_secondary_btn(ui, pal, "Güncellemeleri Denetle", 148.0).clicked() {
+                            app.trigger_update_check(ctx);
+                        }
+                        if fluent_secondary_btn(ui, pal, "Sorun Bildir", 96.0).clicked() {
+                            app.open_feedback_modal();
+                        }
+                        if let Some(ref rel) = app.available_update.clone() {
+                            if let Some(ref dl) = rel.download_url {
+                                if fluent_primary_btn(
+                                    ui,
+                                    pal.accent,
+                                    &format!("v{} Güncelle", rel.version),
+                                    116.0,
+                                )
+                                .clicked()
+                                {
+                                    updater::download_and_install_async(
+                                        dl.clone(),
+                                        app.update_tx.clone(),
+                                        ctx.clone(),
+                                    );
+                                    app.status_msg = Some(("Güncelleme indiriliyor...".into(), false));
+                                }
+                            }
+                        }
+                    });
+                });
         });
     if !open {
         app.settings_modal_open = false;
@@ -3363,7 +3406,9 @@ fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                                 } else {
                                                     regular_font(10.3)
                                                 })
-                                                .color(if changed {
+                                                .color(if active {
+                                                    Color32::WHITE
+                                                } else if changed {
                                                     pal.text_primary
                                                 } else {
                                                     pal.text_muted
@@ -3422,11 +3467,15 @@ fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                     .show(ui, |ui| {
                                         ui.set_width(half_w - 14.0);
                                         ui.set_height(thumb_h);
-                                        ui.label(
-                                            egui::RichText::new(title)
-                                                .font(bold_font(10.5))
-                                                .color(pal.text_muted),
-                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&title)
+                                                    .font(bold_font(10.5))
+                                                    .color(pal.text_muted),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&title);
                                         let avail = Vec2::new(
                                             (half_w - 22.0).max(120.0),
                                             (thumb_h - 24.0).max(90.0),

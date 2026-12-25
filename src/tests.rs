@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.9.3");
+    assert_eq!(sys.app_version, "1.10.0");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.9.3"));
+    assert!(md_with_sys.contains("AnvilPress v1.10.0"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -4283,5 +4283,92 @@ fn round7_audit_18_fixes_regression() {
         assert!(app.compare_state.bytes_a.is_none());
         assert!(app.compare_state.bytes_b.is_none());
         assert_ne!(app.compare_state.req_id, prev_req);
+    }
+}
+
+/// v1.10.0 — Obsidian Bento Studio (Dark & Light) + Linear/SF Hairline Icons + Geometric Fold Anvil doğrulaması
+#[test]
+fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
+    use crate::icons::{paint_icon, Icon};
+    use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
+
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+
+    // 1) Obsidian Bento (Dark) kesin renk belirteçleri
+    let dark = PressPalette::for_mode(ThemeMode::Dark);
+    assert_eq!(dark.canvas_bg, Color32::from_rgb(14, 17, 23));
+    assert_eq!(dark.title_bg, Color32::from_rgb(18, 22, 32));
+    assert_eq!(dark.sidebar_bg, Color32::from_rgb(18, 22, 32));
+    assert_eq!(dark.card_bg, Color32::from_rgb(21, 26, 37));
+    assert_eq!(dark.input_bg, Color32::from_rgb(26, 32, 46));
+    assert_eq!(dark.btn_hover_bg, Color32::from_rgb(34, 41, 58));
+    assert_eq!(dark.border, Color32::from_rgb(38, 48, 68));
+    assert_eq!(dark.text_primary, Color32::from_rgb(241, 245, 249));
+    assert_eq!(dark.text_muted, Color32::from_rgb(139, 149, 167));
+    assert_eq!(dark.accent, Color32::from_rgb(139, 92, 246));
+    assert_eq!(dark.icon_stroke, Color32::from_rgb(154, 164, 184));
+
+    // 2) Alabaster Bento (Light / White) kesin renk belirteçleri
+    let light = PressPalette::for_mode(ThemeMode::White);
+    assert_eq!(light.canvas_bg, Color32::from_rgb(238, 242, 247));
+    assert_eq!(light.title_bg, Color32::from_rgb(248, 250, 252));
+    assert_eq!(light.sidebar_bg, Color32::from_rgb(248, 250, 252));
+    assert_eq!(light.card_bg, Color32::from_rgb(255, 255, 255));
+    assert_eq!(light.input_bg, Color32::from_rgb(244, 247, 251));
+    assert_eq!(light.btn_hover_bg, Color32::from_rgb(233, 239, 247));
+    assert_eq!(light.border, Color32::from_rgb(216, 224, 236));
+    assert_eq!(light.text_primary, Color32::from_rgb(15, 23, 42));
+    assert_eq!(light.text_muted, Color32::from_rgb(71, 85, 105));
+    assert_eq!(light.accent, Color32::from_rgb(124, 58, 237));
+    assert_eq!(light.icon_stroke, Color32::from_rgb(71, 85, 105));
+
+    // 3) Tüm 45 Linear/SF Hairline vektör simgesi sıfır panikle çizilmeli
+    let all_icons = [
+        Icon::Open, Icon::Save, Icon::Convert, Icon::Print, Icon::Undo, Icon::Redo,
+        Icon::Search, Icon::Settings, Icon::ThemeSun, Icon::ThemeMoon, Icon::Plus,
+        Icon::InsertPdf, Icon::MergePdf, Icon::Rotate, Icon::Crop, Icon::Extract,
+        Icon::Split, Icon::TextEdit, Icon::TextBox, Icon::Image, Icon::EditImage,
+        Icon::Signature, Icon::Note, Icon::Highlight, Icon::Redact, Icon::Ocr,
+        Icon::Compress, Icon::Star, Icon::StarFilled, Icon::ChevronLeft, Icon::ChevronRight,
+        Icon::Trash, Icon::Duplicate, Icon::Pen, Icon::Shape, Icon::Stamp,
+        Icon::Watermark, Icon::PageNumber, Icon::Info, Icon::CopyText, Icon::Compare,
+        Icon::FormFill, Icon::Bookmark, Icon::Feedback, Icon::ExtractImages,
+    ];
+    let ctx = egui::Context::default();
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 200.0))),
+            ..Default::default()
+        },
+        |c| {
+            egui::CentralPanel::default().show(c, |ui| {
+                for (i, &ic) in all_icons.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        Pos2::new((i % 15) as f32 * 24.0, (i / 15) as f32 * 24.0),
+                        Vec2::splat(16.0),
+                    );
+                    paint_icon(ui.painter(), r, ic, dark.icon_stroke);
+                }
+            });
+        },
+    );
+
+    // 4) Quick Convert Radial Wheel — Obsidian Dark & Alabaster Light amblem render testi
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        let wctx = egui::Context::default();
+        let mut wheel = QuickConvertWheelApp::new_with_theme(
+            &wctx,
+            vec![PathBuf::from("ornek.pdf")],
+            mode,
+        );
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+            )),
+            ..Default::default()
+        };
+        let out = wctx.run(raw, |c| wheel.render_frame(c));
+        let _ = wctx.tessellate(out.shapes, out.pixels_per_point);
     }
 }

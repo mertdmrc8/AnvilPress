@@ -878,79 +878,96 @@ pub fn draw_window_control_buttons(
     is_maximized: bool,
 ) -> Rect {
     let hover_bg = if light_top {
-        Color32::from_rgba_unmultiplied(15, 23, 42, 18)
+        Color32::from_rgb(233, 239, 247) // Alabaster Bento hover
     } else {
-        Color32::from_rgba_unmultiplied(255, 255, 255, 28)
+        Color32::from_rgba_unmultiplied(255, 255, 255, 24)
     };
     let close_hover = Color32::from_rgb(196, 43, 28);
-    let btn_sz = Vec2::new(38.0, 36.0);
+    let btn_sz = Vec2::new(38.0, 42.0);
 
-    let (r_close, resp_close) = ui.allocate_exact_size(btn_sz, Sense::click());
-    if resp_close.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(r_close, 0.0, close_hover);
-    }
-    let close_col = if resp_close.hovered() {
-        Color32::WHITE
-    } else {
-        fg_color
-    };
-    let cc = r_close.center();
-    let d = 4.5_f32;
-    ui.painter().line_segment(
-        [Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)],
-        Stroke::new(1.3_f32, close_col),
-    );
-    ui.painter().line_segment(
-        [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
-        Stroke::new(1.3_f32, close_col),
-    );
-    if resp_close.on_hover_text("Kapat").clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-    }
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
 
-    let (r_max, resp_max) = ui.allocate_exact_size(btn_sz, Sense::click());
-    if resp_max.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(r_max, 0.0, hover_bg);
-    }
-    let mc = r_max.center();
-    if is_maximized {
-        let back = Rect::from_min_size(Pos2::new(mc.x - 2.5, mc.y - 4.5), Vec2::splat(7.0));
-        ui.painter()
-            .rect_stroke(back, 0.0, Stroke::new(1.2_f32, fg_color), egui::StrokeKind::Inside);
-        let front = Rect::from_min_size(Pos2::new(mc.x - 4.5, mc.y - 2.5), Vec2::splat(7.0));
-        ui.painter()
-            .rect_stroke(front, 0.0, Stroke::new(1.2_f32, fg_color), egui::StrokeKind::Inside);
-    } else {
-        let sq = Rect::from_center_size(mc, Vec2::splat(9.0));
-        ui.painter()
-            .rect_stroke(sq, 0.0, Stroke::new(1.2_f32, fg_color), egui::StrokeKind::Inside);
-    }
-    let max_tip = if is_maximized {
-        "Önceki Boyut"
-    } else {
-        "Ekranı Kapla"
-    };
-    if resp_max.on_hover_text(max_tip).clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
-    }
+        let (r_close, resp_close) = ui.allocate_exact_size(btn_sz, Sense::click());
+        if resp_close.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r_close, 0.0, close_hover);
+        }
+        let close_col = if resp_close.hovered() {
+            Color32::WHITE
+        } else {
+            fg_color
+        };
+        let cc = r_close.center();
+        let d = 4.5_f32;
+        ui.painter().line_segment(
+            [Pos2::new(cc.x - d, cc.y - d), Pos2::new(cc.x + d, cc.y + d)],
+            Stroke::new(1.3_f32, close_col),
+        );
+        ui.painter().line_segment(
+            [Pos2::new(cc.x + d, cc.y - d), Pos2::new(cc.x - d, cc.y + d)],
+            Stroke::new(1.3_f32, close_col),
+        );
+        if resp_close.on_hover_text("Kapat").clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
 
-    let (r_min, resp_min) = ui.allocate_exact_size(btn_sz, Sense::click());
-    if resp_min.hovered() {
-        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-        ui.painter().rect_filled(r_min, 0.0, hover_bg);
-    }
-    let nc = r_min.center();
-    ui.painter().line_segment(
-        [Pos2::new(nc.x - 5.0, nc.y), Pos2::new(nc.x + 5.0, nc.y)],
-        Stroke::new(1.3_f32, fg_color),
-    );
-    if resp_min.on_hover_text("Simge Durumuna Küçült").clicked() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-    }
+        let (r_max, resp_max) = ui.allocate_exact_size(btn_sz, Sense::click());
+        if resp_max.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r_max, 0.0, hover_bg);
+        }
+        let mc = r_max.center();
+        if is_maximized {
+            let back = Rect::from_min_size(Pos2::new(mc.x - 2.5, mc.y - 4.5), Vec2::splat(7.0));
+            ui.painter().rect_stroke(
+                back,
+                0.0,
+                Stroke::new(1.2_f32, fg_color),
+                egui::StrokeKind::Inside,
+            );
+            let front = Rect::from_min_size(Pos2::new(mc.x - 4.5, mc.y - 2.5), Vec2::splat(7.0));
+            ui.painter().rect_stroke(
+                front,
+                0.0,
+                Stroke::new(1.2_f32, fg_color),
+                egui::StrokeKind::Inside,
+            );
+        } else {
+            let sq = Rect::from_center_size(mc, Vec2::splat(9.0));
+            ui.painter().rect_stroke(
+                sq,
+                0.0,
+                Stroke::new(1.2_f32, fg_color),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let max_tip = if is_maximized {
+            "Önceki Boyut"
+        } else {
+            "Ekranı Kapla"
+        };
+        if resp_max.on_hover_text(max_tip).clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+        }
 
-    r_min.union(r_max).union(r_close)
+        let (r_min, resp_min) = ui.allocate_exact_size(btn_sz, Sense::click());
+        if resp_min.hovered() {
+            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            ui.painter().rect_filled(r_min, 0.0, hover_bg);
+        }
+        let nc = r_min.center();
+        ui.painter().line_segment(
+            [Pos2::new(nc.x - 5.0, nc.y), Pos2::new(nc.x + 5.0, nc.y)],
+            Stroke::new(1.3_f32, fg_color),
+        );
+        if resp_min.on_hover_text("Simge Durumuna Küçült").clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        r_min.union(r_max).union(r_close)
+    })
+    .inner
 }
 
 pub fn handle_borderless_window_resize(ctx: &egui::Context) {
@@ -962,7 +979,7 @@ pub fn handle_borderless_window_resize(ctx: &egui::Context) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
     };
-    if pos.x >= screen.max.x - 114.0 && pos.y <= screen.min.y + 36.0 {
+    if pos.x >= screen.max.x - 114.0 && pos.y <= screen.min.y + 42.0 {
         return;
     }
     let m = 5.0_f32;
