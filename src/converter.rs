@@ -218,6 +218,17 @@ pub fn export_pdf_bytes_to_images_zip(
     target: &Path,
     as_jpeg: bool,
 ) -> Result<(), String> {
+    export_pdf_bytes_to_images_zip_with_quality(data, page_count, target, as_jpeg, 90)
+}
+
+pub fn export_pdf_bytes_to_images_zip_with_quality(
+    data: Arc<Vec<u8>>,
+    page_count: usize,
+    target: &Path,
+    as_jpeg: bool,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    let quality = jpeg_quality.clamp(40, 100);
     let mut engine = RenderEngine::default();
     let file = std::fs::File::create(target)
         .map_err(|e| format!("ZIP dosyası oluşturulamadı: {}", e))?;
@@ -239,7 +250,7 @@ pub fn export_pdf_bytes_to_images_zip(
                 rgb.push(px[2]);
             }
             let mut jpg = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut jpg, 90);
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
             enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
             jpg
@@ -491,6 +502,143 @@ pub enum QuickTargetKind {
     BatchMergeAllToPdf,
     BatchToTxt,
     BatchToHtml,
+}
+
+impl QuickTargetKind {
+    pub fn as_settings_key(self) -> &'static str {
+        match self {
+            Self::PdfToDocx => "PdfToDocx",
+            Self::PdfToPng => "PdfToPng",
+            Self::PdfToJpg => "PdfToJpg",
+            Self::PdfToTxt => "PdfToTxt",
+            Self::PdfToHtml => "PdfToHtml",
+            Self::PdfCompress => "PdfCompress",
+            Self::PdfOcr => "PdfOcr",
+            Self::ImageToPdf => "ImageToPdf",
+            Self::ImageToPng => "ImageToPng",
+            Self::ImageToJpg => "ImageToJpg",
+            Self::ImageToWebp => "ImageToWebp",
+            Self::ImageToBmp => "ImageToBmp",
+            Self::ImageToIco => "ImageToIco",
+            Self::TextToPdf => "TextToPdf",
+            Self::TextToDocx => "TextToDocx",
+            Self::TextToTxt => "TextToTxt",
+            Self::TextToHtml => "TextToHtml",
+            Self::CsvToXlsx => "CsvToXlsx",
+            Self::DocxToPdf => "DocxToPdf",
+            Self::DocxToTxt => "DocxToTxt",
+            Self::DocxToHtml => "DocxToHtml",
+            Self::XlsxToPdf => "XlsxToPdf",
+            Self::XlsxToCsv => "XlsxToCsv",
+            Self::XlsxToHtml => "XlsxToHtml",
+            Self::XlsxToDocx => "XlsxToDocx",
+            Self::XlsxToTxt => "XlsxToTxt",
+            Self::XlsxToJson => "XlsxToJson",
+            Self::BatchMergePdfs => "BatchMergePdfs",
+            Self::BatchCompressPdfs => "BatchCompressPdfs",
+            Self::BatchPdfsToPng => "BatchPdfsToPng",
+            Self::BatchPdfsToJpg => "BatchPdfsToJpg",
+            Self::BatchPdfsToTxt => "BatchPdfsToTxt",
+            Self::BatchPdfsToDocx => "BatchPdfsToDocx",
+            Self::BatchPdfsToHtml => "BatchPdfsToHtml",
+            Self::BatchImagesToPdf => "BatchImagesToPdf",
+            Self::BatchImagesToPng => "BatchImagesToPng",
+            Self::BatchImagesToJpg => "BatchImagesToJpg",
+            Self::BatchImagesToWebp => "BatchImagesToWebp",
+            Self::BatchImagesToBmp => "BatchImagesToBmp",
+            Self::BatchConvertToPdf => "BatchConvertToPdf",
+            Self::BatchMergeAllToPdf => "BatchMergeAllToPdf",
+            Self::BatchToTxt => "BatchToTxt",
+            Self::BatchToHtml => "BatchToHtml",
+        }
+    }
+
+    pub fn from_settings_key(key: &str) -> Option<Self> {
+        match key.trim() {
+            "PdfToDocx" => Some(Self::PdfToDocx),
+            "PdfToPng" => Some(Self::PdfToPng),
+            "PdfToJpg" => Some(Self::PdfToJpg),
+            "PdfToTxt" => Some(Self::PdfToTxt),
+            "PdfToHtml" => Some(Self::PdfToHtml),
+            "PdfCompress" => Some(Self::PdfCompress),
+            "PdfOcr" => Some(Self::PdfOcr),
+            "ImageToPdf" => Some(Self::ImageToPdf),
+            "ImageToPng" => Some(Self::ImageToPng),
+            "ImageToJpg" => Some(Self::ImageToJpg),
+            "ImageToWebp" => Some(Self::ImageToWebp),
+            "ImageToBmp" => Some(Self::ImageToBmp),
+            "ImageToIco" => Some(Self::ImageToIco),
+            "TextToPdf" => Some(Self::TextToPdf),
+            "TextToDocx" => Some(Self::TextToDocx),
+            "TextToTxt" => Some(Self::TextToTxt),
+            "TextToHtml" => Some(Self::TextToHtml),
+            "CsvToXlsx" => Some(Self::CsvToXlsx),
+            "DocxToPdf" => Some(Self::DocxToPdf),
+            "DocxToTxt" => Some(Self::DocxToTxt),
+            "DocxToHtml" => Some(Self::DocxToHtml),
+            "XlsxToPdf" => Some(Self::XlsxToPdf),
+            "XlsxToCsv" => Some(Self::XlsxToCsv),
+            "XlsxToHtml" => Some(Self::XlsxToHtml),
+            "XlsxToDocx" => Some(Self::XlsxToDocx),
+            "XlsxToTxt" => Some(Self::XlsxToTxt),
+            "XlsxToJson" => Some(Self::XlsxToJson),
+            "BatchMergePdfs" => Some(Self::BatchMergePdfs),
+            "BatchCompressPdfs" => Some(Self::BatchCompressPdfs),
+            "BatchPdfsToPng" => Some(Self::BatchPdfsToPng),
+            "BatchPdfsToJpg" => Some(Self::BatchPdfsToJpg),
+            "BatchPdfsToTxt" => Some(Self::BatchPdfsToTxt),
+            "BatchPdfsToDocx" => Some(Self::BatchPdfsToDocx),
+            "BatchPdfsToHtml" => Some(Self::BatchPdfsToHtml),
+            "BatchImagesToPdf" => Some(Self::BatchImagesToPdf),
+            "BatchImagesToPng" => Some(Self::BatchImagesToPng),
+            "BatchImagesToJpg" => Some(Self::BatchImagesToJpg),
+            "BatchImagesToWebp" => Some(Self::BatchImagesToWebp),
+            "BatchImagesToBmp" => Some(Self::BatchImagesToBmp),
+            "BatchConvertToPdf" => Some(Self::BatchConvertToPdf),
+            "BatchMergeAllToPdf" => Some(Self::BatchMergeAllToPdf),
+            "BatchToTxt" => Some(Self::BatchToTxt),
+            "BatchToHtml" => Some(Self::BatchToHtml),
+            _ => None,
+        }
+    }
+}
+
+/// Hızlı Dönüştürme Çarkı kalite ve hedef klasör profili (v1.11.0).
+#[derive(Clone, Debug)]
+pub struct QuickConvertOptions {
+    pub jpeg_quality: u8,
+    pub compress_preset: CompressionPreset,
+    pub output_subfolder: Option<String>,
+}
+
+impl Default for QuickConvertOptions {
+    fn default() -> Self {
+        Self {
+            jpeg_quality: 90,
+            compress_preset: CompressionPreset::Medium,
+            output_subfolder: None,
+        }
+    }
+}
+
+impl QuickConvertOptions {
+    pub fn from_settings(settings: &crate::settings::PressSettings) -> Self {
+        let compress_preset = match settings.quick_wheel_compress_preset {
+            0 => CompressionPreset::Low,
+            2 => CompressionPreset::High,
+            _ => CompressionPreset::Medium,
+        };
+        let output_subfolder = if settings.quick_wheel_use_subfolder {
+            Some(sanitize_subfolder_name(&settings.quick_wheel_subfolder_name))
+        } else {
+            None
+        };
+        Self {
+            jpeg_quality: settings.quick_wheel_jpeg_quality.clamp(40, 100),
+            compress_preset,
+            output_subfolder,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1079,9 +1227,90 @@ pub fn quick_convert_targets_for_paths(paths: &[PathBuf]) -> Vec<QuickTarget> {
     }
 }
 
-/// Mevcut dosyaların üzerine yazmadan aynı klasörde benzersiz çıkış yolu üretir.
+fn is_windows_reserved_device_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or("").trim_end();
+    let upper = base.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = upper.as_bytes();
+    bytes.len() == 4
+        && (bytes.starts_with(b"COM") || bytes.starts_with(b"LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
+/// Alt klasör adını yol geçişi (`..`, `/`, `\`), Windows ayrılmış aygıt adları ve geçersiz karakterlerden arındırır.
+pub fn sanitize_subfolder_name(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_control()
+            || matches!(
+                ch,
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            )
+        {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    let cleaned = cleaned.replace("..", "");
+    let trimmed = cleaned.trim().trim_matches('.');
+    let candidate: String = trimmed.chars().take(64).collect();
+    let candidate = candidate.trim().trim_matches('.');
+    if candidate.is_empty() || is_windows_reserved_device_name(candidate) {
+        "AnvilPress_Cikti".to_string()
+    } else {
+        candidate.to_string()
+    }
+}
+
+/// Mevcut dosyaların üzerine yazmadan aynı klasörde (veya isteğe bağlı güvenli alt klasörde) benzersiz çıkış yolu üretir.
+#[allow(dead_code)]
 pub fn unique_output_path(source: &Path, suffix: &str, ext: &str) -> PathBuf {
-    let dir = source.parent().unwrap_or_else(|| Path::new("."));
+    unique_output_path_in_dir(source, suffix, ext, None, false)
+}
+
+/// İsteğe bağlı alt klasörü oluşturarak benzersiz çıkış yolu üretir.
+pub fn unique_output_path_with_subfolder(
+    source: &Path,
+    suffix: &str,
+    ext: &str,
+    subfolder: Option<&str>,
+) -> Result<PathBuf, String> {
+    let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
+    if let Some(sub_raw) = subfolder {
+        let safe_sub = sanitize_subfolder_name(sub_raw);
+        let sub_dir = base_dir.join(&safe_sub);
+        std::fs::create_dir_all(&sub_dir)
+            .map_err(|e| format!("Çıktı alt klasörü oluşturulamadı ({}): {}", sub_dir.display(), e))?;
+        return Ok(unique_output_path_in_dir(source, suffix, ext, Some(&safe_sub), false));
+    }
+    Ok(unique_output_path_in_dir(source, suffix, ext, None, false))
+}
+
+/// Diskte klasör oluşturmadan önizleme için çıkış yolunu hesaplar (UI önizleme metni için).
+pub fn preview_output_path_with_subfolder(
+    source: &Path,
+    suffix: &str,
+    ext: &str,
+    subfolder: Option<&str>,
+) -> PathBuf {
+    let safe_sub = subfolder.map(sanitize_subfolder_name);
+    unique_output_path_in_dir(source, suffix, ext, safe_sub.as_deref(), false)
+}
+
+fn unique_output_path_in_dir(
+    source: &Path,
+    suffix: &str,
+    ext: &str,
+    safe_subfolder: Option<&str>,
+    _unused: bool,
+) -> PathBuf {
+    let parent = source.parent().unwrap_or_else(|| Path::new("."));
+    let dir = match safe_subfolder {
+        Some(sub) => parent.join(sub),
+        None => parent.to_path_buf(),
+    };
     let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1104,7 +1333,9 @@ fn render_single_pdf_page_image(
     data: Arc<Vec<u8>>,
     target: &Path,
     as_jpeg: bool,
+    jpeg_quality: u8,
 ) -> Result<(), String> {
+    let quality = jpeg_quality.clamp(40, 100);
     let mut engine = RenderEngine::default();
     let (w, h, rgba) = engine.render_rgba(1, data, 0, 1800)?;
     if as_jpeg {
@@ -1119,7 +1350,7 @@ fn render_single_pdf_page_image(
             rgb.push(px[2]);
         }
         let mut jpg = Vec::new();
-        let mut enc = JpegEncoder::new_with_quality(&mut jpg, 92);
+        let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
         enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
         std::fs::write(target, jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
@@ -1140,7 +1371,13 @@ fn normalize_image_to_8bit(img: DynamicImage) -> DynamicImage {
     }
 }
 
-fn convert_image_file(source: &Path, target: &Path, format: ImageFormat) -> Result<(), String> {
+fn convert_image_file(
+    source: &Path,
+    target: &Path,
+    format: ImageFormat,
+    jpeg_quality: u8,
+) -> Result<(), String> {
+    let quality = jpeg_quality.clamp(40, 100);
     let img = open_image_safe(source)?;
     match format {
         ImageFormat::Jpeg => {
@@ -1156,7 +1393,7 @@ fn convert_image_file(source: &Path, target: &Path, format: ImageFormat) -> Resu
                 rgb.push(((px[2] as u16 * a + 255 * inv) / 255) as u8);
             }
             let mut jpg = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut jpg, 92);
+            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
             enc.encode(&rgb, iw, ih, image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
             std::fs::write(target, jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
@@ -1336,68 +1573,222 @@ fn strip_html_or_rtf_to_text(path: &Path, raw: &str) -> String {
         return out;
     }
     if ext == "rtf" {
-        let mut out = String::new();
-        let chars: Vec<char> = raw.chars().collect();
-        let mut i = 0;
-        let mut depth = 0i32;
-        while i < chars.len() {
-            match chars[i] {
-                '{' => {
-                    depth += 1;
-                    i += 1;
+        return parse_rtf_to_text_turkish(raw);
+    }
+    raw.to_string()
+}
+
+pub(crate) fn parse_rtf_to_text_turkish(raw: &str) -> String {
+    #[derive(Clone, Copy)]
+    struct RtfGroup {
+        uc: usize,
+        skip: bool,
+    }
+    let mut out = String::new();
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0usize;
+    let mut stack: Vec<RtfGroup> = vec![RtfGroup { uc: 1, skip: false }];
+    let mut skip_fallback_chars: usize = 0;
+    let mut pending_high_surrogate: Option<u16> = None;
+
+    let is_skip_dest = |w: &str| {
+        matches!(
+            w,
+            "fonttbl"
+                | "colortbl"
+                | "stylesheet"
+                | "info"
+                | "pict"
+                | "object"
+                | "header"
+                | "footer"
+                | "headerl"
+                | "headerr"
+                | "headerf"
+                | "footerl"
+                | "footerr"
+                | "footerf"
+                | "listtable"
+                | "listoverridetable"
+                | "revtbl"
+                | "rsidtbl"
+                | "generator"
+                | "themedata"
+                | "colorschememapping"
+                | "datastore"
+                | "latentstyles"
+                | "fldinst"
+                | "xmlnstbl"
+        )
+    };
+
+    while i < chars.len() {
+        let cur = stack.last().copied().unwrap_or(RtfGroup { uc: 1, skip: false });
+        match chars[i] {
+            '{' => {
+                stack.push(cur);
+                pending_high_surrogate = None;
+                i += 1;
+            }
+            '}' => {
+                if stack.len() > 1 {
+                    stack.pop();
                 }
-                '}' => {
-                    depth = (depth - 1).max(0);
-                    i += 1;
+                skip_fallback_chars = 0;
+                pending_high_surrogate = None;
+                i += 1;
+            }
+            '\\' => {
+                i += 1;
+                if i >= chars.len() {
+                    break;
                 }
-                '\\' => {
-                    i += 1;
-                    if i >= chars.len() {
-                        break;
+                let next_c = chars[i];
+                if next_c == '*' {
+                    // `{\*\destination ...}` ignorable destination group
+                    if let Some(top) = stack.last_mut() {
+                        top.skip = true;
                     }
-                    if matches!(chars[i], '\\' | '{' | '}') {
-                        out.push(chars[i]);
+                    i += 1;
+                } else if matches!(next_c, '\\' | '{' | '}') {
+                    if !cur.skip {
+                        if skip_fallback_chars > 0 {
+                            skip_fallback_chars -= 1;
+                        } else {
+                            out.push(next_c);
+                        }
+                    }
+                    i += 1;
+                } else if next_c == '~' {
+                    if !cur.skip && skip_fallback_chars == 0 {
+                        out.push(' ');
+                    } else if skip_fallback_chars > 0 {
+                        skip_fallback_chars -= 1;
+                    }
+                    i += 1;
+                } else if next_c == '_' {
+                    if !cur.skip && skip_fallback_chars == 0 {
+                        out.push('-');
+                    } else if skip_fallback_chars > 0 {
+                        skip_fallback_chars -= 1;
+                    }
+                    i += 1;
+                } else if next_c == '\r' || next_c == '\n' {
+                    if !cur.skip {
+                        out.push('\n');
+                    }
+                    i += 1;
+                } else if next_c == '\'' && i + 2 < chars.len() {
+                    let hex: String = chars[i + 1..i + 3].iter().collect();
+                    i += 3;
+                    if !cur.skip {
+                        if skip_fallback_chars > 0 {
+                            skip_fallback_chars -= 1;
+                        } else if let Ok(b) = u8::from_str_radix(&hex, 16) {
+                            out.push(cp1254_byte_to_char(b));
+                        }
+                    }
+                } else if next_c.is_ascii_alphabetic() {
+                    let mut word = String::new();
+                    while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                        word.push(chars[i]);
                         i += 1;
-                    } else if chars[i] == '\'' && i + 2 < chars.len() {
-                        let hex: String = chars[i + 1..i + 3].iter().collect();
-                        if let Ok(b) = u8::from_str_radix(&hex, 16) {
-                            out.push(b as char);
-                        }
-                        i += 3;
-                    } else {
-                        let mut word = String::new();
-                        while i < chars.len() && chars[i].is_ascii_alphabetic() {
-                            word.push(chars[i]);
+                    }
+                    let mut param: Option<i32> = None;
+                    if i < chars.len() && (chars[i] == '-' || chars[i].is_ascii_digit()) {
+                        let start_p = i;
+                        i += 1;
+                        while i < chars.len() && chars[i].is_ascii_digit() {
                             i += 1;
                         }
-                        if i < chars.len() && (chars[i] == '-' || chars[i].is_ascii_digit()) {
-                            i += 1;
-                            while i < chars.len() && chars[i].is_ascii_digit() {
-                                i += 1;
+                        let num_s: String = chars[start_p..i].iter().collect();
+                        param = num_s.parse::<i32>().ok();
+                    }
+                    if i < chars.len() && chars[i] == ' ' {
+                        i += 1;
+                    }
+
+                    if is_skip_dest(&word) {
+                        if let Some(top) = stack.last_mut() {
+                            top.skip = true;
+                        }
+                        continue;
+                    }
+                    if word == "uc" {
+                        if let Some(n) = param {
+                            if let Some(top) = stack.last_mut() {
+                                top.uc = n.clamp(0, 8) as usize;
                             }
                         }
-                        if i < chars.len() && chars[i] == ' ' {
-                            i += 1;
+                        continue;
+                    }
+                    if cur.skip {
+                        continue;
+                    }
+                    match word.as_str() {
+                        "u" => {
+                            if let Some(n) = param {
+                                let code_u16: u16 = if n < 0 {
+                                    (n + 65536).clamp(0, 65535) as u16
+                                } else {
+                                    n.clamp(0, 65535) as u16
+                                };
+                                if (0xD800..=0xDBFF).contains(&code_u16) {
+                                    pending_high_surrogate = Some(code_u16);
+                                } else if (0xDC00..=0xDFFF).contains(&code_u16) {
+                                    if let Some(hi) = pending_high_surrogate.take() {
+                                        let combined = 0x10000
+                                            + (((hi as u32 - 0xD800) << 10)
+                                                | (code_u16 as u32 - 0xDC00));
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                        }
+                                    }
+                                } else {
+                                    pending_high_surrogate = None;
+                                    if let Some(ch) = char::from_u32(code_u16 as u32) {
+                                        out.push(ch);
+                                    }
+                                }
+                                skip_fallback_chars = cur.uc;
+                            }
                         }
-                        if word == "par" || word == "line" {
+                        "par" | "line" => {
+                            pending_high_surrogate = None;
                             out.push('\n');
-                        } else if word == "tab" {
+                        }
+                        "tab" => {
+                            pending_high_surrogate = None;
                             out.push('\t');
                         }
+                        "emdash" => out.push('—'),
+                        "endash" => out.push('–'),
+                        "lquote" => out.push('‘'),
+                        "rquote" => out.push('’'),
+                        "ldblquote" => out.push('“'),
+                        "rdblquote" => out.push('”'),
+                        "bullet" => out.push('•'),
+                        _ => {}
                     }
-                }
-                '\r' | '\n' => i += 1,
-                c => {
-                    if depth <= 2 {
-                        out.push(c);
-                    }
+                } else {
                     i += 1;
                 }
             }
+            '\r' | '\n' => i += 1,
+            c => {
+                if !cur.skip {
+                    if skip_fallback_chars > 0 {
+                        skip_fallback_chars -= 1;
+                    } else {
+                        pending_high_surrogate = None;
+                        out.push(c);
+                    }
+                }
+                i += 1;
+            }
         }
-        return out;
     }
-    raw.to_string()
+    out.trim().to_string()
 }
 
 pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
@@ -1445,7 +1836,11 @@ pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
 
 fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
     let mut lines = Vec::new();
-    for raw_line in text.replace("\r\n", "\n").split('\n') {
+    let normalized = text
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ");
+    for raw_line in normalized.split('\n') {
         if raw_line.is_empty() {
             lines.push(String::new());
             continue;
@@ -1691,7 +2086,17 @@ fn export_plain_text_to_html(text: &str, title: &str, target: &Path) -> Result<(
 }
 
 /// Seçilen çark hedefini kaynak dosyanın yanına yeni dosya olarak dönüştürür ve çıktı yolunu döndürür.
+#[allow(dead_code)]
 pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<PathBuf, String> {
+    execute_quick_convert_with_options(source, kind, &QuickConvertOptions::default())
+}
+
+/// Seçilen çark hedefini kalite profili ve isteğe bağlı alt klasör seçeneğiyle dönüştürür (v1.11.0).
+pub fn execute_quick_convert_with_options(
+    source: &Path,
+    kind: QuickTargetKind,
+    opts: &QuickConvertOptions,
+) -> Result<PathBuf, String> {
     if !source.is_file() {
         return Err(format!("Kaynak dosya bulunamadı: {}", source.display()));
     }
@@ -1699,19 +2104,20 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Belge");
+    let sub = opts.output_subfolder.as_deref();
 
     match kind {
         QuickTargetKind::PdfToDocx => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
             let page_count = pdf_page_count_from_slice(&raw)?;
-            let out = unique_output_path(source, "", "docx");
+            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
             export_pdf_bytes_to_docx(&raw, page_count, &out)?;
             Ok(out)
         }
         QuickTargetKind::PdfToTxt => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
             let page_count = pdf_page_count_from_slice(&raw)?;
-            let out = unique_output_path(source, "", "txt");
+            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             export_pdf_bytes_to_txt(&raw, page_count, &out)?;
             Ok(out)
         }
@@ -1720,7 +2126,7 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             let page_count = pdf_page_count_from_slice(&raw)?;
             let texts = extract_all_pages_text_from_slice(&raw, page_count)?;
             let joined = texts.join("\n\n");
-            let out = unique_output_path(source, "", "html");
+            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
             export_plain_text_to_html(&joined, title, &out)?;
             Ok(out)
         }
@@ -1731,21 +2137,27 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
             let data = Arc::new(raw);
             if page_count == 1 {
                 let ext = if as_jpeg { "jpg" } else { "png" };
-                let out = unique_output_path(source, "", ext);
-                render_single_pdf_page_image(data, &out, as_jpeg)?;
+                let out = unique_output_path_with_subfolder(source, "", ext, sub)?;
+                render_single_pdf_page_image(data, &out, as_jpeg, opts.jpeg_quality)?;
                 Ok(out)
             } else {
                 let suffix = if as_jpeg { "_jpg" } else { "_png" };
-                let out = unique_output_path(source, suffix, "zip");
-                export_pdf_bytes_to_images_zip(data, page_count, &out, as_jpeg)?;
+                let out = unique_output_path_with_subfolder(source, suffix, "zip", sub)?;
+                export_pdf_bytes_to_images_zip_with_quality(
+                    data,
+                    page_count,
+                    &out,
+                    as_jpeg,
+                    opts.jpeg_quality,
+                )?;
                 Ok(out)
             }
         }
         QuickTargetKind::PdfCompress => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
-            let compressed = compress_pdf_bytes(&raw, CompressionPreset::Medium)
+            let compressed = compress_pdf_bytes(&raw, opts.compress_preset)
                 .or_else(|_| compress_pdf_bytes(&raw, CompressionPreset::Low))?;
-            let out = unique_output_path(source, "_sikistirilmis", "pdf");
+            let out = unique_output_path_with_subfolder(source, "_sikistirilmis", "pdf", sub)?;
             std::fs::write(&out, compressed.0)
                 .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
             Ok(out)
@@ -1761,59 +2173,59 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
                 }
                 return Err("OCR çıktısı oluşturulamadı.".to_string());
             };
-            let out = unique_output_path(source, "_ocr", "pdf");
+            let out = unique_output_path_with_subfolder(source, "_ocr", "pdf", sub)?;
             std::fs::write(&out, bytes)
                 .map_err(|e| format!("OCR PDF kaydedilemedi: {}", e))?;
             Ok(out)
         }
         QuickTargetKind::ImageToPdf => {
-            let out = unique_output_path(source, "", "pdf");
+            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
             export_images_to_pdf(&[source.to_path_buf()], &out)?;
             Ok(out)
         }
         QuickTargetKind::ImageToPng => {
-            let out = unique_output_path(source, "", "png");
-            convert_image_file(source, &out, ImageFormat::Png)?;
+            let out = unique_output_path_with_subfolder(source, "", "png", sub)?;
+            convert_image_file(source, &out, ImageFormat::Png, opts.jpeg_quality)?;
             Ok(out)
         }
         QuickTargetKind::ImageToJpg => {
-            let out = unique_output_path(source, "", "jpg");
-            convert_image_file(source, &out, ImageFormat::Jpeg)?;
+            let out = unique_output_path_with_subfolder(source, "", "jpg", sub)?;
+            convert_image_file(source, &out, ImageFormat::Jpeg, opts.jpeg_quality)?;
             Ok(out)
         }
         QuickTargetKind::ImageToWebp => {
-            let out = unique_output_path(source, "", "webp");
-            convert_image_file(source, &out, ImageFormat::WebP)?;
+            let out = unique_output_path_with_subfolder(source, "", "webp", sub)?;
+            convert_image_file(source, &out, ImageFormat::WebP, opts.jpeg_quality)?;
             Ok(out)
         }
         QuickTargetKind::ImageToBmp => {
-            let out = unique_output_path(source, "", "bmp");
-            convert_image_file(source, &out, ImageFormat::Bmp)?;
+            let out = unique_output_path_with_subfolder(source, "", "bmp", sub)?;
+            convert_image_file(source, &out, ImageFormat::Bmp, opts.jpeg_quality)?;
             Ok(out)
         }
         QuickTargetKind::ImageToIco => {
-            let out = unique_output_path(source, "", "ico");
-            convert_image_file(source, &out, ImageFormat::Ico)?;
+            let out = unique_output_path_with_subfolder(source, "", "ico", sub)?;
+            convert_image_file(source, &out, ImageFormat::Ico, opts.jpeg_quality)?;
             Ok(out)
         }
         QuickTargetKind::TextToPdf => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path(source, "", "pdf");
+            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
             export_plain_text_to_pdf(&clean, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::TextToDocx => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path(source, "", "docx");
+            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
             export_plain_text_to_docx(&clean, &out)?;
             Ok(out)
         }
         QuickTargetKind::TextToTxt => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path(source, "", "txt");
+            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             let mut content = String::from("\u{FEFF}");
             content.push_str(&clean);
             std::fs::write(&out, content.as_bytes())
@@ -1823,19 +2235,19 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
         QuickTargetKind::TextToHtml => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path(source, "", "html");
+            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
             export_plain_text_to_html(&clean, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::DocxToPdf => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path(source, "", "pdf");
+            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
             export_plain_text_to_pdf(&text, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::DocxToTxt => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path(source, "", "txt");
+            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             let mut content = String::from("\u{FEFF}");
             content.push_str(&text);
             std::fs::write(&out, content.as_bytes())
@@ -1844,7 +2256,7 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
         }
         QuickTargetKind::DocxToHtml => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path(source, "", "html");
+            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
             export_plain_text_to_html(&text, title, &out)?;
             Ok(out)
         }
@@ -1856,48 +2268,49 @@ pub fn execute_quick_convert(source: &Path, kind: QuickTargetKind) -> Result<Pat
                 None
             };
             let rows = parse_delimited_text_with_sep(&raw, forced_sep);
-            let out = unique_output_path(source, "", "xlsx");
+            let out = unique_output_path_with_subfolder(source, "", "xlsx", sub)?;
             export_rows_to_xlsx(title, &rows, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToPdf => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "pdf");
+            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
             export_sheets_to_pdf(&sheets, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToCsv => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "csv");
+            let out = unique_output_path_with_subfolder(source, "", "csv", sub)?;
             export_sheets_to_csv(&sheets, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToHtml => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "html");
+            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
             export_sheets_to_html(&sheets, title, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToDocx => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "docx");
+            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
             export_sheets_to_docx(&sheets, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToTxt => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "txt");
+            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             export_sheets_to_txt(&sheets, &out)?;
             Ok(out)
         }
         QuickTargetKind::XlsxToJson => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path(source, "", "json");
+            let out = unique_output_path_with_subfolder(source, "", "json", sub)?;
             export_sheets_to_json(&sheets, &out)?;
             Ok(out)
         }
         batch_kind => {
-            let res = execute_batch_quick_convert(&[source.to_path_buf()], batch_kind)?;
+            let res =
+                execute_batch_quick_convert_with_options(&[source.to_path_buf()], batch_kind, opts)?;
             Ok(res.primary_output)
         }
     }
@@ -1946,16 +2359,16 @@ fn convert_any_file_to_temp_pdf(source: &Path, target_pdf: &Path) -> Result<(), 
     }
 }
 
-fn convert_any_file_to_pdf_path(source: &Path) -> Result<PathBuf, String> {
+fn convert_any_file_to_pdf_path(source: &Path, opts: &QuickConvertOptions) -> Result<PathBuf, String> {
     let ext = file_ext_lower(source);
     match ext.as_str() {
         "pdf" => Ok(source.to_path_buf()),
-        e if is_image_ext(e) => execute_quick_convert(source, QuickTargetKind::ImageToPdf),
-        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToPdf),
-        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToPdf),
+        e if is_image_ext(e) => execute_quick_convert_with_options(source, QuickTargetKind::ImageToPdf, opts),
+        "docx" => execute_quick_convert_with_options(source, QuickTargetKind::DocxToPdf, opts),
+        "xlsx" | "xlsm" => execute_quick_convert_with_options(source, QuickTargetKind::XlsxToPdf, opts),
         "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
         | "toml" | "html" | "htm" | "rtf" => {
-            execute_quick_convert(source, QuickTargetKind::TextToPdf)
+            execute_quick_convert_with_options(source, QuickTargetKind::TextToPdf, opts)
         }
         _ => Err(format!(
             "Desteklenmeyen dosya türü (.{}): {}",
@@ -1965,29 +2378,29 @@ fn convert_any_file_to_pdf_path(source: &Path) -> Result<PathBuf, String> {
     }
 }
 
-fn convert_any_file_to_txt_path(source: &Path) -> Result<PathBuf, String> {
+fn convert_any_file_to_txt_path(source: &Path, opts: &QuickConvertOptions) -> Result<PathBuf, String> {
     let ext = file_ext_lower(source);
     match ext.as_str() {
-        "pdf" => execute_quick_convert(source, QuickTargetKind::PdfToTxt),
-        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToTxt),
-        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToTxt),
+        "pdf" => execute_quick_convert_with_options(source, QuickTargetKind::PdfToTxt, opts),
+        "docx" => execute_quick_convert_with_options(source, QuickTargetKind::DocxToTxt, opts),
+        "xlsx" | "xlsm" => execute_quick_convert_with_options(source, QuickTargetKind::XlsxToTxt, opts),
         "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
         | "toml" | "html" | "htm" | "rtf" => {
-            execute_quick_convert(source, QuickTargetKind::TextToTxt)
+            execute_quick_convert_with_options(source, QuickTargetKind::TextToTxt, opts)
         }
         _ => Err(format!("Metne dönüştürülemeyen dosya: {}", source.display())),
     }
 }
 
-fn convert_any_file_to_html_path(source: &Path) -> Result<PathBuf, String> {
+fn convert_any_file_to_html_path(source: &Path, opts: &QuickConvertOptions) -> Result<PathBuf, String> {
     let ext = file_ext_lower(source);
     match ext.as_str() {
-        "pdf" => execute_quick_convert(source, QuickTargetKind::PdfToHtml),
-        "docx" => execute_quick_convert(source, QuickTargetKind::DocxToHtml),
-        "xlsx" | "xlsm" => execute_quick_convert(source, QuickTargetKind::XlsxToHtml),
+        "pdf" => execute_quick_convert_with_options(source, QuickTargetKind::PdfToHtml, opts),
+        "docx" => execute_quick_convert_with_options(source, QuickTargetKind::DocxToHtml, opts),
+        "xlsx" | "xlsm" => execute_quick_convert_with_options(source, QuickTargetKind::XlsxToHtml, opts),
         "csv" | "tsv" | "txt" | "md" | "log" | "json" | "xml" | "ini" | "yaml" | "yml"
         | "toml" | "html" | "htm" | "rtf" => {
-            execute_quick_convert(source, QuickTargetKind::TextToHtml)
+            execute_quick_convert_with_options(source, QuickTargetKind::TextToHtml, opts)
         }
         _ => Err(format!("HTML'ye dönüştürülemeyen dosya: {}", source.display())),
     }
@@ -2002,13 +2415,24 @@ fn format_batch_err(src: &Path, err: &str) -> String {
 }
 
 /// Tek veya çoklu dosya listesinde seçilen radyal çark işlemini yürütür.
+#[allow(dead_code)]
 pub fn execute_batch_quick_convert(
     sources: &[PathBuf],
     kind: QuickTargetKind,
 ) -> Result<BatchConvertResult, String> {
+    execute_batch_quick_convert_with_options(sources, kind, &QuickConvertOptions::default())
+}
+
+/// Tek veya çoklu dosya listesinde seçilen radyal çark işlemini kalite & klasör profiliyle yürütür (v1.11.0).
+pub fn execute_batch_quick_convert_with_options(
+    sources: &[PathBuf],
+    kind: QuickTargetKind,
+    opts: &QuickConvertOptions,
+) -> Result<BatchConvertResult, String> {
     if sources.is_empty() {
         return Err("İşlenecek dosya bulunamadı.".to_string());
     }
+    let sub = opts.output_subfolder.as_deref();
     if sources.len() == 1
         && !matches!(
             kind,
@@ -2030,7 +2454,7 @@ pub fn execute_batch_quick_convert(
                 | QuickTargetKind::BatchToHtml
         )
     {
-        let out = execute_quick_convert(&sources[0], kind)?;
+        let out = execute_quick_convert_with_options(&sources[0], kind, opts)?;
         return Ok(BatchConvertResult {
             primary_output: out.clone(),
             outputs: vec![out],
@@ -2042,7 +2466,7 @@ pub fn execute_batch_quick_convert(
 
     match kind {
         QuickTargetKind::BatchMergePdfs => {
-            let out = unique_output_path(&sources[0], "_birlestirilmis", "pdf");
+            let out = unique_output_path_with_subfolder(&sources[0], "_birlestirilmis", "pdf", sub)?;
             let pages = merge_pdf_files_to_path(sources, &out)?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
@@ -2053,7 +2477,7 @@ pub fn execute_batch_quick_convert(
             })
         }
         QuickTargetKind::BatchImagesToPdf => {
-            let out = unique_output_path(&sources[0], "_gorseller", "pdf");
+            let out = unique_output_path_with_subfolder(&sources[0], "_gorseller", "pdf", sub)?;
             export_images_to_pdf(sources, &out)?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
@@ -2089,7 +2513,7 @@ pub fn execute_batch_quick_convert(
             drop(guard);
             let mut ws = PdfWorkspace::default();
             let pages = ws.merge_pdf_byte_list(&pdf_bytes_list, None)?;
-            let out = unique_output_path(&sources[0], "_birlestirilmis", "pdf");
+            let out = unique_output_path_with_subfolder(&sources[0], "_birlestirilmis", "pdf", sub)?;
             ws.save_to(&out)?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
@@ -2105,9 +2529,14 @@ pub fn execute_batch_quick_convert(
             for src in sources {
                 match std::fs::read(src)
                     .map_err(|e| format!("PDF okunamadı: {}", e))
-                    .and_then(|raw| compress_pdf_bytes_batch(&raw))
+                    .and_then(|raw| {
+                        compress_pdf_bytes(&raw, opts.compress_preset)
+                            .map(|(b, _, _)| b)
+                            .or_else(|_| compress_pdf_bytes_batch(&raw))
+                    })
                     .and_then(|comp| {
-                        let out = unique_output_path(src, "_sikistirilmis", "pdf");
+                        let out =
+                            unique_output_path_with_subfolder(src, "_sikistirilmis", "pdf", sub)?;
                         std::fs::write(&out, comp)
                             .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
                         Ok(out)
@@ -2164,7 +2593,7 @@ pub fn execute_batch_quick_convert(
             let mut outputs = Vec::with_capacity(sources.len());
             let mut errors = Vec::new();
             for src in sources {
-                match execute_quick_convert(src, single_kind) {
+                match execute_quick_convert_with_options(src, single_kind, opts) {
                     Ok(out) => outputs.push(out),
                     Err(e) => errors.push(format_batch_err(src, &e)),
                 }
@@ -2201,7 +2630,7 @@ pub fn execute_batch_quick_convert(
                 if file_ext_lower(src) == "pdf" {
                     passthrough_pdfs.push(src.clone());
                 } else {
-                    match convert_any_file_to_pdf_path(src) {
+                    match convert_any_file_to_pdf_path(src, opts) {
                         Ok(out) => converted_outputs.push(out),
                         Err(e) => errors.push(format_batch_err(src, &e)),
                     }
@@ -2249,7 +2678,7 @@ pub fn execute_batch_quick_convert(
             let mut outputs = Vec::with_capacity(sources.len());
             let mut errors = Vec::new();
             for src in sources {
-                match convert_any_file_to_txt_path(src) {
+                match convert_any_file_to_txt_path(src, opts) {
                     Ok(out) => outputs.push(out),
                     Err(e) => errors.push(format_batch_err(src, &e)),
                 }
@@ -2282,7 +2711,7 @@ pub fn execute_batch_quick_convert(
             let mut outputs = Vec::with_capacity(sources.len());
             let mut errors = Vec::new();
             for src in sources {
-                match convert_any_file_to_html_path(src) {
+                match convert_any_file_to_html_path(src, opts) {
                     Ok(out) => outputs.push(out),
                     Err(e) => errors.push(format_batch_err(src, &e)),
                 }
@@ -2315,7 +2744,7 @@ pub fn execute_batch_quick_convert(
             let mut outputs = Vec::with_capacity(sources.len());
             let mut errors = Vec::new();
             for src in sources {
-                match execute_quick_convert(src, other) {
+                match execute_quick_convert_with_options(src, other, opts) {
                     Ok(out) => outputs.push(out),
                     Err(e) => errors.push(format_batch_err(src, &e)),
                 }
@@ -2352,18 +2781,19 @@ pub fn execute_batch_quick_convert(
 // ═══════════════════════════════════════════════════════════════════════════════
 
 fn xml_attr<'a>(tag: &'a str, attr: &str) -> Option<&'a str> {
-    let needle = format!("{}=\"", attr);
-    if let Some(pos) = tag.find(&needle) {
-        let rest = &tag[pos + needle.len()..];
-        if let Some(end) = rest.find('"') {
-            return Some(&rest[..end]);
-        }
-    }
-    let needle_sq = format!("{}='", attr);
-    if let Some(pos) = tag.find(&needle_sq) {
-        let rest = &tag[pos + needle_sq.len()..];
-        if let Some(end) = rest.find('\'') {
-            return Some(&rest[..end]);
+    for quote in ['"', '\''] {
+        let needle = format!("{}={}", attr, quote);
+        let mut search_from = 0usize;
+        while let Some(rel_pos) = tag[search_from..].find(&needle) {
+            let pos = search_from + rel_pos;
+            let boundary_ok = pos > 0 && tag.as_bytes()[pos - 1].is_ascii_whitespace();
+            if boundary_ok {
+                let rest = &tag[pos + needle.len()..];
+                if let Some(end) = rest.find(quote) {
+                    return Some(&rest[..end]);
+                }
+            }
+            search_from = pos + 1;
         }
     }
     None
@@ -2577,13 +3007,26 @@ pub(crate) fn parse_xlsx_sheet_xml(
                 }
                 text
             } else {
-                let raw_v = c_inner.find("<v").and_then(|vp| {
-                    let vc = &c_inner[vp..];
-                    let vgt = vc.find('>')?;
+                let mut raw_v = None;
+                let mut v_scan = c_inner;
+                while let Some(vp) = v_scan.find("<v") {
+                    let vc = &v_scan[vp..];
+                    let vb = vc.as_bytes().get(2).copied().unwrap_or(b' ');
+                    if vb != b'>' && vb != b' ' && vb != b'/' && vb != b'\t' && vb != b'\r' && vb != b'\n' {
+                        v_scan = &vc[2..];
+                        continue;
+                    }
+                    let Some(vgt) = vc.find('>') else { break };
+                    if vc[..vgt].ends_with('/') {
+                        raw_v = Some(String::new());
+                        break;
+                    }
                     let vrest = &vc[vgt + 1..];
-                    let vend = vrest.find("</v>")?;
-                    Some(decode_xml_entities(&vrest[..vend]))
-                });
+                    if let Some(vend) = vrest.find("</v>") {
+                        raw_v = Some(decode_xml_entities(&vrest[..vend]));
+                    }
+                    break;
+                }
                 match (cell_type, raw_v) {
                     ("s", Some(idx_s)) => idx_s
                         .trim()

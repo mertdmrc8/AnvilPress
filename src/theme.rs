@@ -247,6 +247,57 @@ impl PressPalette {
     pub fn active_pill_stroke(&self) -> Color32 {
         Color32::from_rgba_unmultiplied(self.accent.r(), self.accent.g(), self.accent.b(), 133)
     }
+
+    /// WCAG AA (>= 4.5:1) beyaz metin kontrastlı katı vurgu düğmesi arka planı (#7C3AED -> 5.70:1).
+    #[inline]
+    pub fn solid_accent_bg(&self) -> Color32 {
+        Color32::from_rgb(124, 58, 237)
+    }
+
+    /// WCAG AA (>= 4.5:1) beyaz metin kontrastlı katı tehlike/silme düğmesi arka planı (#DC2626 -> 4.83:1).
+    #[inline]
+    pub fn solid_danger_bg(&self) -> Color32 {
+        Color32::from_rgb(220, 38, 38)
+    }
+}
+
+/// Beyaz metin (`#FFFFFF`) ile en az WCAG AA 4.5:1 kontrast sağlayan dolgu rengi döndürür.
+pub fn wcag_white_text_bg(fill: Color32) -> Color32 {
+    fn rel_lum(c: Color32) -> f64 {
+        let ch = |v: u8| {
+            let s = v as f64 / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * ch(c.r()) + 0.7152 * ch(c.g()) + 0.0722 * ch(c.b())
+    }
+    let contrast_white = |c: Color32| 1.05 / (rel_lum(c) + 0.05);
+    if contrast_white(fill) >= 4.5 {
+        return fill;
+    }
+    // Bilinen koyu tema vurgu/tehlike renklerini doğrudan net WCAG AA eşdeğerlerine eşle
+    if fill == Color32::from_rgb(139, 92, 246) {
+        return Color32::from_rgb(124, 58, 237); // 5.70:1
+    }
+    if fill == Color32::from_rgb(239, 68, 68) {
+        return Color32::from_rgb(220, 38, 38); // 4.83:1
+    }
+    let mut scale = 0.94_f32;
+    while scale > 0.20 {
+        let cand = Color32::from_rgb(
+            (fill.r() as f32 * scale).round() as u8,
+            (fill.g() as f32 * scale).round() as u8,
+            (fill.b() as f32 * scale).round() as u8,
+        );
+        if contrast_white(cand) >= 4.6 {
+            return cand;
+        }
+        scale -= 0.05;
+    }
+    Color32::from_rgb(76, 29, 149)
 }
 
 pub fn regular_font(size: f32) -> FontId {
@@ -269,7 +320,7 @@ pub fn apply_press_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.extreme_bg_color = pal.input_bg;
     visuals.faint_bg_color = pal.sidebar_bg;
     visuals.override_text_color = None;
-    visuals.selection.bg_fill = pal.accent;
+    visuals.selection.bg_fill = pal.solid_accent_bg();
     visuals.selection.stroke = Stroke::new(1.0_f32, Color32::WHITE);
     visuals.widgets.noninteractive.bg_fill = pal.card_bg;
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
@@ -298,12 +349,13 @@ pub fn apply_press_theme(ctx: &egui::Context, mode: ThemeMode) {
 }
 
 pub fn fluent_primary_btn(ui: &mut Ui, fill: Color32, label: &str, min_w: f32) -> egui::Response {
+    let safe_fill = wcag_white_text_bg(fill);
     let btn = egui::Button::new(
         egui::RichText::new(label)
             .font(bold_font(11.5))
             .color(Color32::WHITE),
     )
-    .fill(fill)
+    .fill(safe_fill)
     .stroke(Stroke::NONE)
     .corner_radius(CornerRadius::same(7))
     .min_size(Vec2::new(min_w, 28.0));

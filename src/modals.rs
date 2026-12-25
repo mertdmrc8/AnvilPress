@@ -11,11 +11,12 @@ use image::{ColorType, ImageEncoder};
 use crate::app::{AnvilPressApp, CommandModal, PendingDirtyAction, StampStudioTab, ToolMode};
 use crate::converter::ConversionKind;
 use crate::pdf_engine::{
-    add_stamp_png_to_library, default_stamps_dir, downscale_for_gpu_preview,
-    format_local_timestamp_tr, format_page_or_bates_label, format_signed_timestamp_label,
-    load_image_from_memory_safe, load_stamp_png_bytes, parse_page_range,
-    parse_page_range_ordered, remove_stamp_from_library, render_stamp_png, CompressionPreset,
-    FormFieldKind, PdfBookmarkItem, StampAnchor, StampEntryKind, StampPlacement,
+    add_stamp_png_to_library, build_kvkk_audit_report_json, build_kvkk_audit_report_txt,
+    default_stamps_dir, downscale_for_gpu_preview, format_local_timestamp_tr,
+    format_page_or_bates_label, format_signed_timestamp_label, load_image_from_memory_safe,
+    load_stamp_png_bytes, parse_page_range, parse_page_range_ordered, remove_stamp_from_library,
+    render_stamp_png, CompressionPreset, FormFieldKind, PdfBookmarkItem, PdfEncryptionAlg,
+    PdfSecurityConfig, StampAnchor, StampEntryKind, StampPlacement,
 };
 use crate::print::PrintRangeMode;
 use crate::theme::{
@@ -224,6 +225,12 @@ pub fn draw_all_modals(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
     if app.redaction_state.open {
         draw_redaction_modal(app, ctx, pal);
     }
+    if app.password_prompt.open {
+        draw_password_prompt_modal(app, ctx, pal);
+    }
+    if app.security_modal.open {
+        draw_security_modal(app, ctx, pal);
+    }
     if app.bookmarks_state.open {
         draw_bookmarks_modal(app, ctx, pal);
     }
@@ -418,7 +425,7 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                                     pal.text_primary
                                 }),
                         )
-                        .fill(if active { pal.accent } else { pal.input_bg })
+                        .fill(if active { pal.solid_accent_bg() } else { pal.input_bg })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if active { pal.accent_bright } else { pal.border },
@@ -867,7 +874,7 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                             ui.set_min_width(240.0);
                             ui.vertical_centered(|ui| {
                                 ui.label(
-                                    egui::RichText::new(eff_label.to_uppercase())
+                                    egui::RichText::new(crate::pdf_engine::uppercase_turkish(eff_label))
                                         .font(bold_font(16.0))
                                         .color(col),
                                 );
@@ -1075,7 +1082,10 @@ fn draw_signature_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
     }
 
     if let Some(png) = apply_png_direct {
-        let ts_opt = if app.stamp_studio.add_timestamp {
+        // Ofis Kaşeleri sekmesinde tarih/saat zaten kaşe PNG'sinin içine işlendi; ikinci kez altına yazdırma!
+        let ts_opt = if app.stamp_studio.add_timestamp
+            && app.stamp_studio.tab != StampStudioTab::OfficeStamps
+        {
             Some(live_ts_label.as_str())
         } else {
             None
@@ -2362,7 +2372,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                 .font(bold_font(11.5))
                                 .color(Color32::WHITE),
                         )
-                        .fill(pal.danger)
+                        .fill(pal.solid_danger_bg())
                         .corner_radius(CornerRadius::same(6))
                         .min_size(Vec2::new(86.0, 28.0));
                         let rm_resp = ui
@@ -2430,7 +2440,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                         .font(bold_font(10.6))
                                         .color(if active { Color32::WHITE } else { pal.text_primary }),
                                 )
-                                .fill(if active { pal.accent } else { pal.input_bg })
+                                .fill(if active { pal.solid_accent_bg() } else { pal.input_bg })
                                 .stroke(Stroke::new(
                                     1.0_f32,
                                     if active { pal.accent_bright } else { pal.border },
@@ -2858,7 +2868,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                                             }),
                                                     )
                                                     .fill(if sel {
-                                                        pal.accent
+                                                        pal.solid_accent_bg()
                                                     } else {
                                                         pal.card_bg
                                                     })
@@ -3067,7 +3077,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                                             .font(bold_font(11.0))
                                             .color(Color32::WHITE),
                                     )
-                                    .fill(pal.danger)
+                                    .fill(pal.solid_danger_bg())
                                     .corner_radius(CornerRadius::same(6))
                                     .min_size(Vec2::new(212.0, 30.0)),
                                 )
@@ -3899,27 +3909,31 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
     }
 }
 
-/// Hassas Veri Kalıcı Karartma (True Redaction) penceresi (v1.6.0).
+/// Hassas Veri Kalıcı Karartma (True Redaction) + Canlı Önizleme & KVKK Denetim Raporu penceresi (v1.11.0).
 fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     let mut open = true;
     let mut close_now = false;
     let mut enter_canvas_drag = false;
+    let mut do_scan_preview = false;
     let mut do_apply_memory = false;
     let mut do_apply_and_save = false;
+    let mut do_export_kvkk_txt = false;
+    let mut do_export_kvkk_json = false;
     let mut remove_rect_idx: Option<usize> = None;
+    let mut jump_to_match_page: Option<usize> = None;
 
     egui::Window::new("Kalıcı Karartma (True Redaction)")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([510.0, 500.0])
+        .default_size([560.0, 610.0])
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
-            ui.set_min_width(460.0);
+            ui.set_min_width(480.0);
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
-                        "Seçilen kutular, T.C. Kimlik, IBAN ve hassas kelimeler PDF içerik akışından kalıcı olarak silinir ve üzeri opak siyah bloklarla kapatılır.",
+                        "Önce 'Canlı Önizleme Tara' ile T.C. Kimlik, IBAN, E-posta, Telefon ve özel kelimeleri sarı kutularla inceleyin; dilediğiniz eşleşmeleri hariç tutup kalıcı karartma uygulayın ve KVKK denetim raporu alın.",
                     )
                     .font(regular_font(11.0))
                     .color(pal.text_muted),
@@ -3948,7 +3962,7 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                     ui.horizontal(|ui| {
                         paint_badge(
                             ui,
-                            &format!("{} kutu seçildi", app.redaction_state.rects.len()),
+                            &format!("{} manuel kutu", app.redaction_state.rects.len()),
                             if app.redaction_state.rects.is_empty() {
                                 pal.card_bg
                             } else {
@@ -3975,7 +3989,7 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                         ui.add_space(6.0);
                         egui::ScrollArea::vertical()
                             .id_salt("ap_redact_rects_scroll")
-                            .max_height(88.0)
+                            .max_height(72.0)
                             .show(ui, |ui| {
                                 for (i, r) in app.redaction_state.rects.iter().enumerate() {
                                     ui.horizontal(|ui| {
@@ -4016,46 +4030,176 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
 
             // 2) Otomatik KVKK / Hassas Veri Tarama Seçenekleri
             ui.label(
-                egui::RichText::new("Otomatik Hassas Veri Algılama")
+                egui::RichText::new("Otomatik KVKK Hassas Veri Algılama")
                     .font(bold_font(11.3))
                     .color(pal.text_primary),
             );
             ui.add_space(4.0);
-            let cb_tc = ui.checkbox(
-                &mut app.redaction_state.redact_tc,
-                "TC Kimlik No Otomatik Karart (11 haneli)",
-            );
-            if cb_tc.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            let cb_iban = ui.checkbox(
-                &mut app.redaction_state.redact_iban,
-                "IBAN Otomatik Karart (TR + 24 rakam, boşluklu/bitişik)",
-            );
-            if cb_iban.hovered() {
-                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
+            ui.horizontal_wrapped(|ui| {
+                let cb_tc = ui.checkbox(&mut app.redaction_state.redact_tc, "T.C. Kimlik No (11 hane)");
+                if cb_tc.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let cb_iban = ui.checkbox(&mut app.redaction_state.redact_iban, "TR IBAN (26 hane)");
+                if cb_iban.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let cb_email = ui.checkbox(&mut app.redaction_state.redact_email, "E-posta Adresi");
+                if cb_email.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let cb_phone = ui.checkbox(&mut app.redaction_state.redact_phone, "Telefon Numarası");
+                if cb_phone.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            });
             let cb_meta = ui.checkbox(
                 &mut app.redaction_state.scrub_metadata,
-                "Belge Üst Verisini Temizle (/Info Yazar, Konu, Anahtar Kelimeler)",
+                "Belge Üst Verisini Temizle (/Info, XMP & gizli belge izleri)",
             );
             if cb_meta.hovered() {
                 ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
             }
 
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.label(
                 egui::RichText::new("Özel Hassas Kelimeler / İfadeler (her satıra veya virgülle ayırarak):")
-                    .font(bold_font(11.0))
+                    .font(bold_font(10.8))
                     .color(pal.text_primary),
             );
-            ui.add_space(3.0);
+            ui.add_space(2.0);
             ui.add(
                 egui::TextEdit::multiline(&mut app.redaction_state.custom_words_text)
-                    .desired_rows(3)
+                    .desired_rows(2)
                     .desired_width(f32::INFINITY)
-                    .hint_text("ör. Gizli Proje Adı, 0532 000 00 00, Kişi Adı"),
+                    .hint_text("ör. Gizli Proje Adı, Müşteri Soyadı, Şifre"),
             );
+
+            ui.add_space(8.0);
+            // 3) Canlı Önizleme Tarama & Eşleşme Onay Listesi (v1.11.0)
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width() - 4.0);
+                    let total_m = app.redaction_state.preview_matches.len();
+                    let approved_m = app
+                        .redaction_state
+                        .preview_matches
+                        .iter()
+                        .filter(|m| m.approved)
+                        .count();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_enabled_ui(app.ws.is_open(), |ui| {
+                            if fluent_primary_btn(
+                                ui,
+                                pal.solid_accent_bg(),
+                                "Canlı Önizleme Tara",
+                                148.0,
+                            )
+                            .clicked()
+                            {
+                                do_scan_preview = true;
+                            }
+                        });
+                        paint_badge(
+                            ui,
+                            &format!("{} eşleşme ({} onaylı)", total_m, approved_m),
+                            if approved_m > 0 {
+                                Color32::from_rgb(146, 64, 14)
+                            } else {
+                                pal.card_bg
+                            },
+                            if approved_m > 0 {
+                                Color32::from_rgb(254, 243, 199)
+                            } else {
+                                pal.text_muted
+                            },
+                        );
+                        if total_m > 0 {
+                            let all_btn = ui.small_button("Tümünü Onayla");
+                            if all_btn.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if all_btn.clicked() {
+                                for m in &mut app.redaction_state.preview_matches {
+                                    m.approved = true;
+                                }
+                            }
+                            let none_btn = ui.small_button("Hiçbirini Seçme");
+                            if none_btn.hovered() {
+                                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                            }
+                            if none_btn.clicked() {
+                                for m in &mut app.redaction_state.preview_matches {
+                                    m.approved = false;
+                                }
+                            }
+                        }
+                    });
+
+                    if !app.redaction_state.preview_matches.is_empty() {
+                        ui.add_space(6.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("ap_redact_preview_matches_scroll")
+                            .max_height(138.0)
+                            .show(ui, |ui| {
+                                for m in &mut app.redaction_state.preview_matches {
+                                    ui.horizontal(|ui| {
+                                        let cb = ui.checkbox(&mut m.approved, "");
+                                        if cb.hovered() {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        paint_badge(
+                                            ui,
+                                            m.kind.label_tr(),
+                                            if m.approved {
+                                                pal.active_pill_fill()
+                                            } else {
+                                                pal.card_bg
+                                            },
+                                            if m.approved {
+                                                pal.accent_bright
+                                            } else {
+                                                pal.text_muted
+                                            },
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(format!("#{} {}", m.id, m.masked_preview))
+                                                .font(bold_font(10.5))
+                                                .color(if m.approved {
+                                                    pal.text_primary
+                                                } else {
+                                                    pal.text_muted
+                                                }),
+                                        )
+                                        .on_hover_text(&m.context_snippet);
+                                        ui.label(
+                                            egui::RichText::new(format!("S.{}", m.page_index + 1))
+                                                .font(regular_font(10.0))
+                                                .color(pal.text_muted),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let go = ui.small_button("Git");
+                                                if go.hovered() {
+                                                    ctx.set_cursor_icon(
+                                                        egui::CursorIcon::PointingHand,
+                                                    );
+                                                }
+                                                if go.clicked() {
+                                                    jump_to_match_page = Some(m.page_index);
+                                                }
+                                            },
+                                        );
+                                    });
+                                }
+                            });
+                    }
+                });
 
             if let Some(ref rep) = app.redaction_state.last_report {
                 ui.add_space(6.0);
@@ -4068,12 +4212,31 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                     .color(pal.success),
                 );
             }
+            if let Some(ref audit) = app.redaction_state.last_audit_report {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "KVKK Raporu hazır ({} karartıldı, {} hariç):",
+                            audit.total_approved, audit.total_excluded
+                        ))
+                        .font(bold_font(10.5))
+                        .color(pal.text_primary),
+                    );
+                    if fluent_secondary_btn(ui, pal, "KVKK Raporu (.txt)", 132.0).clicked() {
+                        do_export_kvkk_txt = true;
+                    }
+                    if fluent_secondary_btn(ui, pal, "KVKK Raporu (.json)", 138.0).clicked() {
+                        do_export_kvkk_json = true;
+                    }
+                });
+            }
 
             ui.add_space(10.0);
             let can_run = app.ws.is_open();
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(can_run, |ui| {
-                    if fluent_primary_btn(ui, pal.danger, "Kalıcı Karart ve Kaydet", 172.0)
+                    if fluent_primary_btn(ui, pal.solid_danger_bg(), "Kalıcı Karart ve Kaydet", 172.0)
                         .clicked()
                     {
                         do_apply_and_save = true;
@@ -4095,6 +4258,9 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
             app.redaction_state.rects.remove(idx);
         }
     }
+    if let Some(pg) = jump_to_match_page {
+        app.jump_to_page(pg);
+    }
 
     if enter_canvas_drag {
         app.tool_mode = ToolMode::Redact;
@@ -4106,11 +4272,82 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
         return;
     }
 
+    if do_scan_preview {
+        if let Err(e) = app.scan_redaction_preview_now() {
+            app.redaction_state.error = Some(e);
+        }
+    }
+
+    if do_export_kvkk_txt {
+        if let Some(ref audit) = app.redaction_state.last_audit_report {
+            let txt = build_kvkk_audit_report_txt(audit);
+            let base_stem = app
+                .ws
+                .source_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("AnvilPress_Belge");
+            if let Some(dst) = rfd::FileDialog::new()
+                .set_title("KVKK Denetim Raporu (.txt) Kaydet")
+                .set_file_name(&format!("{}_kvkk_raporu.txt", base_stem))
+                .add_filter("Metin (*.txt)", &["txt"])
+                .save_file()
+            {
+                match std::fs::write(&dst, txt.as_bytes()) {
+                    Ok(()) => {
+                        app.status_msg = Some((
+                            format!("KVKK denetim raporu kaydedildi: {}", dst.display()),
+                            false,
+                        ));
+                    }
+                    Err(e) => {
+                        app.redaction_state.error =
+                            Some(format!("KVKK raporu yazılamadı: {}", e));
+                    }
+                }
+            }
+        }
+    } else if do_export_kvkk_json {
+        if let Some(ref audit) = app.redaction_state.last_audit_report {
+            match build_kvkk_audit_report_json(audit) {
+                Ok(json) => {
+                    let base_stem = app
+                        .ws
+                        .source_path
+                        .as_ref()
+                        .and_then(|p| p.file_stem())
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("AnvilPress_Belge");
+                    if let Some(dst) = rfd::FileDialog::new()
+                        .set_title("KVKK Denetim Raporu (.json) Kaydet")
+                        .set_file_name(&format!("{}_kvkk_raporu.json", base_stem))
+                        .add_filter("JSON (*.json)", &["json"])
+                        .save_file()
+                    {
+                        match std::fs::write(&dst, json.as_bytes()) {
+                            Ok(()) => {
+                                app.status_msg = Some((
+                                    format!("KVKK JSON raporu kaydedildi: {}", dst.display()),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                app.redaction_state.error =
+                                    Some(format!("KVKK JSON raporu yazılamadı: {}", e));
+                            }
+                        }
+                    }
+                }
+                Err(e) => app.redaction_state.error = Some(e),
+            }
+        }
+    }
+
     if do_apply_memory {
         match app.apply_true_redaction_in_memory() {
             Ok(_) => {
                 app.redaction_state.error = None;
-                close_now = true;
             }
             Err(e) => app.redaction_state.error = Some(e),
         }
@@ -4133,7 +4370,6 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
             match app.apply_true_redaction_and_save(dst) {
                 Ok(_) => {
                     app.redaction_state.error = None;
-                    close_now = true;
                 }
                 Err(e) => app.redaction_state.error = Some(e),
             }
@@ -4142,6 +4378,309 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
 
     if !open || close_now {
         app.redaction_state.open = false;
+    }
+}
+
+/// Şifreli PDF açma parola istemi modalı (v1.11.0).
+fn draw_password_prompt_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut submit = false;
+    let mut cancel = false;
+    let fname = app
+        .password_prompt
+        .path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+        .unwrap_or("PDF Belgesi")
+        .to_string();
+
+    egui::Window::new("Parola Korumalı PDF")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(390.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!(
+                        "'{}' dosyası parola ile korunuyor. Açmak için belge parolasını girin.",
+                        fname
+                    ))
+                    .font(regular_font(11.3))
+                    .color(pal.text_primary),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            if let Some(ref err) = app.password_prompt.error {
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(bold_font(10.8))
+                        .color(pal.danger),
+                );
+                ui.add_space(4.0);
+            }
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut app.password_prompt.password_input)
+                    .password(!app.password_prompt.show_password)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Belge parolası..."),
+            );
+            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                submit = true;
+            }
+            ui.add_space(4.0);
+            let show_cb = ui.checkbox(&mut app.password_prompt.show_password, "Parolayı göster");
+            if show_cb.hovered() {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let can_unlock = !app.password_prompt.password_input.is_empty();
+                ui.add_enabled_ui(can_unlock, |ui| {
+                    if fluent_primary_btn(ui, pal.solid_accent_bg(), "Kilidi Aç", 110.0).clicked() {
+                        submit = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if fluent_secondary_btn(ui, pal, "İptal", 82.0).clicked() {
+                    cancel = true;
+                }
+            });
+        });
+
+    if submit && !app.password_prompt.password_input.is_empty() {
+        if let Some(path) = app.password_prompt.path.clone() {
+            let pw = app.password_prompt.password_input.clone();
+            app.request_open_pdf_with_password_async(path, pw);
+        }
+    }
+    if !open || cancel {
+        app.password_prompt.close_and_clear();
+    }
+}
+
+/// PDF Şifreleme & İzin Yönetimi (AES-256 / AES-128) penceresi (v1.11.0).
+fn draw_security_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
+    let mut open = true;
+    let mut close_now = false;
+    let mut do_save_encrypted = false;
+
+    egui::Window::new("PDF Şifreleme & İzin Yönetimi")
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            ui.set_width(450.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(
+                        "PDF belgesini açılış parolası, sahip parolası ve yazdırma/kopyalama/düzenleme kısıtlamalarıyla şifreli olarak kaydedin.",
+                    )
+                    .font(regular_font(11.0))
+                    .color(pal.text_muted),
+                )
+                .wrap(),
+            );
+            if let Some(ref info) = app.security_modal.info {
+                ui.add_space(6.0);
+                paint_badge(
+                    ui,
+                    &format!("Mevcut Durum: {}", info.algorithm_label),
+                    if info.is_encrypted {
+                        pal.active_pill_fill()
+                    } else {
+                        pal.card_bg
+                    },
+                    if info.is_encrypted {
+                        pal.accent_bright
+                    } else {
+                        pal.text_muted
+                    },
+                );
+            }
+            if let Some(ref err) = app.security_modal.error {
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(err)
+                        .font(bold_font(10.8))
+                        .color(pal.danger),
+                );
+            }
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Şifreleme Algoritması")
+                    .font(bold_font(11.0))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(3.0);
+            ui.horizontal(|ui| {
+                let r256 = ui.radio_value(
+                    &mut app.security_modal.algorithm,
+                    PdfEncryptionAlg::Aes256,
+                    PdfEncryptionAlg::Aes256.label_tr(),
+                );
+                if r256.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                let r128 = ui.radio_value(
+                    &mut app.security_modal.algorithm,
+                    PdfEncryptionAlg::Aes128,
+                    PdfEncryptionAlg::Aes128.label_tr(),
+                );
+                if r128.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            });
+
+            ui.add_space(8.0);
+            Frame::new()
+                .fill(pal.input_bg)
+                .stroke(Stroke::new(1.0_f32, pal.border))
+                .corner_radius(CornerRadius::same(7))
+                .inner_margin(Margin::symmetric(10, 8))
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Açılış Parolası (Kullanıcı Parolası)")
+                            .font(bold_font(10.8))
+                            .color(pal.text_primary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.security_modal.user_password)
+                            .password(!app.security_modal.show_passwords)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Belgeyi açmak için istenecek parola"),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new("Açılış Parolası (Tekrar)")
+                            .font(bold_font(10.8))
+                            .color(pal.text_primary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.security_modal.confirm_password)
+                            .password(!app.security_modal.show_passwords)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Açılış parolasını doğrulayın"),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new("İzin / Sahip Parolası (İsteğe bağlı)")
+                            .font(bold_font(10.8))
+                            .color(pal.text_primary),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.security_modal.owner_password)
+                            .password(!app.security_modal.show_passwords)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Boş bırakılırsa açılış parolası kullanılır"),
+                    );
+                    ui.add_space(4.0);
+                    let show_cb = ui.checkbox(
+                        &mut app.security_modal.show_passwords,
+                        "Parolaları göster",
+                    );
+                    if show_cb.hovered() {
+                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Belge İzin Kısıtlamaları")
+                    .font(bold_font(11.0))
+                    .color(pal.text_primary),
+            );
+            ui.add_space(3.0);
+            for (flag, label) in [
+                (&mut app.security_modal.allow_print, "Yazdırmaya izin ver"),
+                (
+                    &mut app.security_modal.allow_copy,
+                    "Metin ve görsel kopyalamaya izin ver",
+                ),
+                (
+                    &mut app.security_modal.allow_modify,
+                    "Belge içeriğini ve sayfaları değiştirmeye izin ver",
+                ),
+                (
+                    &mut app.security_modal.allow_annotate,
+                    "Not ekleme ve form doldurmaya izin ver",
+                ),
+            ] {
+                let cb = ui.checkbox(flag, label);
+                if cb.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(app.ws.is_open() && app.busy_label.is_none(), |ui| {
+                    if fluent_primary_btn(
+                        ui,
+                        pal.solid_accent_bg(),
+                        "Şifreli PDF Olarak Kaydet",
+                        196.0,
+                    )
+                    .clicked()
+                    {
+                        do_save_encrypted = true;
+                    }
+                });
+                ui.add_space(6.0);
+                if fluent_secondary_btn(ui, pal, "Kapat", 78.0).clicked() {
+                    close_now = true;
+                }
+            });
+        });
+
+    if do_save_encrypted {
+        let u_pw = app.security_modal.user_password.clone();
+        let c_pw = app.security_modal.confirm_password.clone();
+        let o_pw = app.security_modal.owner_password.clone();
+        if u_pw.is_empty() && o_pw.is_empty() {
+            app.security_modal.error =
+                Some("En az bir açılış veya sahip parolası girmelisiniz.".to_string());
+        } else if !u_pw.is_empty() && u_pw != c_pw {
+            app.security_modal.error =
+                Some("Açılış parolaları eşleşmiyor. Lütfen kontrol edin.".to_string());
+        } else {
+            app.security_modal.error = None;
+            let base_stem = app
+                .ws
+                .source_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .unwrap_or("AnvilPress_Belge");
+            let mut dlg = rfd::FileDialog::new()
+                .set_title("Şifreli PDF Kaydet")
+                .set_file_name(&format!("{}_sifreli.pdf", base_stem))
+                .add_filter("PDF (*.pdf)", &["pdf"]);
+            if let Some(dir) = app.ws.source_path.as_ref().and_then(|p| p.parent()) {
+                dlg = dlg.set_directory(dir);
+            }
+            if let Some(target) = dlg.save_file() {
+                let cfg = PdfSecurityConfig {
+                    user_password: u_pw,
+                    owner_password: o_pw,
+                    algorithm: app.security_modal.algorithm,
+                    allow_print: app.security_modal.allow_print,
+                    allow_copy: app.security_modal.allow_copy,
+                    allow_modify: app.security_modal.allow_modify,
+                    allow_annotate: app.security_modal.allow_annotate,
+                };
+                app.request_encrypt_pdf_async(cfg, target);
+            }
+        }
+    }
+
+    if !open || close_now {
+        app.security_modal.close_and_clear();
     }
 }
 
@@ -4496,7 +5035,7 @@ fn draw_feedback_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Press
                                     pal.text_primary
                                 }),
                         )
-                        .fill(if active { pal.accent } else { pal.input_bg })
+                        .fill(if active { pal.solid_accent_bg() } else { pal.input_bg })
                         .stroke(Stroke::new(
                             1.0_f32,
                             if active { pal.accent_bright } else { pal.border },

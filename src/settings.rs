@@ -21,6 +21,18 @@ pub struct PressSettings {
     pub show_tools_panel: bool,
     pub favorite_tools: Vec<String>,
     pub recent_files: Vec<String>,
+    /// Hızlı Dönüştürme Çarkı: sabitlenen hedef profil anahtarı (`QuickTargetKind::as_settings_key`)
+    pub quick_wheel_pinned_target: Option<String>,
+    /// Hızlı Dönüştürme Çarkı: son kullanılan dönüştürme hedefi
+    pub quick_wheel_last_target: Option<String>,
+    /// Hızlı Dönüştürme Çarkı: JPEG kalitesi (70 / 85 / 95)
+    pub quick_wheel_jpeg_quality: u8,
+    /// Hızlı Dönüştürme Çarkı: PDF sıkıştırma ön ayarı (0=Yüksek, 1=Orta, 2=Küçük)
+    pub quick_wheel_compress_preset: u8,
+    /// Hızlı Dönüştürme Çarkı: çıktıları alt klasöre çıkar (`AnvilPress_Cikti/`)
+    pub quick_wheel_use_subfolder: bool,
+    /// Hızlı Dönüştürme Çarkı: alt klasör adı
+    pub quick_wheel_subfolder_name: String,
 }
 
 impl Default for PressSettings {
@@ -32,6 +44,12 @@ impl Default for PressSettings {
             show_tools_panel: true,
             favorite_tools: vec!["merge".into(), "sign".into(), "highlight".into(), "ocr".into()],
             recent_files: Vec::new(),
+            quick_wheel_pinned_target: None,
+            quick_wheel_last_target: None,
+            quick_wheel_jpeg_quality: 90,
+            quick_wheel_compress_preset: 1,
+            quick_wheel_use_subfolder: false,
+            quick_wheel_subfolder_name: "AnvilPress_Cikti".to_string(),
         }
     }
 }

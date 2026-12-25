@@ -13,8 +13,9 @@ use egui::{
 };
 
 use crate::converter::{
-    batch_summary_label, execute_batch_quick_convert, quick_convert_targets_for_paths,
-    unique_output_path, BatchConvertResult, QuickIconKind, QuickTarget, QuickTargetKind,
+    batch_summary_label, execute_batch_quick_convert_with_options,
+    preview_output_path_with_subfolder, quick_convert_targets_for_paths, BatchConvertResult,
+    QuickConvertOptions, QuickIconKind, QuickTarget, QuickTargetKind,
 };
 use crate::fonts::init_system_fonts;
 use crate::settings::PressSettings;
@@ -25,7 +26,7 @@ use crate::theme::{
 use crate::win_chrome;
 
 pub const WHEEL_WIN_W: f32 = 420.0;
-pub const WHEEL_WIN_H: f32 = 440.0;
+pub const WHEEL_WIN_H: f32 = 484.0;
 const WHEEL_CENTER_Y: f32 = 198.0;
 const INNER_RADIUS: f32 = 70.0;
 const OUTER_RADIUS: f32 = 158.0;
@@ -59,6 +60,8 @@ pub struct QuickConvertWheelApp {
     source_paths: Vec<PathBuf>,
     targets: Vec<QuickTarget>,
     theme: ThemeMode,
+    settings: PressSettings,
+    persist_settings: bool,
     state: WheelState,
     opened_at: Instant,
     hover_index: Option<usize>,
@@ -75,14 +78,27 @@ pub struct QuickConvertWheelApp {
 impl QuickConvertWheelApp {
     pub fn new(ctx: &egui::Context, source_paths: Vec<PathBuf>) -> Self {
         let settings = PressSettings::load();
-        Self::new_with_theme(ctx, source_paths, settings.theme)
+        Self::new_with_settings(ctx, source_paths, settings, true)
     }
 
+    #[allow(dead_code)]
     pub fn new_with_theme(
         ctx: &egui::Context,
         source_paths: Vec<PathBuf>,
         theme: ThemeMode,
     ) -> Self {
+        let mut settings = PressSettings::default();
+        settings.theme = theme;
+        Self::new_with_settings(ctx, source_paths, settings, false)
+    }
+
+    fn new_with_settings(
+        ctx: &egui::Context,
+        source_paths: Vec<PathBuf>,
+        settings: PressSettings,
+        persist_settings: bool,
+    ) -> Self {
+        let theme = settings.theme;
         init_system_fonts(ctx);
         apply_press_theme(ctx, theme);
         let targets = quick_convert_targets_for_paths(&source_paths);
@@ -102,14 +118,27 @@ impl QuickConvertWheelApp {
                 TextureOptions::LINEAR,
             )
         });
+        let initial_kbd = settings
+            .quick_wheel_pinned_target
+            .as_deref()
+            .and_then(QuickTargetKind::from_settings_key)
+            .or_else(|| {
+                settings
+                    .quick_wheel_last_target
+                    .as_deref()
+                    .and_then(QuickTargetKind::from_settings_key)
+            })
+            .and_then(|k| targets.iter().position(|t| t.kind == k));
         Self {
             source_paths,
             targets,
             theme,
+            settings,
+            persist_settings,
             state: WheelState::Idle,
             opened_at: now,
             hover_index: None,
-            kbd_index: None,
+            kbd_index: initial_kbd,
             hover_anim: vec![0.0_f32; n],
             open_progress: 0.0,
             last_frame_time: now,
@@ -129,6 +158,51 @@ impl QuickConvertWheelApp {
             .first()
             .map(PathBuf::as_path)
             .unwrap_or_else(|| Path::new(""))
+    }
+
+    fn save_wheel_settings(&self) {
+        if self.persist_settings {
+            self.settings.save();
+        }
+    }
+
+    pub fn toggle_pin_target(&mut self, kind: QuickTargetKind) {
+        let key = kind.as_settings_key().to_string();
+        if self.settings.quick_wheel_pinned_target.as_deref() == Some(key.as_str()) {
+            self.settings.quick_wheel_pinned_target = None;
+        } else {
+            self.settings.quick_wheel_pinned_target = Some(key);
+        }
+        self.save_wheel_settings();
+    }
+
+    pub fn cycle_jpeg_quality(&mut self) {
+        self.settings.quick_wheel_jpeg_quality = match self.settings.quick_wheel_jpeg_quality {
+            q if q < 80 => 85,
+            q if q < 93 => 95,
+            _ => 70,
+        };
+        self.save_wheel_settings();
+    }
+
+    pub fn cycle_compress_preset(&mut self) {
+        self.settings.quick_wheel_compress_preset =
+            (self.settings.quick_wheel_compress_preset + 1) % 3;
+        self.save_wheel_settings();
+    }
+
+    pub fn toggle_output_subfolder(&mut self) {
+        self.settings.quick_wheel_use_subfolder = !self.settings.quick_wheel_use_subfolder;
+        self.save_wheel_settings();
+    }
+
+    pub fn current_options(&self) -> QuickConvertOptions {
+        QuickConvertOptions::from_settings(&self.settings)
+    }
+
+    #[cfg(test)]
+    pub fn settings(&self) -> &PressSettings {
+        &self.settings
     }
 
     #[cfg(test)]
@@ -152,12 +226,15 @@ impl QuickConvertWheelApp {
     }
 
     fn start_conversion(&mut self, ctx: &egui::Context, target: QuickTarget) {
+        self.settings.quick_wheel_last_target = Some(target.kind.as_settings_key().to_string());
+        self.save_wheel_settings();
         let srcs = self.source_paths.clone();
         let kind: QuickTargetKind = target.kind;
+        let opts = self.current_options();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         std::thread::spawn(move || {
-            let res = execute_batch_quick_convert(&srcs, kind);
+            let res = execute_batch_quick_convert_with_options(&srcs, kind, &opts);
             let _ = tx.send(res);
             ctx_clone.request_repaint();
         });
@@ -399,6 +476,10 @@ impl QuickConvertWheelApp {
                         .map(|s| s.eq_ignore_ascii_case("pdf"))
                         .unwrap_or(false);
                 let pill_w = if is_single_pdf { 236.0_f32 } else { 116.0_f32 };
+                let profile_rect = Rect::from_center_size(
+                    Pos2::new(center.x, full_rect.min.y + WHEEL_WIN_H - 72.0),
+                    Vec2::new(374.0, 28.0),
+                );
                 let pill_rect = Rect::from_center_size(
                     Pos2::new(center.x, full_rect.min.y + WHEEL_WIN_H - 32.0),
                     Vec2::new(pill_w, 30.0),
@@ -456,7 +537,20 @@ impl QuickConvertWheelApp {
                 let gap_rad = 0.032_f32;
                 let highlighted = self.hover_index.or(self.kbd_index);
 
+                let pinned_kind = self
+                    .settings
+                    .quick_wheel_pinned_target
+                    .as_deref()
+                    .and_then(QuickTargetKind::from_settings_key);
+                let last_kind = self
+                    .settings
+                    .quick_wheel_last_target
+                    .as_deref()
+                    .and_then(QuickTargetKind::from_settings_key);
+
                 for (i, target) in self.targets.iter().enumerate() {
+                    let is_pinned = pinned_kind == Some(target.kind);
+                    let is_last_used = !is_pinned && last_kind == Some(target.kind);
                     let a0 = start_offset + i as f32 * step_angle + gap_rad * 0.5;
                     let a1 = start_offset + (i + 1) as f32 * step_angle - gap_rad * 0.5;
                     let mid_a = (a0 + a1) * 0.5;
@@ -502,6 +596,10 @@ impl QuickConvertWheelApp {
 
                     let border_col = if h_t > 0.05 || is_active_conv {
                         with_alpha(accent, (235.0 * ease * dim_factor) as u8)
+                    } else if is_pinned {
+                        with_alpha(pal.accent, (215.0 * ease * dim_factor) as u8)
+                    } else if is_last_used {
+                        with_alpha(accent, (150.0 * ease * dim_factor) as u8)
                     } else {
                         with_alpha(pal.border, (195.0 * ease * dim_factor) as u8)
                     };
@@ -514,7 +612,14 @@ impl QuickConvertWheelApp {
                         a0,
                         a1,
                         fill,
-                        Stroke::new(if h_t > 0.1 || is_active_conv { 1.5_f32 } else { 1.0_f32 }, border_col),
+                        Stroke::new(
+                            if h_t > 0.1 || is_active_conv || is_pinned {
+                                1.5_f32
+                            } else {
+                                1.0_f32
+                            },
+                            border_col,
+                        ),
                     );
 
                     // Hover / aktif durumunda dış yay boyunca 3.5px parlak vurgu tacı
@@ -527,6 +632,21 @@ impl QuickConvertWheelApp {
                             a0 + 0.03,
                             a1 - 0.03,
                             Stroke::new(3.5_f32, with_alpha(accent, crown_alpha)),
+                        );
+                    } else if is_pinned || is_last_used {
+                        paint_arc_stroke(
+                            painter,
+                            center,
+                            r_out - 2.2,
+                            a0 + 0.05,
+                            a1 - 0.05,
+                            Stroke::new(
+                                2.0_f32,
+                                with_alpha(
+                                    if is_pinned { pal.accent } else { accent },
+                                    (160.0 * ease * dim_factor) as u8,
+                                ),
+                            ),
                         );
                     }
 
@@ -570,7 +690,7 @@ impl QuickConvertWheelApp {
                         label_col,
                     );
 
-                    // İç kenarda ince numara kısayolu (1..6)
+                    // İç kenarda ince numara kısayolu (1..6) + sabitlenmiş hedef elmas rozeti
                     let num_r = r_in + 12.0;
                     let num_pos = Pos2::new(
                         center.x + mid_a.cos() * num_r,
@@ -588,6 +708,25 @@ impl QuickConvertWheelApp {
                         bold_font(9.0),
                         num_col,
                     );
+                    if is_pinned {
+                        let pin_r = r_out - 11.0;
+                        let pin_c = Pos2::new(
+                            center.x + mid_a.cos() * pin_r,
+                            center.y + mid_a.sin() * pin_r,
+                        );
+                        let d = 4.2_f32;
+                        let diamond = vec![
+                            Pos2::new(pin_c.x, pin_c.y - d),
+                            Pos2::new(pin_c.x + d, pin_c.y),
+                            Pos2::new(pin_c.x, pin_c.y + d),
+                            Pos2::new(pin_c.x - d, pin_c.y),
+                        ];
+                        painter.add(Shape::convex_polygon(
+                            diamond,
+                            with_alpha(pal.accent_bright, (240.0 * ease * dim_factor) as u8),
+                            Stroke::NONE,
+                        ));
+                    }
                 }
 
                 // 3) Merkez Göbek (Obsidian Bento Hub + Geometric Fold Anvil Amblemi)
@@ -678,13 +817,26 @@ impl QuickConvertWheelApp {
                     let bottom_hint = if self.is_batch() {
                         format!("{} dosya işlenecek", self.source_paths.len())
                     } else {
-                        let preview_out =
-                            unique_output_path(self.primary_source(), t.suffix, t.output_ext);
-                        preview_out
+                        let sub = if self.settings.quick_wheel_use_subfolder {
+                            Some(self.settings.quick_wheel_subfolder_name.as_str())
+                        } else {
+                            None
+                        };
+                        let preview_out = preview_output_path_with_subfolder(
+                            self.primary_source(),
+                            t.suffix,
+                            t.output_ext,
+                            sub,
+                        );
+                        let fname = preview_out
                             .file_name()
                             .and_then(|s| s.to_str())
-                            .unwrap_or("")
-                            .to_string()
+                            .unwrap_or("");
+                        if self.settings.quick_wheel_use_subfolder {
+                            format!("Alt klasör/{}", fname)
+                        } else {
+                            fname.to_string()
+                        }
                     };
                     painter.text(
                         Pos2::new(center.x, center.y + 29.0),
@@ -803,6 +955,147 @@ impl QuickConvertWheelApp {
                     );
                 }
 
+                // 3.5) Profil & Alt Klasör Kontrol Şeridi (v1.11.0 Obsidian Bento)
+                let mut over_profile = false;
+                if !is_converting {
+                    let bar_fill = if pal.dark {
+                        with_alpha(pal.card_bg, (244.0 * ease) as u8)
+                    } else {
+                        with_alpha(Color32::WHITE, (248.0 * ease) as u8)
+                    };
+                    painter.rect_filled(profile_rect, CornerRadius::same(14), bar_fill);
+                    painter.rect_stroke(
+                        profile_rect,
+                        CornerRadius::same(14),
+                        Stroke::new(1.0_f32, with_alpha(pal.border, (215.0 * ease) as u8)),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    let q_rect = Rect::from_min_max(
+                        profile_rect.min,
+                        Pos2::new(profile_rect.min.x + 92.0, profile_rect.max.y),
+                    );
+                    let comp_rect = Rect::from_min_max(
+                        Pos2::new(q_rect.max.x + 1.0, profile_rect.min.y),
+                        Pos2::new(q_rect.max.x + 124.0, profile_rect.max.y),
+                    );
+                    let sub_rect = Rect::from_min_max(
+                        Pos2::new(comp_rect.max.x + 1.0, profile_rect.min.y),
+                        profile_rect.max,
+                    );
+
+                    let hov_q = pointer_pos.map(|p| q_rect.contains(p)).unwrap_or(false);
+                    let hov_c = pointer_pos.map(|p| comp_rect.contains(p)).unwrap_or(false);
+                    let hov_s = pointer_pos.map(|p| sub_rect.contains(p)).unwrap_or(false);
+                    over_profile = hov_q || hov_c || hov_s;
+
+                    if hov_q {
+                        painter.rect_filled(
+                            q_rect.shrink(2.0),
+                            CornerRadius::same(12),
+                            pal.btn_hover_bg,
+                        );
+                    }
+                    if hov_c {
+                        painter.rect_filled(
+                            comp_rect.shrink(2.0),
+                            CornerRadius::same(12),
+                            pal.btn_hover_bg,
+                        );
+                    }
+                    if self.settings.quick_wheel_use_subfolder {
+                        painter.rect_filled(
+                            sub_rect.shrink(2.0),
+                            CornerRadius::same(12),
+                            pal.active_pill_fill(),
+                        );
+                        painter.rect_stroke(
+                            sub_rect.shrink(2.0),
+                            CornerRadius::same(12),
+                            Stroke::new(1.0_f32, pal.active_pill_stroke()),
+                            egui::StrokeKind::Inside,
+                        );
+                    } else if hov_s {
+                        painter.rect_filled(
+                            sub_rect.shrink(2.0),
+                            CornerRadius::same(12),
+                            pal.btn_hover_bg,
+                        );
+                    }
+
+                    painter.text(
+                        q_rect.center(),
+                        Align2::CENTER_CENTER,
+                        format!("JPG %{}", self.settings.quick_wheel_jpeg_quality),
+                        bold_font(10.0),
+                        if hov_q { pal.accent_bright } else { pal.text_primary },
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(q_rect.max.x + 0.5, profile_rect.min.y + 6.0),
+                            Pos2::new(q_rect.max.x + 0.5, profile_rect.max.y - 6.0),
+                        ],
+                        Stroke::new(1.0_f32, pal.divider),
+                    );
+
+                    let comp_label = match self.settings.quick_wheel_compress_preset {
+                        0 => "PDF: Yüksek",
+                        2 => "PDF: Küçük",
+                        _ => "PDF: Orta",
+                    };
+                    painter.text(
+                        comp_rect.center(),
+                        Align2::CENTER_CENTER,
+                        comp_label,
+                        bold_font(10.0),
+                        if hov_c { pal.accent_bright } else { pal.text_primary },
+                    );
+                    painter.line_segment(
+                        [
+                            Pos2::new(comp_rect.max.x + 0.5, profile_rect.min.y + 6.0),
+                            Pos2::new(comp_rect.max.x + 0.5, profile_rect.max.y - 6.0),
+                        ],
+                        Stroke::new(1.0_f32, pal.divider),
+                    );
+
+                    let sub_label = if self.settings.quick_wheel_use_subfolder {
+                        "Alt Klasör: Açık"
+                    } else {
+                        "Alt Klasöre Çıkar"
+                    };
+                    painter.text(
+                        sub_rect.center(),
+                        Align2::CENTER_CENTER,
+                        sub_label,
+                        bold_font(10.0),
+                        if self.settings.quick_wheel_use_subfolder {
+                            pal.accent_bright
+                        } else if hov_s {
+                            pal.text_primary
+                        } else {
+                            pal.text_muted
+                        },
+                    );
+
+                    if resp.clicked() {
+                        if hov_q {
+                            self.cycle_jpeg_quality();
+                            ctx.request_repaint();
+                            return;
+                        }
+                        if hov_c {
+                            self.cycle_compress_preset();
+                            ctx.request_repaint();
+                            return;
+                        }
+                        if hov_s {
+                            self.toggle_output_subfolder();
+                            ctx.request_repaint();
+                            return;
+                        }
+                    }
+                }
+
                 // 4) Alt kapsül: AnvilPress'te Aç (PDF) + Kapat (Esc)
                 let mut over_pill = false;
                 if !is_converting {
@@ -904,8 +1197,18 @@ impl QuickConvertWheelApp {
                 }
 
                 // İmleç geri bildirimi (UI/UX Pro Max: cursor-pointer on clickable elements)
-                if self.hover_index.is_some() || over_pill {
+                if self.hover_index.is_some() || over_pill || over_profile {
                     ctx.set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                // Sağ tık: seçili dilimi sabitle / sabitini kaldır (v1.11.0)
+                if !is_converting && resp.secondary_clicked() {
+                    if let Some(idx) = self.hover_index {
+                        if let Some(&target) = self.targets.get(idx) {
+                            self.toggle_pin_target(target.kind);
+                            ctx.request_repaint();
+                        }
+                    }
                 }
 
                 // Tıklama işleme: dilime tıklandıysa dönüştür, dışarı tıklandıysa kapat!
@@ -914,7 +1217,7 @@ impl QuickConvertWheelApp {
                         if let Some(&target) = self.targets.get(idx) {
                             self.start_conversion(ctx, target);
                         }
-                    } else if !pointer_in_wheel && !over_pill {
+                    } else if !pointer_in_wheel && !over_pill && !over_profile {
                         self.request_close(ctx);
                     }
                 }
@@ -1440,8 +1743,9 @@ fn paint_quick_icon(painter: &Painter, rect: Rect, kind: QuickIconKind, col: Col
     }
 }
 
-/// Çark penceresini imlecin tam üzerinde, ekran dışına taşmayacak şekilde başlatır.
-pub fn run_quick_convert_wheel(source_paths: Vec<PathBuf>) -> eframe::Result<()> {
+/// Hızlı dönüştürme çarkı penceresi için Windows OLE drag-drop çökmesine karşı korumalı
+/// (`with_drag_and_drop(false)`) viewport yapılandırmasını üretir.
+pub(crate) fn build_quick_wheel_viewport(pos: Option<[f32; 2]>) -> egui::ViewportBuilder {
     let mut vp = egui::ViewportBuilder::default()
         .with_title("AnvilPress — Hızlı Dönüştür")
         .with_inner_size([WHEEL_WIN_W, WHEEL_WIN_H])
@@ -1449,11 +1753,18 @@ pub fn run_quick_convert_wheel(source_paths: Vec<PathBuf>) -> eframe::Result<()>
         .with_transparent(true)
         .with_always_on_top()
         .with_resizable(false)
-        .with_taskbar(false);
-
-    if let Some([x, y]) = win_chrome::cursor_centered_window_pos(WHEEL_WIN_W, WHEEL_WIN_H) {
+        .with_taskbar(false)
+        .with_drag_and_drop(false);
+    if let Some([x, y]) = pos {
         vp = vp.with_position([x, y]);
     }
+    vp
+}
+
+/// Çark penceresini imlecin tam üzerinde, ekran dışına taşmayacak şekilde başlatır.
+pub fn run_quick_convert_wheel(source_paths: Vec<PathBuf>) -> eframe::Result<()> {
+    let pos = win_chrome::cursor_centered_window_pos(WHEEL_WIN_W, WHEEL_WIN_H);
+    let vp = build_quick_wheel_viewport(pos);
 
     let options = eframe::NativeOptions {
         viewport: vp,

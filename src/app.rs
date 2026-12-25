@@ -1,7 +1,7 @@
 //! AnvilPress — Tam asenkron 8 MB yığınlı arka plan PDF işçisi, görünür-alan küçük resim sanallaştırması,
 //! güvenli Win32 `WM_DROPFILES` sürükle-bırak ve UI/UX Pro Max 3 panelli çerçevesiz Fluent arayüzü.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -20,23 +20,26 @@ use crate::icons::{paint_icon, Icon};
 use crate::modals::{self, FeedbackCategory};
 use crate::pdf_engine::{
     apply_image_transforms_bytes, apply_page_or_bates_numbering_to_slice,
-    apply_true_redaction_to_slice_ex, apply_watermark_and_headers_to_slice,
+    apply_true_redaction_selected_matches, apply_watermark_and_headers_to_slice,
     auto_generate_bookmarks_from_slice, compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf,
     default_stamps_dir, downscale_for_gpu_preview, embed_signature_or_stamp_in_slice,
-    encode_rgba_to_png, extract_embedded_images_from_slice, extract_form_fields_from_slice,
-    extract_image_preview_rgba, extract_outlines_from_slice,
-    extract_pages_from_slice_with_options, extract_single_page_text_from_slice,
-    fill_form_in_slice, inspect_page_images_from_slice, inspect_pdf_metadata_from_slice,
+    encode_rgba_to_png, encrypt_pdf_bytes, extract_embedded_images_from_slice,
+    extract_form_fields_from_slice, extract_image_preview_rgba, extract_outlines_from_slice,
+    extract_page_text_spans_from_slice, extract_pages_from_slice_with_options,
+    extract_single_page_text_from_slice, fill_form_in_slice, inspect_page_images_from_slice,
+    inspect_pdf_encryption_from_slice, inspect_pdf_metadata_from_slice,
     load_image_from_memory_safe, load_stamp_library_from_dir, parse_pdf_metadata_only,
-    read_metadata_from_slice,
-    read_pdf_bookmarks_from_slice, remove_page_image_from_slice, replace_page_image_from_slice,
-    run_windows_ocr_on_bytes, search_text_in_bytes_with_options, split_pdf_at_page_to_files,
-    transform_page_image_from_slice, update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic,
-    write_pdf_bookmarks_to_slice, CompressionPreset, ExtractedImageInfo, OutlineItem,
-    PageImageInfo, PageNumberConfig, PdfBookmarkItem, PdfDiffReport, PdfFontChoice, PdfFormField,
-    PdfMetadataInfo, PdfWorkspace, RedactionRect, RedactionReport, RenderEngine, SearchHit,
-    SearchOptions, SearchResults, ShapeKind, StampLibraryEntry, StampPlacement,
-    WatermarkHeaderConfig,
+    parse_pdf_metadata_with_password, read_metadata_from_slice, read_pdf_bookmarks_from_slice,
+    remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
+    scan_redaction_preview_matches, search_text_in_bytes_with_options, select_text_in_norm_rect,
+    split_pdf_at_page_to_files, transform_page_image_from_slice,
+    update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice,
+    CompressionPreset, ExtractedImageInfo, KvkkAuditReport, OutlineItem, PageImageInfo,
+    PageNumberConfig, PageTextSpan, PdfBookmarkItem, PdfDiffReport, PdfEncryptionAlg,
+    PdfEncryptionInfo, PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfOpenError,
+    PdfSecurityConfig, PdfWorkspace, RedactionPreviewMatch, RedactionRect, RedactionReport,
+    RenderEngine, SearchHit, SearchOptions, SearchResults, SelectedTextResult, ShapeKind,
+    StampLibraryEntry, StampPlacement, WatermarkHeaderConfig,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -69,6 +72,7 @@ pub enum ToolMode {
 pub enum ViewLayout {
     SingleContinuous,
     FacingPages,
+    GridOrganizer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -234,6 +238,17 @@ enum WorkerReq {
     OpenFile {
         gen_id: u64,
         path: PathBuf,
+        password: Option<String>,
+    },
+    EncryptPdf {
+        bytes: Arc<Vec<u8>>,
+        config: PdfSecurityConfig,
+        target: PathBuf,
+    },
+    ExtractPageTextSpans {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+        page_idx: usize,
     },
     MergeFiles {
         gen_id: u64,
@@ -384,6 +399,21 @@ enum WorkerResp {
         gen_id: u64,
         path: PathBuf,
         result: Result<(Arc<Vec<u8>>, Vec<(f32, f32)>), String>,
+    },
+    PasswordRequired {
+        gen_id: u64,
+        path: PathBuf,
+        wrong_password: bool,
+    },
+    EncryptedSaved {
+        target: PathBuf,
+        alg_label: String,
+        result: Result<(), String>,
+    },
+    PageTextSpansExtracted {
+        rev: u64,
+        page_idx: usize,
+        spans: Vec<PageTextSpan>,
     },
     Merged {
         gen_id: u64,
@@ -544,10 +574,15 @@ pub struct RedactionState {
     pub rects: Vec<RedactionRect>,
     pub redact_tc: bool,
     pub redact_iban: bool,
+    pub redact_email: bool,
+    pub redact_phone: bool,
     pub scrub_metadata: bool,
     pub custom_words_text: String,
     pub error: Option<String>,
     pub last_report: Option<RedactionReport>,
+    pub preview_matches: Vec<RedactionPreviewMatch>,
+    pub preview_scanned_rev: Option<u64>,
+    pub last_audit_report: Option<KvkkAuditReport>,
 }
 
 impl Default for RedactionState {
@@ -557,10 +592,78 @@ impl Default for RedactionState {
             rects: Vec::new(),
             redact_tc: true,
             redact_iban: true,
+            redact_email: true,
+            redact_phone: true,
             scrub_metadata: true,
             custom_words_text: String::new(),
             error: None,
             last_report: None,
+            preview_matches: Vec::new(),
+            preview_scanned_rev: None,
+            last_audit_report: None,
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct PasswordPromptState {
+    pub open: bool,
+    pub path: Option<PathBuf>,
+    pub password_input: String,
+    pub show_password: bool,
+    pub error: Option<String>,
+}
+
+impl PasswordPromptState {
+    pub fn close_and_clear(&mut self) {
+        self.open = false;
+        self.password_input.clear();
+        self.show_password = false;
+        self.error = None;
+    }
+}
+
+pub struct SecurityModalState {
+    pub open: bool,
+    pub user_password: String,
+    pub confirm_password: String,
+    pub owner_password: String,
+    pub show_passwords: bool,
+    pub algorithm: PdfEncryptionAlg,
+    pub allow_print: bool,
+    pub allow_copy: bool,
+    pub allow_modify: bool,
+    pub allow_annotate: bool,
+    pub error: Option<String>,
+    pub info: Option<PdfEncryptionInfo>,
+}
+
+impl SecurityModalState {
+    pub fn close_and_clear(&mut self) {
+        self.open = false;
+        self.user_password.clear();
+        self.confirm_password.clear();
+        self.owner_password.clear();
+        self.show_passwords = false;
+        self.error = None;
+    }
+}
+
+impl Default for SecurityModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            user_password: String::new(),
+            confirm_password: String::new(),
+            owner_password: String::new(),
+            show_passwords: false,
+            algorithm: PdfEncryptionAlg::Aes256,
+            allow_print: true,
+            allow_copy: true,
+            allow_modify: false,
+            allow_annotate: false,
+            error: None,
+            info: None,
         }
     }
 }
@@ -723,18 +826,81 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
 
             for req in other_reqs {
                 let resp = match req {
-                    WorkerReq::OpenFile { gen_id, path } => {
-                        let res = if !path.is_file() {
-                            Err(format!("Dosya bulunamadı: {}", path.display()))
+                    WorkerReq::OpenFile {
+                        gen_id,
+                        path,
+                        password,
+                    } => {
+                        if !path.is_file() {
+                            WorkerResp::Opened {
+                                gen_id,
+                                path: path.clone(),
+                                result: Err(format!("Dosya bulunamadı: {}", path.display())),
+                            }
                         } else {
-                            std::fs::read(&path)
-                                .map_err(|e| format!("Dosya okunamadı: {}", e))
-                                .and_then(parse_pdf_metadata_only)
-                        };
-                        WorkerResp::Opened {
-                            gen_id,
-                            path,
+                            match std::fs::read(&path) {
+                                Err(e) => WorkerResp::Opened {
+                                    gen_id,
+                                    path,
+                                    result: Err(format!("Dosya okunamadı: {}", e)),
+                                },
+                                Ok(raw) => match parse_pdf_metadata_with_password(
+                                    raw,
+                                    password.as_deref(),
+                                ) {
+                                    Ok(loaded) => WorkerResp::Opened {
+                                        gen_id,
+                                        path,
+                                        result: Ok(loaded),
+                                    },
+                                    Err(PdfOpenError::PasswordRequired) => {
+                                        WorkerResp::PasswordRequired {
+                                            gen_id,
+                                            path,
+                                            wrong_password: false,
+                                        }
+                                    }
+                                    Err(PdfOpenError::WrongPassword) => {
+                                        WorkerResp::PasswordRequired {
+                                            gen_id,
+                                            path,
+                                            wrong_password: true,
+                                        }
+                                    }
+                                    Err(PdfOpenError::Other(msg)) => WorkerResp::Opened {
+                                        gen_id,
+                                        path,
+                                        result: Err(msg),
+                                    },
+                                },
+                            }
+                        }
+                    }
+                    WorkerReq::EncryptPdf {
+                        bytes,
+                        config,
+                        target,
+                    } => {
+                        let alg_label = config.algorithm.label_tr().to_string();
+                        let res = encrypt_pdf_bytes(bytes.as_slice(), &config)
+                            .and_then(|out| write_bytes_atomic(&target, &out));
+                        WorkerResp::EncryptedSaved {
+                            target,
+                            alg_label,
                             result: res,
+                        }
+                    }
+                    WorkerReq::ExtractPageTextSpans {
+                        rev,
+                        bytes,
+                        page_idx,
+                    } => {
+                        let spans = extract_page_text_spans_from_slice(bytes.as_slice(), page_idx)
+                            .unwrap_or_default();
+                        WorkerResp::PageTextSpansExtracted {
+                            rev,
+                            page_idx,
+                            spans,
                         }
                     }
                     WorkerReq::MergeFiles {
@@ -1288,10 +1454,26 @@ pub struct AnvilPressApp {
     pub compare_state: PdfCompareState,
     pub form_fill_state: FormFillState,
     pub redaction_state: RedactionState,
+    pub password_prompt: PasswordPromptState,
+    pub security_modal: SecurityModalState,
     pub stamp_studio: StampStudioState,
     pub bookmarks_state: BookmarksState,
     pub feedback_state: FeedbackState,
     pub default_app_status: Option<(String, bool)>,
+
+    // v1.11.0: Sayfa Izgara Düzenleyicisi (Grid Organizer + Çoklu Seçim)
+    pub grid_selected_pages: BTreeSet<usize>,
+    pub grid_anchor_page: Option<usize>,
+    pub grid_dragging_page: Option<usize>,
+    pub grid_thumb_scale: f32,
+
+    // v1.11.0: Etkileşimli Tuval Metin Seçimi & Mini Eylem Kapsülü
+    pub page_text_spans_cache: HashMap<(u64, usize), Vec<PageTextSpan>>,
+    pub in_flight_text_spans: HashSet<(u64, usize)>,
+    pub text_sel_page: Option<usize>,
+    pub text_sel_drag_start: Option<[f32; 2]>,
+    pub text_sel_drag_cur: Option<[f32; 2]>,
+    pub text_sel_result: SelectedTextResult,
 
     pub search_open: bool,
     pub search_query: String,
@@ -1409,10 +1591,22 @@ impl AnvilPressApp {
             compare_state: PdfCompareState::default(),
             form_fill_state: FormFillState::default(),
             redaction_state: RedactionState::default(),
+            password_prompt: PasswordPromptState::default(),
+            security_modal: SecurityModalState::default(),
             stamp_studio: StampStudioState::default(),
             bookmarks_state: BookmarksState::default(),
             feedback_state: FeedbackState::default(),
             default_app_status: None,
+            grid_selected_pages: BTreeSet::new(),
+            grid_anchor_page: None,
+            grid_dragging_page: None,
+            grid_thumb_scale: 1.0,
+            page_text_spans_cache: HashMap::new(),
+            in_flight_text_spans: HashSet::new(),
+            text_sel_page: None,
+            text_sel_drag_start: None,
+            text_sel_drag_cur: None,
+            text_sel_result: SelectedTextResult::default(),
             search_open: false,
             search_query: String::new(),
             search_hits: Vec::new(),
@@ -1493,11 +1687,170 @@ impl AnvilPressApp {
         self.form_fill_state.loaded_rev = None;
         self.form_fill_state.loading = false;
         self.bookmarks_state.loaded_rev = None;
-        if self.current_page >= self.ws.page_count() {
-            self.current_page = self.ws.page_count().saturating_sub(1);
+        self.page_text_spans_cache.clear();
+        self.in_flight_text_spans.clear();
+        self.clear_text_selection();
+        let total = self.ws.page_count();
+        self.grid_selected_pages.retain(|&p| p < total);
+        self.grid_dragging_page = None;
+        if self.current_page >= total {
+            self.current_page = total.saturating_sub(1);
         }
         self.page_jump_buf = (self.current_page + 1).to_string();
         self.page_jump_synced_page = self.current_page;
+    }
+
+    pub fn clear_text_selection(&mut self) {
+        self.text_sel_page = None;
+        self.text_sel_drag_start = None;
+        self.text_sel_drag_cur = None;
+        self.text_sel_result = SelectedTextResult::default();
+    }
+
+    fn ensure_page_text_spans(&mut self, page_idx: usize) {
+        let rev = self.ws.revision;
+        let key = (rev, page_idx);
+        if self.page_text_spans_cache.contains_key(&key)
+            || self.in_flight_text_spans.contains(&key)
+        {
+            return;
+        }
+        if let Some(ref bytes) = self.ws.bytes {
+            self.in_flight_text_spans.insert(key);
+            let _ = self.worker_tx.send(WorkerReq::ExtractPageTextSpans {
+                rev,
+                bytes: Arc::clone(bytes),
+                page_idx,
+            });
+        }
+    }
+
+    /// Izgara görünümünde tekli, `Ctrl` (çoklu) veya `Shift` (aralık) tıklamasıyla sayfa seçimini günceller.
+    pub fn grid_select_click(&mut self, page_idx: usize, ctrl: bool, shift: bool) {
+        let total = self.ws.page_count();
+        if page_idx >= total {
+            return;
+        }
+        if shift {
+            let anchor = self.grid_anchor_page.unwrap_or(self.current_page).min(total - 1);
+            let lo = anchor.min(page_idx);
+            let hi = anchor.max(page_idx);
+            if !ctrl {
+                self.grid_selected_pages.clear();
+            }
+            for p in lo..=hi {
+                self.grid_selected_pages.insert(p);
+            }
+        } else if ctrl {
+            if !self.grid_selected_pages.remove(&page_idx) {
+                self.grid_selected_pages.insert(page_idx);
+            }
+            self.grid_anchor_page = Some(page_idx);
+        } else {
+            self.grid_selected_pages.clear();
+            self.grid_selected_pages.insert(page_idx);
+            self.grid_anchor_page = Some(page_idx);
+        }
+        self.current_page = page_idx;
+        self.ws.selected_page = page_idx;
+        self.page_jump_buf = (page_idx + 1).to_string();
+        self.page_jump_synced_page = page_idx;
+    }
+
+    /// Izgarada seçili sayfaları sıkıştırılmış aralık metnine (`1-3, 5`) dönüştürür.
+    pub fn grid_selected_range_string(&self) -> String {
+        if self.grid_selected_pages.is_empty() {
+            return format!("{}", self.current_page + 1);
+        }
+        let sorted: Vec<usize> = self.grid_selected_pages.iter().copied().collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut start = sorted[0];
+        let mut prev = sorted[0];
+        for &p in &sorted[1..] {
+            if p == prev + 1 {
+                prev = p;
+            } else {
+                if start == prev {
+                    parts.push(format!("{}", start + 1));
+                } else {
+                    parts.push(format!("{}-{}", start + 1, prev + 1));
+                }
+                start = p;
+                prev = p;
+            }
+        }
+        if start == prev {
+            parts.push(format!("{}", start + 1));
+        } else {
+            parts.push(format!("{}-{}", start + 1, prev + 1));
+        }
+        parts.join(", ")
+    }
+
+    /// Izgarada seçili sayfaları toplu döndürür.
+    pub fn grid_bulk_rotate(&mut self, angle_deg: i32) -> Result<usize, String> {
+        let targets: Vec<usize> = if self.grid_selected_pages.is_empty() {
+            vec![self.current_page]
+        } else {
+            self.grid_selected_pages.iter().copied().collect()
+        };
+        let count = targets.len();
+        self.ws.selected_page = self.current_page;
+        self.ws.rotate_pages(&targets, angle_deg)?;
+        self.clear_pending_redaction_state();
+        self.invalidate_textures();
+        self.status_msg = Some((
+            format!("{} sayfa {}° döndürüldü.", count, angle_deg),
+            false,
+        ));
+        Ok(count)
+    }
+
+    /// Izgarada seçili sayfaları toplu siler (en az 1 sayfa kalmasını güvenceye alır).
+    pub fn grid_bulk_delete(&mut self) -> Result<usize, String> {
+        let targets: Vec<usize> = if self.grid_selected_pages.is_empty() {
+            vec![self.current_page]
+        } else {
+            self.grid_selected_pages.iter().copied().collect()
+        };
+        if targets.len() >= self.ws.page_count() {
+            return Err("Belgedeki tüm sayfalar silinemez; en az 1 sayfa kalmalıdır.".to_string());
+        }
+        let count = targets.len();
+        self.ws.selected_page = self.current_page;
+        self.ws.delete_pages(&targets)?;
+        let new_max = self.ws.page_count().saturating_sub(1);
+        self.current_page = self.current_page.min(new_max);
+        self.ws.selected_page = self.current_page;
+        self.page_jump_buf = (self.current_page + 1).to_string();
+        self.page_jump_synced_page = self.current_page;
+        self.grid_selected_pages.clear();
+        self.grid_anchor_page = None;
+        self.clear_pending_redaction_state();
+        self.invalidate_textures();
+        self.status_msg = Some((format!("{} sayfa silindi.", count), false));
+        Ok(count)
+    }
+
+    /// Izgarada sürükle-bırak ile bir sayfayı yeni konumuna taşır.
+    pub fn grid_reorder_page(&mut self, from_idx: usize, to_idx: usize) -> Result<(), String> {
+        if from_idx == to_idx {
+            return Ok(());
+        }
+        self.ws.selected_page = from_idx;
+        self.ws.reorder_page(from_idx, to_idx)?;
+        self.grid_selected_pages.clear();
+        self.grid_selected_pages.insert(to_idx);
+        self.grid_anchor_page = Some(to_idx);
+        self.current_page = to_idx;
+        self.ws.selected_page = to_idx;
+        self.clear_pending_redaction_state();
+        self.invalidate_textures();
+        self.status_msg = Some((
+            format!("Sayfa {} → {}. sıraya taşındı.", from_idx + 1, to_idx + 1),
+            false,
+        ));
+        Ok(())
     }
 
     fn clear_pending_overlays(&mut self) {
@@ -1518,6 +1871,32 @@ impl AnvilPressApp {
     pub fn clear_pending_redaction_state(&mut self) {
         self.redaction_state.rects.clear();
         self.redaction_state.last_report = None;
+        self.redaction_state.preview_matches.clear();
+        self.redaction_state.preview_scanned_rev = None;
+    }
+
+    pub fn open_security_modal(&mut self) {
+        self.security_modal.close_and_clear();
+        self.security_modal.info = self
+            .ws
+            .bytes
+            .as_ref()
+            .map(|b| inspect_pdf_encryption_from_slice(b.as_slice()));
+        self.security_modal.open = true;
+    }
+
+    pub fn request_encrypt_pdf_async(&mut self, config: PdfSecurityConfig, target: PathBuf) {
+        let Some(ref bytes) = self.ws.bytes else {
+            self.security_modal.error = Some("Önce bir PDF belgesi açın.".to_string());
+            return;
+        };
+        self.busy_label = Some("PDF şifreleniyor ve kaydediliyor...".to_string());
+        self.security_modal.error = None;
+        let _ = self.worker_tx.send(WorkerReq::EncryptPdf {
+            bytes: Arc::clone(bytes),
+            config,
+            target,
+        });
     }
 
     pub fn request_apply_watermark_header_async(
@@ -1721,6 +2100,53 @@ impl AnvilPressApp {
         self.redaction_state.open = true;
     }
 
+    /// Kalıcı karartma öncesi belgeyi canlı tarar ve sayfa üstü önizleme eşleşmelerini doldurur (v1.11.0).
+    pub fn scan_redaction_preview_now(&mut self) -> Result<usize, String> {
+        let raw = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
+        let patterns = self.redaction_state.parsed_patterns();
+        if patterns.is_empty()
+            && !self.redaction_state.redact_tc
+            && !self.redaction_state.redact_iban
+            && !self.redaction_state.redact_email
+            && !self.redaction_state.redact_phone
+        {
+            self.redaction_state.preview_matches.clear();
+            self.redaction_state.preview_scanned_rev = Some(self.ws.revision);
+            return Err(
+                "Taramak için en az bir otomatik kategori (TC, IBAN, E-posta, Telefon) veya özel kelime seçin."
+                    .to_string(),
+            );
+        }
+        let matches = scan_redaction_preview_matches(
+            raw.as_slice(),
+            self.redaction_state.redact_tc,
+            self.redaction_state.redact_iban,
+            self.redaction_state.redact_email,
+            self.redaction_state.redact_phone,
+            &patterns,
+        )?;
+        let count = matches.len();
+        self.redaction_state.preview_matches = matches;
+        self.redaction_state.preview_scanned_rev = Some(self.ws.revision);
+        self.redaction_state.error = None;
+        self.status_msg = Some((
+            if count == 0 {
+                "Canlı karartma taraması tamamlandı: hassas veri eşleşmesi bulunamadı.".to_string()
+            } else {
+                format!(
+                    "Canlı karartma önizlemesi: {} hassas eşleşme bulundu. Sayfada sarı vurgularla inceleyip onaylayabilirsiniz.",
+                    count
+                )
+            },
+            false,
+        ));
+        Ok(count)
+    }
+
     pub fn apply_true_redaction_in_memory(&mut self) -> Result<RedactionReport, String> {
         let raw = self
             .ws
@@ -1728,33 +2154,70 @@ impl AnvilPressApp {
             .as_ref()
             .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
         let patterns = self.redaction_state.parsed_patterns();
-        if self.redaction_state.rects.is_empty()
-            && patterns.is_empty()
-            && !self.redaction_state.redact_tc
-            && !self.redaction_state.redact_iban
-        {
+        let any_auto = !patterns.is_empty()
+            || self.redaction_state.redact_tc
+            || self.redaction_state.redact_iban
+            || self.redaction_state.redact_email
+            || self.redaction_state.redact_phone;
+        if self.redaction_state.rects.is_empty() && !any_auto {
             return Err(
-                "En az bir karartma alanı, hassas kelime veya TC/IBAN seçeneği belirleyin."
+                "En az bir karartma alanı, hassas kelime veya otomatik tarama seçeneği belirleyin."
                     .to_string(),
             );
         }
-        let (out, report) = apply_true_redaction_to_slice_ex(
+
+        let preview_matches = if self.redaction_state.preview_scanned_rev == Some(self.ws.revision)
+        {
+            self.redaction_state.preview_matches.clone()
+        } else if any_auto {
+            scan_redaction_preview_matches(
+                raw.as_slice(),
+                self.redaction_state.redact_tc,
+                self.redaction_state.redact_iban,
+                self.redaction_state.redact_email,
+                self.redaction_state.redact_phone,
+                &patterns,
+            )?
+        } else {
+            Vec::new()
+        };
+
+        let approved_auto = preview_matches.iter().filter(|m| m.approved).count();
+        if self.redaction_state.rects.is_empty()
+            && approved_auto == 0
+            && !self.redaction_state.scrub_metadata
+        {
+            return Err("Karartmak için onaylı en az bir eşleşme veya manuel alan seçin.".to_string());
+        }
+
+        let src_name = self
+            .ws
+            .source_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("AnvilPress_Belge.pdf")
+            .to_string();
+
+        let (out, report, audit) = apply_true_redaction_selected_matches(
             raw.as_slice(),
             &self.redaction_state.rects,
-            &patterns,
-            self.redaction_state.redact_tc,
-            self.redaction_state.redact_iban,
+            &preview_matches,
             self.redaction_state.scrub_metadata,
+            &src_name,
         )?;
         self.ws.selected_page = self.current_page;
         self.ws.commit_edited_bytes(out)?;
         self.redaction_state.rects.clear();
+        self.redaction_state.preview_matches.clear();
+        self.redaction_state.preview_scanned_rev = None;
         self.redaction_state.last_report = Some(report.clone());
+        self.redaction_state.last_audit_report = Some(audit);
         self.tool_mode = ToolMode::Browse;
         self.invalidate_textures();
         self.status_msg = Some((
             format!(
-                "Kalıcı karartma uygulandı: {} sayfa, {} metin bloğu silindi, {} karartma kutusu çizildi.",
+                "Kalıcı karartma uygulandı: {} sayfa, {} metin bloğu silindi, {} karartma kutusu çizildi. KVKK raporu dışa aktarıma hazır.",
                 report.pages_modified, report.text_ops_removed, report.rects_drawn
             ),
             false,
@@ -2273,6 +2736,23 @@ impl AnvilPressApp {
         let _ = self.worker_tx.send(WorkerReq::OpenFile {
             gen_id: self.io_generation,
             path,
+            password: None,
+        });
+    }
+
+    pub fn request_open_pdf_with_password_async(&mut self, path: PathBuf, password: String) {
+        self.io_generation = self.io_generation.wrapping_add(1);
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("PDF")
+            .to_string();
+        self.busy_label = Some(format!("Parola doğrulanıyor: {}...", name));
+        self.password_prompt.error = None;
+        let _ = self.worker_tx.send(WorkerReq::OpenFile {
+            gen_id: self.io_generation,
+            path,
+            password: Some(password),
         });
     }
 
@@ -2473,9 +2953,27 @@ impl AnvilPressApp {
                             let count = sizes.len();
                             self.ws.set_loaded_document(arc, sizes, Some(path.clone()));
                             self.last_extracted_pdf = None;
+                            self.command_modal = None;
+                            self.modal_error = None;
+                            self.viewing_note = None;
+                            self.print_state.open = false;
+                            self.print_state.custom_range.clear();
+                            self.print_state.status_msg = None;
+                            self.form_fill_state.open = false;
+                            self.form_fill_state.fields.clear();
+                            self.bookmarks_state.open = false;
+                            self.bookmarks_state.items.clear();
                             self.search_hits.clear();
                             self.search_total_occurrences = 0;
                             self.search_matching_lines = 0;
+                            self.search_idx = 0;
+                            self.search_pending_since = None;
+                            self.search_busy = false;
+                            self.password_prompt.close_and_clear();
+                            self.security_modal.close_and_clear();
+                            self.grid_selected_pages.clear();
+                            self.grid_anchor_page = None;
+                            self.redaction_state.last_audit_report = None;
                             self.jump_to_page(0);
                             self.clear_pending_overlays();
                             self.clear_pending_redaction_state();
@@ -2493,6 +2991,60 @@ impl AnvilPressApp {
                         Err(e) => {
                             self.status_msg = Some((e, true));
                         }
+                    }
+                }
+                WorkerResp::PasswordRequired {
+                    gen_id,
+                    path,
+                    wrong_password,
+                } => {
+                    if gen_id != self.io_generation {
+                        continue;
+                    }
+                    self.busy_label = None;
+                    self.password_prompt.open = true;
+                    self.password_prompt.path = Some(path);
+                    self.password_prompt.error = if wrong_password {
+                        Some("Girilen parola yanlış. Lütfen tekrar deneyin.".to_string())
+                    } else {
+                        None
+                    };
+                }
+                WorkerResp::EncryptedSaved {
+                    target,
+                    alg_label,
+                    result,
+                } => {
+                    self.busy_label = None;
+                    match result {
+                        Ok(()) => {
+                            self.security_modal.close_and_clear();
+                            self.status_msg = Some((
+                                format!(
+                                    "Şifreli PDF kaydedildi ({}): {}",
+                                    alg_label,
+                                    target
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("PDF")
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            self.security_modal.error = Some(e.clone());
+                            self.status_msg = Some((e, true));
+                        }
+                    }
+                }
+                WorkerResp::PageTextSpansExtracted {
+                    rev,
+                    page_idx,
+                    spans,
+                } => {
+                    self.in_flight_text_spans.remove(&(rev, page_idx));
+                    if rev == self.ws.revision {
+                        self.page_text_spans_cache.insert((rev, page_idx), spans);
                     }
                 }
                 WorkerResp::Merged {
@@ -3148,6 +3700,8 @@ impl AnvilPressApp {
             || self.compare_state.open
             || self.form_fill_state.open
             || self.redaction_state.open
+            || self.password_prompt.open
+            || self.security_modal.open
             || self.bookmarks_state.open
             || self.feedback_state.open;
 
@@ -3196,6 +3750,8 @@ impl AnvilPressApp {
                 self.compare_state.close_and_release();
                 self.form_fill_state.open = false;
                 self.redaction_state.open = false;
+                self.password_prompt.close_and_clear();
+                self.security_modal.close_and_clear();
                 self.bookmarks_state.open = false;
                 self.feedback_state.open = false;
             }
@@ -3203,16 +3759,32 @@ impl AnvilPressApp {
         }
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.selected_image.is_some() {
+            if !self.text_sel_result.text.is_empty() || self.text_sel_drag_start.is_some() {
+                self.clear_text_selection();
+            } else if self.selected_image.is_some() {
                 self.selected_image = None;
             } else if self.tool_mode != ToolMode::Browse {
                 self.clear_pending_overlays();
             } else if self.search_open {
                 self.search_open = false;
                 self.search_hits.clear();
+                self.search_total_occurrences = 0;
+                self.search_matching_lines = 0;
+                self.search_idx = 0;
+                self.search_pending_since = None;
+                self.search_busy = false;
             } else if self.status_msg.is_some() {
                 self.status_msg = None;
             }
+        }
+
+        if !typing
+            && ctrl
+            && ctx.input(|i| i.key_pressed(Key::C))
+            && !self.text_sel_result.text.is_empty()
+        {
+            ctx.copy_text(self.text_sel_result.text.clone());
+            self.status_msg = Some(("Seçili metin panoya kopyalandı.".into(), false));
         }
 
         if ctrl && ctx.input(|i| i.key_pressed(Key::O)) {
@@ -3536,7 +4108,11 @@ impl AnvilPressApp {
                     ui.add_space(6.0);
                 }
                 if self.ws.is_open() {
-                    self.draw_pdf_canvas(ui, ctx, &pal);
+                    if self.view_layout == ViewLayout::GridOrganizer {
+                        self.draw_grid_organizer_canvas(ui, ctx, &pal);
+                    } else {
+                        self.draw_pdf_canvas(ui, ctx, &pal);
+                    }
                 } else {
                     self.draw_welcome_view(ui, ctx, &pal);
                 }
@@ -4000,7 +4576,7 @@ impl AnvilPressApp {
                                     .font(bold_font(10.8))
                                     .color(Color32::WHITE),
                             )
-                            .fill(pal.accent)
+                            .fill(pal.solid_accent_bg())
                             .corner_radius(CornerRadius::same(10));
                             let r = ui.add(btn);
                             if r.hovered() {
@@ -4122,12 +4698,14 @@ impl AnvilPressApp {
                         .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             ui.horizontal_centered(|ui| {
+                                let single = self.view_layout == ViewLayout::SingleContinuous;
                                 let spread = self.view_layout == ViewLayout::FacingPages;
+                                let grid = self.view_layout == ViewLayout::GridOrganizer;
                                 if pill_toggle_btn(
                                     ui,
                                     pal,
                                     "Tek",
-                                    !spread,
+                                    single,
                                     "Tek sütun sürekli sayfa görünümü",
                                 )
                                 .clicked()
@@ -4146,6 +4724,21 @@ impl AnvilPressApp {
                                 {
                                     self.view_layout = ViewLayout::FacingPages;
                                     self.lock_page_view(self.current_page);
+                                }
+                                if pill_toggle_btn(
+                                    ui,
+                                    pal,
+                                    "Izgara",
+                                    grid,
+                                    "Tam ekran Sayfa Izgarası: sürükle-bırak sıralama ve çoklu seçimle toplu düzenleme",
+                                )
+                                .clicked()
+                                {
+                                    self.view_layout = ViewLayout::GridOrganizer;
+                                    if self.grid_selected_pages.is_empty() {
+                                        self.grid_selected_pages.insert(self.current_page);
+                                        self.grid_anchor_page = Some(self.current_page);
+                                    }
                                 }
                                 paint_toolbar_vdiv(ui, pal.border);
                                 let tint_active = self.reading_tint != ReadingTint::Normal;
@@ -4833,6 +5426,15 @@ impl AnvilPressApp {
                     &'static str,
                 )] = &[
                     (
+                        "grid_organizer",
+                        "Sayfa Izgarası",
+                        Icon::Grid,
+                        "sayfa",
+                        true,
+                        false,
+                        "Tüm sayfaları tam ekran ızgarada görür; sürükle-bırak sıralama ve çoklu seçimle toplu döndürme/silme/çıkarma yapar.",
+                    ),
+                    (
                         "blank",
                         "Boş sayfa",
                         Icon::Plus,
@@ -5112,6 +5714,15 @@ impl AnvilPressApp {
                         "PDF'yi DOCX, TXT veya PNG/JPEG'e; görselleri de PDF'ye dönüştürür.",
                     ),
                     (
+                        "security",
+                        "Şifrele & İzinler",
+                        Icon::Lock,
+                        "belge",
+                        true,
+                        false,
+                        "PDF'yi AES-256/AES-128 parolayla korur; yazdırma, kopyalama ve düzenleme izinlerini yönetir.",
+                    ),
+                    (
                         "properties",
                         "Belge Özellikleri",
                         Icon::Info,
@@ -5269,6 +5880,8 @@ impl AnvilPressApp {
             | ("redact", ToolMode::Redact)
             | ("pen", ToolMode::FreehandDraw)
             | ("shape", ToolMode::DrawShape) => true,
+            ("grid_organizer", _) => self.view_layout == ViewLayout::GridOrganizer,
+            ("security", _) => self.security_modal.open,
             ("sign", ToolMode::PlaceImage) => self.pending_image_is_signature,
             ("image", ToolMode::PlaceImage) => !self.pending_image_is_signature,
             _ => false,
@@ -5278,6 +5891,21 @@ impl AnvilPressApp {
     fn execute_tool_action(&mut self, ctx: &egui::Context, id: &str) {
         self.modal_error = None;
         match id {
+            "grid_organizer" => {
+                if self.view_layout == ViewLayout::GridOrganizer {
+                    self.view_layout = ViewLayout::SingleContinuous;
+                    self.lock_page_view(self.current_page);
+                } else {
+                    self.view_layout = ViewLayout::GridOrganizer;
+                    if self.grid_selected_pages.is_empty() {
+                        self.grid_selected_pages.insert(self.current_page);
+                        self.grid_anchor_page = Some(self.current_page);
+                    }
+                }
+            }
+            "security" => {
+                self.open_security_modal();
+            }
             "blank" => {
                 self.ws.selected_page = self.current_page;
                 match self.ws.insert_blank_page(self.current_page) {
@@ -5641,7 +6269,7 @@ impl AnvilPressApp {
                                     .font(bold_font(11.0))
                                     .color(Color32::WHITE),
                             )
-                            .fill(pal.danger)
+                            .fill(pal.solid_danger_bg())
                             .corner_radius(CornerRadius::same(6))
                             .min_size(Vec2::new(88.0, 26.0));
                             let rm_r = ui
@@ -5730,10 +6358,20 @@ impl AnvilPressApp {
                             }
                             if do_reset {
                                 if let Some(ref mut s) = self.selected_image {
+                                    let (pw, ph) = self
+                                        .ws
+                                        .page_sizes
+                                        .get(s.page_idx)
+                                        .copied()
+                                        .unwrap_or((595.0, 842.0));
                                     s.edit_rect = s.info.norm_rect;
-                                    let ow = (s.info.norm_rect[2] - s.info.norm_rect[0]).abs().max(0.01);
-                                    let oh = (s.info.norm_rect[3] - s.info.norm_rect[1]).abs().max(0.01);
-                                    s.aspect_ratio = ow / oh;
+                                    let box_w_pt =
+                                        ((s.info.norm_rect[2] - s.info.norm_rect[0]).abs() * pw)
+                                            .max(1.0);
+                                    let box_h_pt =
+                                        ((s.info.norm_rect[3] - s.info.norm_rect[1]).abs() * ph)
+                                            .max(1.0);
+                                    s.aspect_ratio = (box_w_pt / box_h_pt).clamp(0.1, 10.0);
                                     s.rot_cw = 0;
                                     s.flip_h = false;
                                     s.flip_v = false;
@@ -6277,6 +6915,417 @@ impl AnvilPressApp {
             });
     }
 
+    /// Tam tuval Sayfa Düzenleyici Izgara Görünümü (Grid Organizer + Çoklu Seçim + Sürükle-Bırak Sıralama, v1.11.0).
+    fn draw_grid_organizer_canvas(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &PressPalette) {
+        let total = self.ws.page_count();
+        if total == 0 {
+            return;
+        }
+        let mut do_rotate_cw = false;
+        let mut do_rotate_ccw = false;
+        let mut do_delete = false;
+        let mut do_extract = false;
+        let mut do_insert_pdf = false;
+        let mut do_blank = false;
+        let mut do_select_all = false;
+        let mut do_clear_sel = false;
+        let mut exit_grid = false;
+
+        // Üst toplu işlem çubuğu (Obsidian Bento)
+        Frame::new()
+            .fill(pal.card_bg)
+            .stroke(Stroke::new(1.0_f32, pal.border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 7))
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let sel_count = if self.grid_selected_pages.is_empty() {
+                        0
+                    } else {
+                        self.grid_selected_pages.len()
+                    };
+                    paint_badge(
+                        ui,
+                        &format!("{} / {} sayfa seçili", sel_count, total),
+                        pal.active_pill_fill(),
+                        pal.accent_bright,
+                    );
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(ui, pal, "Tümünü Seç", 84.0).clicked() {
+                        do_select_all = true;
+                    }
+                    if sel_count > 0 && fluent_secondary_btn(ui, pal, "Temizle", 64.0).clicked() {
+                        do_clear_sel = true;
+                    }
+                    paint_toolbar_vdiv(ui, pal.border);
+                    let busy = self.busy_label.is_some();
+                    ui.add_enabled_ui(!busy, |ui| {
+                        if fluent_secondary_btn(ui, pal, "↻ 90°", 58.0)
+                            .on_hover_text("Seçili sayfaları saat yönünde 90° döndür")
+                            .clicked()
+                        {
+                            do_rotate_cw = true;
+                        }
+                        if fluent_secondary_btn(ui, pal, "↺ 90°", 58.0)
+                            .on_hover_text("Seçili sayfaları sola 90° döndür")
+                            .clicked()
+                        {
+                            do_rotate_ccw = true;
+                        }
+                        if fluent_secondary_btn(ui, pal, "Çıkar", 58.0)
+                            .on_hover_text("Seçili sayfaları yeni PDF olarak çıkar")
+                            .clicked()
+                        {
+                            do_extract = true;
+                        }
+                        if fluent_secondary_btn(ui, pal, "PDF Ekle", 68.0)
+                            .on_hover_text("Seçili sayfadan sonra başka bir PDF ekle")
+                            .clicked()
+                        {
+                            do_insert_pdf = true;
+                        }
+                        if fluent_secondary_btn(ui, pal, "Boş Sayfa", 74.0)
+                            .on_hover_text("Seçili sayfadan sonra boş sayfa ekle")
+                            .clicked()
+                        {
+                            do_blank = true;
+                        }
+                        let can_del = total > 1 && sel_count < total;
+                        ui.add_enabled_ui(can_del, |ui| {
+                            if fluent_primary_btn(ui, pal.solid_danger_bg(), "Sil", 48.0)
+                                .on_hover_text("Seçili sayfaları sil (Ctrl+Z ile geri alınabilir)")
+                                .clicked()
+                            {
+                                do_delete = true;
+                            }
+                        });
+                    });
+                    paint_toolbar_vdiv(ui, pal.border);
+                    ui.label(
+                        egui::RichText::new("Boyut:")
+                            .font(regular_font(10.5))
+                            .color(pal.text_muted),
+                    );
+                    ui.add(
+                        egui::Slider::new(&mut self.grid_thumb_scale, 0.7..=1.5)
+                            .show_value(false)
+                            .step_by(0.05),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if fluent_primary_btn(ui, pal.solid_accent_bg(), "Okuyucuya Dön", 108.0)
+                            .clicked()
+                        {
+                            exit_grid = true;
+                        }
+                    });
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    egui::RichText::new(
+                        "İpucu: Çoklu seçim için Ctrl+Tıkla veya Shift+Tıkla; sayfa sırasını değiştirmek için kartı sürükleyip başka bir sayfanın üzerine bırakın; açmak için çift tıklayın.",
+                    )
+                    .font(regular_font(10.0))
+                    .color(pal.text_muted),
+                );
+            });
+        ui.add_space(8.0);
+
+        let avail_w = ui.available_width().max(240.0);
+        let card_w = (152.0 * self.grid_thumb_scale).clamp(112.0, 230.0);
+        let card_h = (card_w * 1.38 + 30.0).round();
+        let gap = 12.0_f32;
+        let cols = (((avail_w + gap) / (card_w + gap)).floor() as usize).max(1);
+        let num_rows = total.div_ceil(cols);
+
+        let mut clicked_page: Option<(usize, bool, bool)> = None;
+        let mut dbl_clicked_page: Option<usize> = None;
+        let mut drop_target: Option<usize> = None;
+        let pointer_pos = ctx.input(|i| i.pointer.hover_pos());
+        let pointer_released = ctx.input(|i| i.pointer.any_released());
+        let ctrl_down = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let shift_down = ctx.input(|i| i.modifiers.shift);
+
+        egui::ScrollArea::vertical()
+            .id_salt("ap_grid_organizer_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                for row_idx in 0..num_rows {
+                    let first_in_row = row_idx * cols;
+                    let end_in_row = (first_in_row + cols).min(total);
+                    ui.horizontal(|ui| {
+                        let used_w = (end_in_row - first_in_row) as f32 * card_w
+                            + (end_in_row - first_in_row).saturating_sub(1) as f32 * gap;
+                        let pad_x = ((avail_w - used_w) * 0.5).max(4.0);
+                        ui.add_space(pad_x);
+
+                        for idx in first_in_row..end_in_row {
+                            if idx > first_in_row {
+                                ui.add_space(gap);
+                            }
+                            let (card_r, resp) = ui.allocate_exact_size(
+                                Vec2::new(card_w, card_h),
+                                Sense::click_and_drag(),
+                            );
+                            let visible = ui.is_rect_visible(card_r.expand2(Vec2::new(0.0, 220.0)));
+                            if !visible {
+                                continue;
+                            }
+
+                            let is_selected = self.grid_selected_pages.contains(&idx);
+                            let is_current = idx == self.current_page;
+                            let is_drag_src = self.grid_dragging_page == Some(idx);
+                            let is_drop_hover = self.grid_dragging_page.is_some()
+                                && self.grid_dragging_page != Some(idx)
+                                && pointer_pos.map(|p| card_r.contains(p)).unwrap_or(false);
+
+                            if is_drop_hover {
+                                drop_target = Some(idx);
+                            }
+                            if resp.drag_started() {
+                                self.grid_dragging_page = Some(idx);
+                            }
+                            if resp.hovered() {
+                                ctx.set_cursor_icon(if self.grid_dragging_page.is_some() {
+                                    egui::CursorIcon::Grabbing
+                                } else {
+                                    egui::CursorIcon::PointingHand
+                                });
+                            }
+                            if resp.double_clicked() {
+                                dbl_clicked_page = Some(idx);
+                            } else if resp.clicked() {
+                                clicked_page = Some((idx, ctrl_down, shift_down));
+                            }
+
+                            let card_bg = if is_selected {
+                                pal.active_pill_fill()
+                            } else if resp.hovered() {
+                                pal.btn_hover_bg
+                            } else {
+                                pal.card_bg
+                            };
+                            let border_col = if is_drop_hover {
+                                pal.warning
+                            } else if is_selected {
+                                pal.accent
+                            } else if is_current {
+                                pal.active_pill_stroke()
+                            } else {
+                                pal.border
+                            };
+                            let border_w = if is_drop_hover || is_selected {
+                                2.0_f32
+                            } else {
+                                1.0_f32
+                            };
+
+                            let painter = ui.painter();
+                            painter.rect_filled(card_r, CornerRadius::same(10), card_bg);
+                            painter.rect_stroke(
+                                card_r,
+                                CornerRadius::same(10),
+                                Stroke::new(border_w, border_col),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            // Küçük resim kutusu
+                            let thumb_area = Rect::from_min_max(
+                                Pos2::new(card_r.min.x + 8.0, card_r.min.y + 8.0),
+                                Pos2::new(card_r.max.x - 8.0, card_r.max.y - 28.0),
+                            );
+                            let (pw, ph) = self
+                                .ws
+                                .page_sizes
+                                .get(idx)
+                                .copied()
+                                .unwrap_or((595.0, 842.0));
+                            let aspect = (pw / ph.max(1.0)).clamp(0.35, 2.5);
+                            let mut tw = thumb_area.width();
+                            let mut th = tw / aspect;
+                            if th > thumb_area.height() {
+                                th = thumb_area.height();
+                                tw = th * aspect;
+                            }
+                            let img_r = Rect::from_center_size(thumb_area.center(), Vec2::new(tw, th));
+                            painter.rect_filled(img_r, CornerRadius::same(3), Color32::WHITE);
+                            if let Some(tex) = self.get_or_request_thumb_texture(idx) {
+                                let tint = if is_drag_src {
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 145)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                painter.image(
+                                    tex.id(),
+                                    img_r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    tint,
+                                );
+                            } else {
+                                painter.text(
+                                    img_r.center(),
+                                    Align2::CENTER_CENTER,
+                                    format!("{}", idx + 1),
+                                    bold_font(12.0),
+                                    Color32::from_rgb(100, 116, 139),
+                                );
+                            }
+                            painter.rect_stroke(
+                                img_r,
+                                CornerRadius::same(3),
+                                Stroke::new(1.0_f32, pal.border),
+                                egui::StrokeKind::Inside,
+                            );
+
+                            // Seçim rozeti (sağ üst)
+                            if is_selected {
+                                let ck_c = Pos2::new(card_r.max.x - 16.0, card_r.min.y + 16.0);
+                                painter.circle_filled(ck_c, 8.5, pal.solid_accent_bg());
+                                painter.text(
+                                    ck_c,
+                                    Align2::CENTER_CENTER,
+                                    "✓",
+                                    bold_font(10.0),
+                                    Color32::WHITE,
+                                );
+                            }
+
+                            // Bırakma hedefi göstergesi (sol kenarda parlak çubuk)
+                            if is_drop_hover {
+                                painter.rect_filled(
+                                    Rect::from_min_max(
+                                        Pos2::new(card_r.min.x - 4.0, card_r.min.y + 8.0),
+                                        Pos2::new(card_r.min.x, card_r.max.y - 8.0),
+                                    ),
+                                    CornerRadius::same(2),
+                                    pal.warning,
+                                );
+                            }
+
+                            // Alt sayfa numarası (clip_rect kesişimli)
+                            let lbl_clip = Rect::from_min_max(
+                                Pos2::new(card_r.min.x + 6.0, card_r.max.y - 24.0),
+                                Pos2::new(card_r.max.x - 6.0, card_r.max.y - 4.0),
+                            )
+                            .intersect(ui.clip_rect());
+                            if lbl_clip.is_positive() {
+                                painter.with_clip_rect(lbl_clip).text(
+                                    Pos2::new(card_r.center().x, card_r.max.y - 14.0),
+                                    Align2::CENTER_CENTER,
+                                    format!("Sayfa {}", idx + 1),
+                                    if is_selected || is_current {
+                                        bold_font(11.0)
+                                    } else {
+                                        regular_font(11.0)
+                                    },
+                                    if is_selected {
+                                        pal.accent_bright
+                                    } else {
+                                        pal.text_primary
+                                    },
+                                );
+                            }
+                        }
+                    });
+                    ui.add_space(gap);
+                }
+            });
+
+        // Sürükle-bırak bırakıldığında sırayı güncelle
+        if pointer_released {
+            if let Some(from_idx) = self.grid_dragging_page.take() {
+                if let Some(to_idx) = drop_target {
+                    if let Err(e) = self.grid_reorder_page(from_idx, to_idx) {
+                        self.status_msg = Some((e, true));
+                    }
+                }
+            }
+        }
+
+        if let Some(idx) = dbl_clicked_page {
+            self.view_layout = ViewLayout::SingleContinuous;
+            self.lock_page_view(idx);
+            return;
+        }
+        if let Some((idx, ctrl, shift)) = clicked_page {
+            self.grid_select_click(idx, ctrl, shift);
+        }
+
+        if do_select_all {
+            self.grid_selected_pages = (0..total).collect();
+            self.grid_anchor_page = Some(0);
+        }
+        if do_clear_sel {
+            self.grid_selected_pages.clear();
+            self.grid_anchor_page = None;
+        }
+        if do_rotate_cw {
+            if let Err(e) = self.grid_bulk_rotate(90) {
+                self.status_msg = Some((e, true));
+            }
+        }
+        if do_rotate_ccw {
+            if let Err(e) = self.grid_bulk_rotate(-90) {
+                self.status_msg = Some((e, true));
+            }
+        }
+        if do_delete {
+            if let Err(e) = self.grid_bulk_delete() {
+                self.status_msg = Some((e, true));
+            }
+        }
+        if do_extract {
+            let range = self.grid_selected_range_string();
+            self.command_modal = Some(CommandModal::Extract {
+                range,
+                preserve_order: true,
+                deduplicate: false,
+                copy_bookmarks: true,
+                last_saved_path: None,
+                last_saved_count: 0,
+            });
+        }
+        if do_insert_pdf {
+            let after_pg = self
+                .grid_selected_pages
+                .iter()
+                .next_back()
+                .copied()
+                .unwrap_or(self.current_page);
+            if let Some(files) = rfd::FileDialog::new()
+                .set_title("Araya Eklenecek PDF Seçin")
+                .add_filter("PDF", &["pdf"])
+                .pick_files()
+            {
+                self.request_merge_pdfs_async(files, Some(after_pg));
+            }
+        }
+        if do_blank {
+            let after_pg = self
+                .grid_selected_pages
+                .iter()
+                .next_back()
+                .copied()
+                .unwrap_or(self.current_page);
+            self.ws.selected_page = after_pg;
+            match self.ws.insert_blank_page(after_pg) {
+                Ok(new_idx) => {
+                    self.clear_pending_redaction_state();
+                    self.invalidate_textures();
+                    self.grid_selected_pages.clear();
+                    self.grid_selected_pages.insert(new_idx);
+                    self.current_page = new_idx;
+                    self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
+                }
+                Err(e) => self.status_msg = Some((e, true)),
+            }
+        }
+        if exit_grid {
+            self.view_layout = ViewLayout::SingleContinuous;
+            self.lock_page_view(self.current_page);
+        }
+    }
+
     fn draw_pdf_canvas(&mut self, ui: &mut Ui, ctx: &egui::Context, pal: &PressPalette) {
         let total = self.ws.page_count();
         if total == 0 {
@@ -6355,7 +7404,7 @@ impl AnvilPressApp {
                         .sum::<f32>()
                         + if row.len() > 1 { gap } else { 0.0 };
                     let pad_x = (((avail.x - row_w) * 0.5).max(8.0) * ppp).round() / ppp;
-                    let sense = if self.tool_mode == ToolMode::Browse {
+                    let sense = if self.tool_mode == ToolMode::Browse && space_pan {
                         Sense::click()
                     } else {
                         Sense::click_and_drag()
@@ -6535,6 +7584,52 @@ impl AnvilPressApp {
                                 }
                             }
 
+                            // Canlı KVKK Karartma Önizleme kutuları (sarı/kehribar — v1.11.0)
+                            if !self.redaction_state.preview_matches.is_empty() {
+                                let clip_r = ui.clip_rect().intersect(page_r);
+                                if clip_r.is_positive() {
+                                    let rp = ui.painter().with_clip_rect(clip_r);
+                                    for pm in &self.redaction_state.preview_matches {
+                                        if pm.page_index != idx {
+                                            continue;
+                                        }
+                                        let pr = Rect::from_min_max(
+                                            Pos2::new(
+                                                page_r.min.x + pm.norm_rect[0] * page_r.width(),
+                                                page_r.min.y + pm.norm_rect[1] * page_r.height(),
+                                            ),
+                                            Pos2::new(
+                                                page_r.min.x + pm.norm_rect[2] * page_r.width(),
+                                                page_r.min.y + pm.norm_rect[3] * page_r.height(),
+                                            ),
+                                        );
+                                        if pm.approved {
+                                            rp.rect_filled(
+                                                pr,
+                                                CornerRadius::same(2),
+                                                Color32::from_rgba_unmultiplied(250, 204, 21, 130),
+                                            );
+                                            rp.rect_stroke(
+                                                pr,
+                                                CornerRadius::same(2),
+                                                Stroke::new(1.5_f32, Color32::from_rgb(217, 119, 6)),
+                                                egui::StrokeKind::Outside,
+                                            );
+                                        } else {
+                                            rp.rect_stroke(
+                                                pr,
+                                                CornerRadius::same(2),
+                                                Stroke::new(
+                                                    1.0_f32,
+                                                    Color32::from_rgba_unmultiplied(148, 163, 184, 175),
+                                                ),
+                                                egui::StrokeKind::Outside,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+
                             // İşaretlenmiş bekleyen kalıcı karartma kutuları önizlemesi
                             for (ri, rbox) in self.redaction_state.rects.iter().enumerate() {
                                 if rbox.page_index == idx {
@@ -6571,16 +7666,283 @@ impl AnvilPressApp {
                                 }
                             }
 
-                            // Tuval sağ tık bağlam menüsü + çift sayfa aktif seçim (Gezinme modunda)
+                            // Tuval sağ tık bağlam menüsü + etkileşimli metin seçimi + çift sayfa aktif seçim (Gezinme modunda)
                             if self.tool_mode == ToolMode::Browse {
+                                self.ensure_page_text_spans(idx);
+                                let rev = self.ws.revision;
+                                let norm_of_browse = |pos: Pos2| -> [f32; 2] {
+                                    [
+                                        ((pos.x - page_r.min.x) / page_r.width()).clamp(0.0, 1.0),
+                                        ((pos.y - page_r.min.y) / page_r.height()).clamp(0.0, 1.0),
+                                    ]
+                                };
+
                                 if page_resp.hovered() {
                                     if space_pan {
                                         ctx.set_cursor_icon(egui::CursorIcon::Grab);
-                                    } else if spread_mode && idx != self.current_page {
-                                        ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                    } else {
+                                        let over_text = page_resp
+                                            .hover_pos()
+                                            .and_then(|hp| {
+                                                let n = norm_of_browse(hp);
+                                                self.page_text_spans_cache.get(&(rev, idx)).map(|spans| {
+                                                    spans.iter().any(|sp| {
+                                                        n[0] >= sp.norm_rect[0] - 0.004
+                                                            && n[0] <= sp.norm_rect[2] + 0.004
+                                                            && n[1] >= sp.norm_rect[1] - 0.004
+                                                            && n[1] <= sp.norm_rect[3] + 0.004
+                                                    })
+                                                })
+                                            })
+                                            .unwrap_or(false);
+                                        if over_text {
+                                            ctx.set_cursor_icon(egui::CursorIcon::Text);
+                                        } else if spread_mode && idx != self.current_page {
+                                            ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
                                     }
                                 }
+
+                                if !space_pan {
+                                    if page_resp.drag_started() {
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            let n = norm_of_browse(p);
+                                            self.text_sel_page = Some(idx);
+                                            self.text_sel_drag_start = Some(n);
+                                            self.text_sel_drag_cur = Some(n);
+                                            self.text_sel_result = SelectedTextResult::default();
+                                            self.current_page = idx;
+                                            self.ws.selected_page = idx;
+                                        }
+                                    }
+                                    if page_resp.dragged() && self.text_sel_page == Some(idx) {
+                                        if let Some(p) = page_resp.interact_pointer_pos() {
+                                            let cur = norm_of_browse(p);
+                                            self.text_sel_drag_cur = Some(cur);
+                                            if let Some(start) = self.text_sel_drag_start {
+                                                if let Some(spans) =
+                                                    self.page_text_spans_cache.get(&(rev, idx))
+                                                {
+                                                    self.text_sel_result = select_text_in_norm_rect(
+                                                        spans,
+                                                        [start[0], start[1], cur[0], cur[1]],
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if page_resp.drag_stopped() && self.text_sel_page == Some(idx) {
+                                        if let (Some(start), Some(cur)) =
+                                            (self.text_sel_drag_start, self.text_sel_drag_cur)
+                                        {
+                                            if let Some(spans) =
+                                                self.page_text_spans_cache.get(&(rev, idx))
+                                            {
+                                                self.text_sel_result = select_text_in_norm_rect(
+                                                    spans,
+                                                    [start[0], start[1], cur[0], cur[1]],
+                                                );
+                                            }
+                                        }
+                                        self.text_sel_drag_start = None;
+                                        self.text_sel_drag_cur = None;
+                                        if self.text_sel_result.text.is_empty() {
+                                            self.text_sel_page = None;
+                                        }
+                                    }
+                                }
+
+                                // Aktif metin seçimi vurguları + kayan Obsidian Bento Mini Eylem Kapsülü (v1.11.0)
+                                if self.text_sel_page == Some(idx) {
+                                    let clip_r = ui.clip_rect().intersect(page_r);
+                                    if clip_r.is_positive() {
+                                        let sp = ui.painter().with_clip_rect(clip_r);
+                                        if !self.text_sel_result.highlight_rects.is_empty() {
+                                            for hr in &self.text_sel_result.highlight_rects {
+                                                let r = Rect::from_min_max(
+                                                    Pos2::new(
+                                                        page_r.min.x + hr[0] * page_r.width(),
+                                                        page_r.min.y + hr[1] * page_r.height(),
+                                                    ),
+                                                    Pos2::new(
+                                                        page_r.min.x + hr[2] * page_r.width(),
+                                                        page_r.min.y + hr[3] * page_r.height(),
+                                                    ),
+                                                );
+                                                sp.rect_filled(
+                                                    r,
+                                                    CornerRadius::same(2),
+                                                    Color32::from_rgba_unmultiplied(139, 92, 246, 92),
+                                                );
+                                            }
+                                        } else if let (Some(a), Some(b)) =
+                                            (self.text_sel_drag_start, self.text_sel_drag_cur)
+                                        {
+                                            let r = Rect::from_min_max(
+                                                Pos2::new(
+                                                    page_r.min.x + a[0].min(b[0]) * page_r.width(),
+                                                    page_r.min.y + a[1].min(b[1]) * page_r.height(),
+                                                ),
+                                                Pos2::new(
+                                                    page_r.min.x + a[0].max(b[0]) * page_r.width(),
+                                                    page_r.min.y + a[1].max(b[1]) * page_r.height(),
+                                                ),
+                                            );
+                                            sp.rect_filled(
+                                                r,
+                                                CornerRadius::same(2),
+                                                Color32::from_rgba_unmultiplied(139, 92, 246, 44),
+                                            );
+                                            sp.rect_stroke(
+                                                r,
+                                                CornerRadius::same(2),
+                                                Stroke::new(1.0_f32, pal.accent),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                    }
+
+                                    // Sürükleme bittiğinde ve metin seçiliyse Mini Eylem Kapsülünü göster
+                                    if self.text_sel_drag_start.is_none()
+                                        && !self.text_sel_result.text.is_empty()
+                                        && !self.text_sel_result.highlight_rects.is_empty()
+                                    {
+                                        let first_hr = self.text_sel_result.highlight_rects[0];
+                                        let anchor_x = (page_r.min.x
+                                            + ((first_hr[0] + first_hr[2]) * 0.5) * page_r.width()
+                                            - 138.0)
+                                            .clamp(
+                                                viewport_clip.min.x + 8.0,
+                                                (viewport_clip.max.x - 290.0)
+                                                    .max(viewport_clip.min.x + 8.0),
+                                            );
+                                        let anchor_y = (page_r.min.y + first_hr[1] * page_r.height()
+                                            - 40.0)
+                                            .clamp(
+                                                viewport_clip.min.y + 8.0,
+                                                (viewport_clip.max.y - 42.0)
+                                                    .max(viewport_clip.min.y + 8.0),
+                                            );
+                                        let mut pill_copy = false;
+                                        let mut pill_hl = false;
+                                        let mut pill_redact = false;
+                                        let mut pill_dismiss = false;
+
+                                        egui::Area::new(Id::new(("ap_text_sel_pill", idx)))
+                                            .order(egui::Order::Foreground)
+                                            .fixed_pos(Pos2::new(anchor_x, anchor_y))
+                                            .show(ctx, |ui| {
+                                                Frame::new()
+                                                    .fill(pal.card_bg)
+                                                    .stroke(Stroke::new(1.2_f32, pal.accent))
+                                                    .corner_radius(CornerRadius::same(14))
+                                                    .inner_margin(Margin::symmetric(8, 4))
+                                                    .show(ui, |ui| {
+                                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                                        ui.horizontal(|ui| {
+                                                            if pill_toggle_btn(
+                                                                ui,
+                                                                pal,
+                                                                "Kopyala",
+                                                                true,
+                                                                "Seçili metni panoya kopyala (Ctrl+C)",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                pill_copy = true;
+                                                            }
+                                                            if pill_toggle_btn(
+                                                                ui,
+                                                                pal,
+                                                                "Vurgula",
+                                                                false,
+                                                                "Seçili metni PDF üzerinde fosforlu vurgula",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                pill_hl = true;
+                                                            }
+                                                            if pill_toggle_btn(
+                                                                ui,
+                                                                pal,
+                                                                "Kalıcı Karart",
+                                                                false,
+                                                                "Seçili metni kalıcı karartma listesine ekle",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                pill_redact = true;
+                                                            }
+                                                            let x_btn = ui.small_button("×");
+                                                            if x_btn.hovered() {
+                                                                ctx.set_cursor_icon(
+                                                                    egui::CursorIcon::PointingHand,
+                                                                );
+                                                            }
+                                                            if x_btn.clicked() {
+                                                                pill_dismiss = true;
+                                                            }
+                                                        });
+                                                    });
+                                            });
+
+                                        if pill_copy {
+                                            ctx.copy_text(self.text_sel_result.text.clone());
+                                            self.status_msg = Some((
+                                                "Seçili metin panoya kopyalandı.".into(),
+                                                false,
+                                            ));
+                                        } else if pill_hl {
+                                            let rects =
+                                                self.text_sel_result.highlight_rects.clone();
+                                            let mut ok_any = false;
+                                            let mut err_last = None;
+                                            for r in rects {
+                                                match self.ws.add_highlight(
+                                                    idx,
+                                                    r,
+                                                    self.highlight_color,
+                                                ) {
+                                                    Ok(()) => ok_any = true,
+                                                    Err(e) => err_last = Some(e),
+                                                }
+                                            }
+                                            self.clear_text_selection();
+                                            if ok_any {
+                                                self.invalidate_textures();
+                                                self.status_msg = Some((
+                                                    "Seçili metin vurgulandı.".into(),
+                                                    false,
+                                                ));
+                                            } else if let Some(e) = err_last {
+                                                self.status_msg = Some((e, true));
+                                            }
+                                        } else if pill_redact {
+                                            let rects =
+                                                self.text_sel_result.highlight_rects.clone();
+                                            for r in rects {
+                                                self.redaction_state.rects.push(RedactionRect {
+                                                    page_index: idx,
+                                                    norm_rect: r,
+                                                });
+                                            }
+                                            self.clear_text_selection();
+                                            self.redaction_state.open = true;
+                                            self.status_msg = Some((
+                                                "Seçili metin kalıcı karartma listesine eklendi."
+                                                    .into(),
+                                                false,
+                                            ));
+                                        } else if pill_dismiss {
+                                            self.clear_text_selection();
+                                        }
+                                    }
+                                }
+
                                 if page_resp.clicked() || page_resp.secondary_clicked() {
+                                    if page_resp.clicked() && self.text_sel_drag_start.is_none() {
+                                        self.clear_text_selection();
+                                    }
                                     self.current_page = idx;
                                     self.ws.selected_page = idx;
                                     self.page_jump_buf = (idx + 1).to_string();
@@ -6644,26 +8006,32 @@ impl AnvilPressApp {
                                 match ctx_act {
                                     Some("rot90") => {
                                         self.ws.selected_page = idx;
-                                        if self.ws.rotate_pages(&[idx], 90).is_ok() {
-                                            self.clear_pending_redaction_state();
-                                            self.invalidate_textures();
-                                            self.lock_page_view(idx);
-                                            self.status_msg = Some((
-                                                format!("Sayfa {} 90° döndürüldü.", idx + 1),
-                                                false,
-                                            ));
+                                        match self.ws.rotate_pages(&[idx], 90) {
+                                            Ok(()) => {
+                                                self.clear_pending_redaction_state();
+                                                self.invalidate_textures();
+                                                self.lock_page_view(idx);
+                                                self.status_msg = Some((
+                                                    format!("Sayfa {} 90° döndürüldü.", idx + 1),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => self.status_msg = Some((e, true)),
                                         }
                                     }
                                     Some("dup") => {
                                         self.ws.selected_page = idx;
-                                        if let Ok(new_idx) = self.ws.duplicate_page(idx) {
-                                            self.clear_pending_redaction_state();
-                                            self.invalidate_textures();
-                                            self.lock_page_view(new_idx);
-                                            self.status_msg = Some((
-                                                format!("{}. sayfa çoğaltıldı.", idx + 1),
-                                                false,
-                                            ));
+                                        match self.ws.duplicate_page(idx) {
+                                            Ok(new_idx) => {
+                                                self.clear_pending_redaction_state();
+                                                self.invalidate_textures();
+                                                self.lock_page_view(new_idx);
+                                                self.status_msg = Some((
+                                                    format!("{}. sayfa çoğaltıldı.", idx + 1),
+                                                    false,
+                                                ));
+                                            }
+                                            Err(e) => self.status_msg = Some((e, true)),
                                         }
                                     }
                                     Some("edit_image") => {
@@ -6843,11 +8211,21 @@ impl AnvilPressApp {
                                                     }
                                                     ShapeKind::Ellipse => {
                                                         let r = Rect::from_two_pos(p0, p1);
-                                                        ui.painter().circle_stroke(
-                                                            r.center(),
-                                                            r.width().min(r.height()) * 0.5,
-                                                            st,
-                                                        );
+                                                        let c = r.center();
+                                                        let rx = (r.width() * 0.5).max(1.0);
+                                                        let ry = (r.height() * 0.5).max(1.0);
+                                                        let pts: Vec<Pos2> = (0..32)
+                                                            .map(|k| {
+                                                                let a = (k as f32 / 32.0)
+                                                                    * std::f32::consts::TAU;
+                                                                Pos2::new(
+                                                                    c.x + a.cos() * rx,
+                                                                    c.y + a.sin() * ry,
+                                                                )
+                                                            })
+                                                            .collect();
+                                                        ui.painter()
+                                                            .add(egui::Shape::closed_line(pts, st));
                                                     }
                                                     ShapeKind::Line | ShapeKind::Arrow => {
                                                         ui.painter().line_segment([p0, p1], st);

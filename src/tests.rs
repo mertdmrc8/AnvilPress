@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.10.1");
+    assert_eq!(sys.app_version, "1.11.0");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.10.1"));
+    assert!(md_with_sys.contains("AnvilPress v1.11.0"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -4292,7 +4292,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
     use crate::icons::{paint_icon, Icon};
     use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.0");
 
     // 1) Obsidian Bento (Dark) kesin renk belirteçleri
     let dark = PressPalette::for_mode(ThemeMode::Dark);
@@ -4333,6 +4333,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
         Icon::Trash, Icon::Duplicate, Icon::Pen, Icon::Shape, Icon::Stamp,
         Icon::Watermark, Icon::PageNumber, Icon::Info, Icon::CopyText, Icon::Compare,
         Icon::FormFill, Icon::Bookmark, Icon::Feedback, Icon::ExtractImages,
+        Icon::Lock, Icon::Grid,
     ];
     let ctx = egui::Context::default();
     let _ = ctx.run(
@@ -4370,5 +4371,788 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
         };
         let out = wctx.run(raw, |c| wheel.render_frame(c));
         let _ = wctx.tessellate(out.shapes, out.pixels_per_point);
+    }
+}
+
+/// 8. Tur derin hata ayıklama regresyon testleri:
+/// 1) Tüm 5 temada beyaz-metinli katı düğme ve seçim kontrastı (WCAG AA >= 4.5:1)
+/// 2) Quick Convert Wheel penceresinde Win32 OLE drag-drop çökme koruması (`with_drag_and_drop(false)`)
+/// 3) Türkçe RTF (`\uN` + CP1254 `\'xx` + `\fonttbl`/`\colortbl`/`\*` başlık sızıntısı önleme)
+/// 4) XLSX `xml_attr` kelime sınırı (`format="1"` / `order="9"` yanlış eşleşmesi) ve `<v/>` güvenliği
+/// 5) Metin katmanı, filigran, üst/alt bilgi, Bates/sayfa no ve imza tarih damgasında tam Türkçe (`ĞğİıŞş`) korunumu
+/// 6) `uppercase_turkish` ve `render_stamp_png("Gizli")` noktalı `İ` korunumu
+/// 7) 90° döndürülmüş sayfada `redact_area` sonrası hayatta kalan not koordinatlarının korunumu
+/// 8) `Escape` ile arama çubuğu kapatıldığında bekleyen gecikmeli arama zamanlayıcısının temizlenmesi
+#[test]
+fn test_round8_adversarial_audit_fixes_regression() {
+    use crate::converter::{parse_rtf_to_text_turkish, parse_xlsx_sheet_xml};
+    use crate::pdf_engine::{
+        apply_page_or_bates_numbering_to_slice, apply_watermark_and_headers_to_slice,
+        embed_signature_or_stamp_in_slice, extract_all_pages_text_from_slice, render_stamp_png,
+        uppercase_turkish, PageNumberConfig, PdfFontChoice, RenderEngine, StampPlacement,
+        WatermarkHeaderConfig,
+    };
+    use crate::quick_wheel::build_quick_wheel_viewport;
+    use crate::theme::{apply_press_theme, wcag_white_text_bg};
+    use std::sync::Arc;
+
+    // 1) WCAG AA >= 4.5:1 kontrast — tüm 5 temada katı vurgu/tehlike düğmeleri + egui selection bg
+    for &mode in ThemeMode::ALL {
+        let pal = PressPalette::for_mode(mode);
+        let c_accent = contrast(Color32::WHITE, pal.solid_accent_bg());
+        let c_danger = contrast(Color32::WHITE, pal.solid_danger_bg());
+        let c_auto_accent = contrast(Color32::WHITE, wcag_white_text_bg(pal.accent));
+        let c_auto_danger = contrast(Color32::WHITE, wcag_white_text_bg(pal.danger));
+        assert!(
+            c_accent >= 4.5 && c_danger >= 4.5 && c_auto_accent >= 4.5 && c_auto_danger >= 4.5,
+            "{:?} katı düğme kontrastı WCAG AA (>=4.5) altında: accent={:.2}, danger={:.2}, auto_a={:.2}, auto_d={:.2}",
+            mode,
+            c_accent,
+            c_danger,
+            c_auto_accent,
+            c_auto_danger
+        );
+        let ctx = egui::Context::default();
+        apply_press_theme(&ctx, mode);
+        let sel_bg = ctx.style().visuals.selection.bg_fill;
+        let c_sel = contrast(Color32::WHITE, sel_bg);
+        assert!(
+            c_sel >= 4.5,
+            "{:?} selection.bg_fill beyaz metin kontrastı WCAG AA (>=4.5) altında: {:.2}",
+            mode,
+            c_sel
+        );
+    }
+
+    // 2) Quick Convert Wheel drag-and-drop FFI çökme koruması
+    let wheel_vp = build_quick_wheel_viewport(Some([120.0, 140.0]));
+    assert_eq!(
+        wheel_vp.drag_and_drop,
+        Some(false),
+        "Quick Convert Wheel viewport'u winit OLE çökmesine karşı with_drag_and_drop(false) ayarlamalı!"
+    );
+
+    // 3) Türkçe RTF: \uN Unicode + CP1254 \'xx + başlık/destinasyon grupları sızmamalı
+    let rtf_sample = concat!(
+        r"{\rtf1\ansi\ansicpg1254\uc1",
+        r"{\fonttbl{\f0\fnil Calibri;}{\f1\fnil Arial;}}",
+        r"{\colortbl;\red0\green0\blue0;\red255\green0\blue0;}",
+        r"{\*\generator AnvilTest 1.0;}",
+        r"\pard \u304?stanbul \u199?a\u287?r\u305? \u350?eker\par ",
+        r"CP1254: \'d0\'dd\'de\'f0\'fd\'fe}"
+    );
+    let rtf_txt = parse_rtf_to_text_turkish(rtf_sample);
+    assert!(
+        !rtf_txt.contains("Calibri") && !rtf_txt.contains("Arial") && !rtf_txt.contains("AnvilTest"),
+        "RTF fonttbl/generator meta grupları çıktıya sızmamalı: {}",
+        rtf_txt
+    );
+    assert!(
+        rtf_txt.contains("İstanbul Çağrı Şeker"),
+        "RTF \\uN Türkçe karakterleri '?' olmadan doğru çözülmeli: {}",
+        rtf_txt
+    );
+    assert!(
+        rtf_txt.contains("CP1254: ĞİŞğış"),
+        "RTF CP1254 \\'xx Türkçe baytları doğru çözülmeli: {}",
+        rtf_txt
+    );
+
+    // 4) XLSX xml_attr kelime sınırı + <v/> güvenliği
+    let tricky_sheet = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <worksheet><sheetData>
+            <row r="1">
+                <c format="1" r="A1" customFormat="9" t="s"><v>0</v></c>
+                <c order="5" r="B1" t="inlineStr"><is><t>İstanbul Şubesi</t></is></c>
+                <c r="C1"><val>YANLIS</val><v/></c>
+                <c r="D1"><v>42</v></c>
+            </row>
+        </sheetData></worksheet>"#;
+    let shared = vec!["Paylaşılan Değer".to_string()];
+    let parsed_rows = parse_xlsx_sheet_xml(tricky_sheet, &shared).unwrap();
+    assert_eq!(parsed_rows.len(), 1);
+    assert_eq!(parsed_rows[0][0], "Paylaşılan Değer");
+    assert_eq!(parsed_rows[0][1], "İstanbul Şubesi");
+    assert_eq!(parsed_rows[0][2], "");
+    assert_eq!(parsed_rows[0][3], "42");
+
+    // 5) PDF metin katmanı, Bates, filigran/üstbilgi ve imza tarih damgasında tam Türkçe (ĞğİıŞş) korunumu
+    let mut ws = PdfWorkspace::default();
+    let base_pdf = create_sample_pdf(&["Temel Sayfa"]).unwrap();
+    ws.open_bytes(base_pdf, None).unwrap();
+    ws.add_text_overlay_with_font(
+        0,
+        [0.08, 0.20, 0.85, 0.30],
+        "Çağrı Şen — İstanbul Işık",
+        12.0,
+        PdfFontChoice::TimesBold,
+        [0.0, 0.0, 0.0],
+        false,
+    )
+    .unwrap();
+    let after_overlay = ws.bytes.as_ref().unwrap().as_slice().to_vec();
+    let overlay_txt = extract_all_pages_text_from_slice(&after_overlay, 1).unwrap();
+    assert!(
+        overlay_txt[0].contains("Çağrı")
+            && overlay_txt[0].contains("Şen")
+            && overlay_txt[0].contains("İstanbul")
+            && overlay_txt[0].contains("Işık"),
+        "Metin katmanı Türkçe karakterleri (ĞğİıŞş) bozmadan korumalı: {:?}",
+        overlay_txt[0]
+    );
+
+    let mut bates_cfg = PageNumberConfig::default();
+    bates_cfg.prefix = "Şube-İhale-".to_string();
+    bates_cfg.zero_pad = 3;
+    bates_cfg.include_total = false;
+    let (after_bates, _) = apply_page_or_bates_numbering_to_slice(&after_overlay, &bates_cfg).unwrap();
+    let bates_txt = extract_all_pages_text_from_slice(&after_bates, 1).unwrap();
+    assert!(
+        bates_txt[0].contains("Şube-İhale-001"),
+        "Bates numarası Türkçe harfleri korumalı: {:?}",
+        bates_txt[0]
+    );
+
+    let mut wm_cfg = WatermarkHeaderConfig::default();
+    wm_cfg.watermark_text = "GİZLİ ŞİRKET".to_string();
+    wm_cfg.header_center = "Çevre İl Müdürlüğü".to_string();
+    let (after_wm, _) = apply_watermark_and_headers_to_slice(&after_bates, &wm_cfg).unwrap();
+    let wm_txt = extract_all_pages_text_from_slice(&after_wm, 1).unwrap();
+    assert!(
+        wm_txt[0].contains("GİZLİ ŞİRKET") && wm_txt[0].contains("Çevre İl Müdürlüğü"),
+        "Filigran ve üst bilgi Türkçe karakterleri korumalı: {:?}",
+        wm_txt[0]
+    );
+
+    let stamp_png = render_stamp_png("Gizli", [220, 38, 38], "25.12.2026").unwrap();
+    let stamp_png_upper = render_stamp_png("GİZLİ", [220, 38, 38], "25.12.2026").unwrap();
+    assert_eq!(uppercase_turkish("gizli incelendi onaylandı şube ğ"), "GİZLİ İNCELENDİ ONAYLANDI ŞUBE Ğ");
+    assert_eq!(
+        stamp_png, stamp_png_upper,
+        "render_stamp_png Türkçe küçük 'i' harfini noktalı 'İ' olarak büyütmeli!"
+    );
+
+    let after_stamp = embed_signature_or_stamp_in_slice(
+        &after_wm,
+        0,
+        &stamp_png,
+        StampPlacement::BottomRight,
+        0.24,
+        Some("İmzalandı: 25.12.2026 12:00"),
+    )
+    .unwrap();
+    let stamp_txt = extract_all_pages_text_from_slice(&after_stamp, 1).unwrap();
+    assert!(
+        stamp_txt[0].contains("İmzalandı: 25.12.2026 12:00"),
+        "İmza tarih damgası Türkçe 'İ/ı' harflerini korumalı: {:?}",
+        stamp_txt[0]
+    );
+    let mut eng = RenderEngine::default();
+    let (rw, rh, rgba) = eng
+        .render_rgba(1, Arc::new(after_stamp), 0, 720)
+        .expect("Türkçe karakterli PDF hayro ile paniksiz çizilmeli");
+    assert!(rw > 100 && rh > 100 && rgba.len() == rw * rh * 4);
+
+    // 6) 90° döndürülmüş sayfada redact_area sonrası hayatta kalan notun konumu korunmalı
+    let mut rot_ws = PdfWorkspace::default();
+    let rot_base = create_sample_pdf(&["Dondurulmus Sayfa"]).unwrap();
+    rot_ws.open_bytes(rot_base, None).unwrap();
+    rot_ws.rotate_pages(&[0], 90).unwrap();
+    rot_ws.add_sticky_note(0, [0.80, 0.80], "Sağ Alt Not").unwrap();
+    rot_ws.redact_area(0, [0.05, 0.05, 0.35, 0.25]).unwrap();
+    let notes_after = rot_ws.list_page_notes(0);
+    assert_eq!(notes_after.len(), 1, "Karartma dışındaki not korunmalı");
+    assert!(
+        (notes_after[0].norm_pos[0] - 0.80).abs() < 0.09
+            && (notes_after[0].norm_pos[1] - 0.80).abs() < 0.09,
+        "90° döndürülmüş sayfada redact_area sonrası not koordinatı kaymamalı: {:?}",
+        notes_after[0].norm_pos
+    );
+
+    // 7) Escape ile arama kapatıldığında bekleyen gecikmeli arama zamanlayıcısı ve sayaçlar sıfırlanmalı
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    let sample = create_sample_pdf(&["Arama Test Metni"]).unwrap();
+    app.ws.open_bytes(sample, None).unwrap();
+    app.search_open = true;
+    app.search_query = "Arama".to_string();
+    app.search_total_occurrences = 3;
+    app.search_matching_lines = 2;
+    app.search_idx = 1;
+    app.search_busy = true;
+    app.search_pending_since = Some(Instant::now());
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1280.0, 800.0),
+        vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(!app.search_open);
+    assert!(app.search_pending_since.is_none());
+    assert!(!app.search_busy);
+    assert_eq!(app.search_total_occurrences, 0);
+    assert_eq!(app.search_matching_lines, 0);
+    assert_eq!(app.search_idx, 0);
+
+    // 8) Güncelleyici URL yol geçişi (path traversal / %2e / \ / @) reddi
+    use crate::updater::is_allowed_download_input_url;
+    assert!(is_allowed_download_input_url(
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/v1.10.2/AnvilPress-Setup-v1.10.2.exe"
+    ));
+    for bad_url in [
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/../../evil/repo/releases/download/v1/x.exe",
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/%2e%2e/x.exe",
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/v1\\evil.exe",
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/v1/a.exe?redir=evil",
+        "https://github.com/mertdmrc8/AnvilPress/releases/download/v1/a/b.exe",
+    ] {
+        assert!(
+            !is_allowed_download_input_url(bad_url),
+            "Güvenlik ihlali: geçersiz indirme URL'si reddedilmeli: {}",
+            bad_url
+        );
+    }
+}
+
+/// v1.11.0 — Özellik 1: PDF Şifreleme (AES-256 & AES-128), İzin Bayrakları, Yanlış Parola Reddi, Kilit Açma ve Modal Çizimi
+#[test]
+fn test_v1110_pdf_encryption_permissions_and_password_unlock() {
+    use crate::pdf_engine::{
+        decrypt_pdf_bytes_with_password, encrypt_pdf_bytes, extract_all_pages_text_from_slice,
+        inspect_pdf_encryption_from_slice, parse_pdf_metadata_with_password, PdfEncryptionAlg,
+        PdfOpenError, PdfSecurityConfig, RenderEngine,
+    };
+    use std::sync::Arc;
+
+    let base_pdf = create_sample_pdf(&[
+        "AnvilPress Gizli Rapor — Sayfa 1",
+        "İkinci Sayfa İçeriği",
+    ])
+    .unwrap();
+    let plain_info = inspect_pdf_encryption_from_slice(&base_pdf);
+    assert!(!plain_info.is_encrypted);
+    assert!(!plain_info.requires_open_password);
+
+    for alg in [PdfEncryptionAlg::Aes256, PdfEncryptionAlg::Aes128] {
+        let cfg = PdfSecurityConfig {
+            user_password: "Acilis2026!".to_string(),
+            owner_password: "Sahip2026!".to_string(),
+            algorithm: alg,
+            allow_print: true,
+            allow_copy: false,
+            allow_modify: false,
+            allow_annotate: true,
+        };
+        let enc_bytes = encrypt_pdf_bytes(&base_pdf, &cfg)
+            .unwrap_or_else(|e| panic!("{:?} şifreleme başarısız: {}", alg, e));
+
+        let info = inspect_pdf_encryption_from_slice(&enc_bytes);
+        assert!(info.is_encrypted, "{:?} şifreli olarak algılanmalı", alg);
+        assert!(
+            info.requires_open_password,
+            "{:?} kullanıcı parolası istemeli",
+            alg
+        );
+        match alg {
+            PdfEncryptionAlg::Aes256 => {
+                assert_eq!(info.version_code, 5);
+                assert_eq!(info.algorithm_label, "AES-256");
+            }
+            PdfEncryptionAlg::Aes128 => {
+                assert_eq!(info.version_code, 4);
+                assert_eq!(info.algorithm_label, "AES-128");
+            }
+        }
+
+        // Parolasız açma PasswordRequired dönmeli
+        let no_pw = parse_pdf_metadata_with_password(enc_bytes.clone(), None);
+        assert!(
+            matches!(no_pw, Err(PdfOpenError::PasswordRequired)),
+            "{:?} parolasız açıldığında PasswordRequired dönmeli",
+            alg
+        );
+
+        // Yanlış parola WrongPassword dönmeli
+        let bad_pw = parse_pdf_metadata_with_password(enc_bytes.clone(), Some("YanlisSifre"));
+        assert!(
+            matches!(bad_pw, Err(PdfOpenError::WrongPassword)),
+            "{:?} yanlış parolada WrongPassword dönmeli",
+            alg
+        );
+
+        // Doğru kullanıcı parolası ile açılıp render ve metin çıkarımı yapılabilmeli
+        let (unlocked_arc, sizes) =
+            parse_pdf_metadata_with_password(enc_bytes.clone(), Some("Acilis2026!"))
+                .unwrap_or_else(|e| panic!("{:?} doğru parolayla açılamadı: {:?}", alg, e));
+        assert_eq!(sizes.len(), 2);
+
+        let mut eng = RenderEngine::default();
+        let (w, h, rgba) = eng
+            .render_rgba(1, Arc::clone(&unlocked_arc), 0, 600)
+            .expect("Kilidi açılmış PDF render edilebilmeli");
+        assert!(w > 80 && h > 80 && rgba.len() == w * h * 4);
+
+        let texts = extract_all_pages_text_from_slice(unlocked_arc.as_slice(), 2).unwrap();
+        assert!(
+            texts[0].contains("AnvilPress Gizli Rapor"),
+            "{:?} çözülmüş metin korunmalı: {:?}",
+            alg,
+            texts[0]
+        );
+
+        // Doğrudan decrypt_pdf_bytes_with_password sahip parolasıyla da çalışmalı
+        let dec_owner = decrypt_pdf_bytes_with_password(&enc_bytes, "Sahip2026!").unwrap();
+        assert!(!inspect_pdf_encryption_from_slice(&dec_owner).is_encrypted);
+    }
+
+    // Boş parola reddedilmeli
+    assert!(encrypt_pdf_bytes(&base_pdf, &PdfSecurityConfig::default()).is_err());
+
+    // Başsız UI: SecurityModal ve PasswordPromptModal Dark & Light temada paniksiz çizilmeli
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.set_theme(&ctx, mode);
+        app.ws.open_bytes(base_pdf.clone(), None).unwrap();
+        app.open_security_modal();
+        assert!(app.security_modal.open);
+        app.security_modal.user_password = "GizliParola1!".to_string();
+        app.security_modal.confirm_password = "GizliParola1!".to_string();
+        app.security_modal.owner_password = "SahipParola1!".to_string();
+        app.security_modal.show_passwords = true;
+        run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+        // Escape ile security_modal kapatıldığında tüm düz-metin parolalar temizlenmeli
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1280.0, 800.0),
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.security_modal.open);
+        assert!(app.security_modal.user_password.is_empty());
+        assert!(app.security_modal.confirm_password.is_empty());
+        assert!(app.security_modal.owner_password.is_empty());
+        assert!(!app.security_modal.show_passwords);
+
+        app.password_prompt.open = true;
+        app.password_prompt.path = Some(PathBuf::from("gizli.pdf"));
+        app.password_prompt.password_input = "AcilisGizli!".to_string();
+        app.password_prompt.show_password = true;
+        app.password_prompt.error = Some("Girilen parola yanlış.".to_string());
+        run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+        // Escape ile password_prompt kapatıldığında parola tamponu temizlenmeli
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1280.0, 800.0),
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(!app.password_prompt.open);
+        assert!(app.password_prompt.password_input.is_empty());
+        assert!(!app.password_prompt.show_password);
+        assert!(app.password_prompt.error.is_none());
+    }
+}
+
+/// v1.11.0 — Özellik 2: Sayfa Düzenleyici Izgara Görünümü (Çoklu Seçim, Toplu Döndürme/Silme, Sürükle-Bırak Sıralama)
+#[test]
+fn test_v1110_grid_organizer_multiselect_bulk_ops_and_reorder() {
+    use crate::app::ViewLayout;
+    use crate::pdf_engine::extract_all_pages_text_from_slice;
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    let pdf = create_sample_pdf(&[
+        "Sayfa Bir",
+        "Sayfa Iki",
+        "Sayfa Uc",
+        "Sayfa Dort",
+        "Sayfa Bes",
+    ])
+    .unwrap();
+    app.ws.open_bytes(pdf, None).unwrap();
+    app.view_layout = ViewLayout::GridOrganizer;
+
+    // Tekli, Shift aralık ve Ctrl çoklu seçim doğrulaması
+    app.grid_select_click(0, false, false);
+    assert_eq!(app.grid_selected_range_string(), "1");
+    app.grid_select_click(2, false, true); // Shift: 1..=3
+    assert_eq!(app.grid_selected_pages.len(), 3);
+    assert_eq!(app.grid_selected_range_string(), "1-3");
+    app.grid_select_click(4, true, false); // Ctrl: +5
+    assert_eq!(app.grid_selected_pages.len(), 4);
+    assert_eq!(app.grid_selected_range_string(), "1-3, 5");
+    app.grid_select_click(1, true, false); // Ctrl: -2
+    assert_eq!(app.grid_selected_range_string(), "1, 3, 5");
+
+    // Toplu döndürme (3 sayfa 90° döndürülünce genişlik > yükseklik olmalı)
+    let rot_cnt = app.grid_bulk_rotate(90).unwrap();
+    assert_eq!(rot_cnt, 3);
+    assert!(app.ws.page_sizes[0].0 > app.ws.page_sizes[0].1);
+    assert!(app.ws.page_sizes[1].1 > app.ws.page_sizes[1].0);
+    assert!(app.ws.page_sizes[2].0 > app.ws.page_sizes[2].1);
+
+    // Tüm sayfaları silmeye çalışınca güvenli hata dönmeli
+    app.grid_selected_pages = (0..5).collect();
+    assert!(app.grid_bulk_delete().is_err());
+    assert_eq!(app.ws.page_count(), 5);
+
+    // Sürükle-bırak yeniden sıralama: 5. sayfayı ("Sayfa Bes") 1. sıraya (indeks 0) taşı
+    app.grid_reorder_page(4, 0).unwrap();
+    let texts = extract_all_pages_text_from_slice(app.ws.bytes.as_ref().unwrap(), 5).unwrap();
+    assert!(
+        texts[0].contains("Sayfa Bes"),
+        "Taşınan sayfa ilk sıraya gelmeli: {:?}",
+        texts[0]
+    );
+
+    // Çoklu silme: son sayfalar (indeks 3 ve 4) silinirken current_page==4 ise yeni sınıra (2) kırpılmalı
+    app.current_page = 4;
+    app.ws.selected_page = 4;
+    app.grid_selected_pages.clear();
+    app.grid_selected_pages.insert(3);
+    app.grid_selected_pages.insert(4);
+    let del_cnt = app.grid_bulk_delete().unwrap();
+    assert_eq!(del_cnt, 2);
+    assert_eq!(app.ws.page_count(), 3);
+    assert_eq!(app.current_page, 2);
+    assert_eq!(app.ws.selected_page, 2);
+    assert_eq!(app.grid_selected_range_string(), "3");
+    assert_eq!(app.grid_bulk_rotate(90).unwrap(), 1);
+
+    // Başsız UI: GridOrganizer Dark & Light temada paniksiz çizilmeli
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        app.set_theme(&ctx, mode);
+        app.view_layout = ViewLayout::GridOrganizer;
+        run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    }
+}
+
+/// v1.11.0 — Özellik 3: Etkileşimli Tuval Metin Seçimi & Kayan Mini Eylem Kapsülü
+#[test]
+fn test_v1110_canvas_text_selection_and_mini_action_pill() {
+    use crate::pdf_engine::{
+        extract_page_text_spans_from_slice, select_text_in_norm_rect, PdfFontChoice,
+    };
+
+    let mut ws = PdfWorkspace::default();
+    let base = create_sample_pdf(&["AnvilPress Metin Secimi Satiri"]).unwrap();
+    ws.open_bytes(base, None).unwrap();
+    ws.add_text_overlay_with_font(
+        0,
+        [0.10, 0.30, 0.85, 0.40],
+        "Türkçe Şehir İstanbul Çağrı",
+        14.0,
+        PdfFontChoice::Helvetica,
+        [0.0, 0.0, 0.0],
+        false,
+    )
+    .unwrap();
+    let bytes = ws.bytes.as_ref().unwrap().as_slice().to_vec();
+
+    let spans = extract_page_text_spans_from_slice(&bytes, 0).unwrap();
+    assert!(
+        spans.len() >= 2,
+        "Sayfadan en az 2 konumsal metin satırı çıkarılmalı: {}",
+        spans.len()
+    );
+
+    // Tüm sayfayı kapsayan dikdörtgende her iki satır okuma sırasıyla seçilmeli
+    let full_sel = select_text_in_norm_rect(&spans, [0.0, 0.0, 1.0, 1.0]);
+    assert!(
+        full_sel.text.contains("AnvilPress Metin Secimi Satiri"),
+        "İlk satır seçilmeli: {:?}",
+        full_sel.text
+    );
+    assert!(
+        full_sel.text.contains("Türkçe Şehir İstanbul Çağrı"),
+        "Türkçe katman metni seçilmeli: {:?}",
+        full_sel.text
+    );
+    assert!(full_sel.highlight_rects.len() >= 2);
+
+    // 90° döndürülmüş sayfada da koordinatlar geçerli [0..1] aralığında kalmalı
+    ws.rotate_pages(&[0], 90).unwrap();
+    let rot_spans = extract_page_text_spans_from_slice(ws.bytes.as_ref().unwrap(), 0).unwrap();
+    assert!(!rot_spans.is_empty());
+    for sp in &rot_spans {
+        assert!(sp.norm_rect.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+    }
+
+    // Başsız UI: Seçili metin + Mini Eylem Kapsülü Dark & Light temada paniksiz çizilmeli ve Escape ile kapanmalı
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(bytes, None).unwrap();
+    let rev = app.ws.revision;
+    app.page_text_spans_cache.insert((rev, 0), spans);
+    app.text_sel_page = Some(0);
+    app.text_sel_result = full_sel;
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        app.set_theme(&ctx, mode);
+        run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    }
+    run_frame(
+        &mut app,
+        &ctx,
+        Vec2::new(1280.0, 800.0),
+        vec![Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }],
+    );
+    assert!(app.text_sel_result.text.is_empty());
+    assert!(app.text_sel_page.is_none());
+}
+
+/// v1.11.0 — Özellik 4: Hızlı Dönüştürme Çarkı Özel Profil, Sabitleme, Kalite ve Alt Klasör Güvenliği
+#[test]
+fn test_v1110_quick_wheel_profiles_pin_and_subfolder() {
+    use crate::converter::{
+        execute_quick_convert_with_options, sanitize_subfolder_name, QuickConvertOptions,
+        QuickTargetKind,
+    };
+    use crate::pdf_engine::CompressionPreset;
+    use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
+    use crate::settings::PressSettings;
+
+    // 1) QuickTargetKind ayar anahtarı gidiş-dönüş doğrulaması
+    for kind in [
+        QuickTargetKind::PdfToDocx,
+        QuickTargetKind::PdfToJpg,
+        QuickTargetKind::PdfCompress,
+        QuickTargetKind::ImageToPdf,
+        QuickTargetKind::BatchMergePdfs,
+    ] {
+        let k = kind.as_settings_key();
+        assert_eq!(QuickTargetKind::from_settings_key(k), Some(kind));
+    }
+    assert_eq!(QuickTargetKind::from_settings_key("BilinmeyenHedef"), None);
+
+    // 2) Alt klasör yol geçişi (path traversal) ve Windows ayrılmış aygıt adı temizliği
+    assert_eq!(sanitize_subfolder_name("..\\..\\Windows\\System32"), "WindowsSystem32");
+    assert_eq!(sanitize_subfolder_name("..."), "AnvilPress_Cikti");
+    assert_eq!(sanitize_subfolder_name("  Özel_Çıktı  "), "Özel_Çıktı");
+    for reserved in [
+        "CON", "prn", "AUX", "nul", "CON.dir", "nul.txt", "COM1", "com9.out", "LPT1", "lpt9.dir",
+    ] {
+        assert_eq!(
+            sanitize_subfolder_name(reserved),
+            "AnvilPress_Cikti",
+            "Windows ayrılmış aygıt adı '{}' güvenli varsayılana düşmeli",
+            reserved
+        );
+    }
+    assert_eq!(sanitize_subfolder_name("CONSOLE"), "CONSOLE");
+
+    // 3) Farklı JPEG kalitesi (%55 vs %96) ve alt klasöre çıkarma doğrulaması
+    let dir = std::env::temp_dir().join(format!("anvilpress_v1110_qwheel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let pdf_path = dir.join("numune.pdf");
+    let pdf_bytes = create_sample_pdf(&["AnvilPress Hızlı Dönüştürme Kalite Testi"]).unwrap();
+    std::fs::write(&pdf_path, &pdf_bytes).unwrap();
+
+    let low_opts = QuickConvertOptions {
+        jpeg_quality: 55,
+        compress_preset: CompressionPreset::Low,
+        output_subfolder: Some("AltKlasor_Test".to_string()),
+    };
+    let out_low =
+        execute_quick_convert_with_options(&pdf_path, QuickTargetKind::PdfToJpg, &low_opts)
+            .unwrap();
+    assert!(out_low.is_file());
+    assert_eq!(
+        out_low.parent().and_then(|p| p.file_name()).and_then(|s| s.to_str()),
+        Some("AltKlasor_Test")
+    );
+
+    let high_opts = QuickConvertOptions {
+        jpeg_quality: 96,
+        compress_preset: CompressionPreset::High,
+        output_subfolder: Some("AltKlasor_Test".to_string()),
+    };
+    let out_high =
+        execute_quick_convert_with_options(&pdf_path, QuickTargetKind::PdfToJpg, &high_opts)
+            .unwrap();
+    assert!(out_high.is_file());
+    let low_len = std::fs::metadata(&out_low).unwrap().len();
+    let high_len = std::fs::metadata(&out_high).unwrap().len();
+    assert!(
+        high_len > low_len,
+        "Yüksek JPEG kalitesi (%96 -> {} B) düşük kaliteden (%55 -> {} B) daha büyük olmalı",
+        high_len,
+        low_len
+    );
+
+    // 4) PressSettings v1.11.0 alanları geriye dönük serde varsayılanlarıyla uyumlu olmalı
+    let parsed: PressSettings = serde_json::from_str("{}").unwrap();
+    assert_eq!(parsed.quick_wheel_jpeg_quality, 90);
+    assert_eq!(parsed.quick_wheel_compress_preset, 1);
+    assert!(!parsed.quick_wheel_use_subfolder);
+    assert_eq!(parsed.quick_wheel_subfolder_name, "AnvilPress_Cikti");
+
+    // 5) QuickConvertWheelApp pin/kalite/sıkıştırma/alt-klasör durum geçişleri + başsız render
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        let wctx = egui::Context::default();
+        let mut wheel = QuickConvertWheelApp::new_with_theme(&wctx, vec![pdf_path.clone()], mode);
+        wheel.toggle_pin_target(QuickTargetKind::PdfToJpg);
+        assert_eq!(
+            wheel.settings().quick_wheel_pinned_target.as_deref(),
+            Some("PdfToJpg")
+        );
+        wheel.cycle_jpeg_quality();
+        assert_eq!(wheel.settings().quick_wheel_jpeg_quality, 95);
+        wheel.cycle_compress_preset();
+        assert_eq!(wheel.settings().quick_wheel_compress_preset, 2);
+        wheel.toggle_output_subfolder();
+        assert!(wheel.settings().quick_wheel_use_subfolder);
+
+        let raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(WHEEL_WIN_W, WHEEL_WIN_H),
+            )),
+            ..Default::default()
+        };
+        let out = wctx.run(raw, |c| wheel.render_frame(c));
+        let _ = wctx.tessellate(out.shapes, out.pixels_per_point);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// v1.11.0 — Özellik 5: Canlı Karartma Önizleme, Eşleşme Hariç Tutma ve Maskeli KVKK Denetim Raporu (.txt/.json)
+#[test]
+fn test_v1110_live_redaction_preview_and_kvkk_audit_report() {
+    use crate::pdf_engine::{
+        apply_true_redaction_selected_matches, build_kvkk_audit_report_json,
+        build_kvkk_audit_report_txt, extract_all_pages_text_from_slice,
+        scan_redaction_preview_matches, SensitiveMatchKind,
+    };
+
+    let sample_text = concat!(
+        "TC: 12345678901\n",
+        "IBAN: TR330006100519786457841326\n",
+        "Eposta: ali.veli@ornek.com.tr\n",
+        "Tel: 0532 123 45 67\n",
+        "Kod: GIZLIPROJE"
+    );
+    let pdf = create_sample_pdf(&[sample_text]).unwrap();
+
+    let mut matches = scan_redaction_preview_matches(
+        &pdf,
+        true,
+        true,
+        true,
+        true,
+        &["gizliproje".to_string()],
+    )
+    .unwrap();
+
+    assert!(
+        matches.iter().any(|m| m.kind == SensitiveMatchKind::TcKimlik),
+        "TC Kimlik önizlemede tespit edilmeli"
+    );
+    assert!(
+        matches.iter().any(|m| m.kind == SensitiveMatchKind::Iban),
+        "TR IBAN önizlemede tespit edilmeli"
+    );
+    assert!(
+        matches.iter().any(|m| m.kind == SensitiveMatchKind::Email),
+        "E-posta önizlemede tespit edilmeli"
+    );
+    assert!(
+        matches.iter().any(|m| m.kind == SensitiveMatchKind::Phone),
+        "Telefon önizlemede tespit edilmeli"
+    );
+    assert!(
+        matches.iter().any(|m| m.kind == SensitiveMatchKind::CustomPattern),
+        "Özel kelime önizlemede tespit edilmeli"
+    );
+
+    // E-posta eşleşmesini hariç tut (approved = false) — karartma sonrası PDF'de SAĞLAM kalmalı!
+    for m in &mut matches {
+        if m.kind == SensitiveMatchKind::Email {
+            m.approved = false;
+        }
+    }
+
+    let (redacted_bytes, red_rep, audit) = apply_true_redaction_selected_matches(
+        &pdf,
+        &[],
+        &matches,
+        true,
+        "kvkk_ornek.pdf",
+    )
+    .unwrap();
+
+    assert_eq!(red_rep.pages_modified, 1);
+    assert!(audit.total_approved >= 4);
+    assert_eq!(audit.total_excluded, 1);
+    assert!(audit.metadata_scrubbed);
+
+    let after_txt = extract_all_pages_text_from_slice(&redacted_bytes, 1).unwrap();
+    let p0 = &after_txt[0];
+    assert!(!p0.contains("12345678901"), "Onaylı TC Kimlik kalıcı silinmeli: {}", p0);
+    assert!(
+        !p0.contains("TR330006100519786457841326"),
+        "Onaylı IBAN kalıcı silinmeli: {}",
+        p0
+    );
+    assert!(!p0.contains("0532 123 45 67"), "Onaylı telefon kalıcı silinmeli: {}", p0);
+    assert!(!p0.contains("GIZLIPROJE"), "Onaylı özel kelime kalıcı silinmeli: {}", p0);
+    assert!(
+        p0.contains("ali.veli@ornek.com.tr"),
+        "Hariç tutulan e-posta PDF'de korunmalı: {}",
+        p0
+    );
+
+    // KVKK Denetim Raporu (.txt ve .json) ham kişisel veri SIZDIRMAMALI!
+    let txt_report = build_kvkk_audit_report_txt(&audit);
+    assert!(txt_report.contains("ANVILPRESS KVKK KALICI KARARTMA DENETİM RAPORU"));
+    assert!(!txt_report.contains("12345678901"), "TXT raporu ham TC sızdırmamalı!");
+    assert!(
+        !txt_report.contains("TR330006100519786457841326"),
+        "TXT raporu ham IBAN sızdırmamalı!"
+    );
+
+    let json_report = build_kvkk_audit_report_json(&audit).unwrap();
+    let parsed_json: serde_json::Value = serde_json::from_str(&json_report).unwrap();
+    assert_eq!(parsed_json["source_file"], "kvkk_ornek.pdf");
+    assert_eq!(parsed_json["total_excluded"], 1);
+    assert!(!json_report.contains("12345678901"), "JSON raporu ham TC sızdırmamalı!");
+
+    // Başsız UI: Canlı önizleme eşleşmeleri + güncellenmiş Redaction Modal Dark & Light temada paniksiz çizilmeli
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(pdf, None).unwrap();
+    app.redaction_state.custom_words_text = "gizliproje".to_string();
+    let scanned = app.scan_redaction_preview_now().unwrap();
+    assert!(scanned >= 5);
+    app.redaction_state.open = true;
+    app.redaction_state.last_audit_report = Some(audit);
+    for mode in [ThemeMode::Dark, ThemeMode::White] {
+        app.set_theme(&ctx, mode);
+        run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
     }
 }

@@ -50,6 +50,8 @@ pub enum Icon {
     Bookmark,
     Feedback,
     ExtractImages,
+    Lock,
+    Grid,
 }
 
 pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
@@ -595,6 +597,40 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.add(Shape::line(vec![p(-4.8, 1.4), p(-1.5, -1.2), p(0.8, 0.8)], fine));
             painter.line_segment([p(3.4, -0.4), p(3.4, 5.4)], st);
             painter.add(Shape::line(vec![p(1.2, 3.2), p(3.4, 5.4), p(5.6, 3.2)], st));
+        }
+        Icon::Lock => {
+            // Asma kilit gövdesi + üst yay (PDF Şifreleme & İzinler)
+            painter.rect_stroke(
+                Rect::from_min_max(p(-4.8, -0.8), p(4.8, 5.6)),
+                CornerRadius::same(2),
+                st,
+                StrokeKind::Inside,
+            );
+            let mut shackle = Vec::with_capacity(11);
+            shackle.push(p(-2.8, -0.8));
+            for i in 0..=8 {
+                let a = std::f32::consts::PI + (i as f32 / 8.0) * std::f32::consts::PI;
+                shackle.push(p(a.cos() * 2.8, -2.6 + a.sin() * 2.8));
+            }
+            shackle.push(p(2.8, -0.8));
+            painter.add(Shape::line(shackle, st));
+            painter.circle_filled(p(0.0, 2.2), 0.9 * u, color);
+        }
+        Icon::Grid => {
+            // 2×2 Sayfa Düzenleyici Izgara simgesi
+            for &(x0, y0, x1, y1) in &[
+                (-5.4_f32, -5.4_f32, -0.8_f32, -0.8_f32),
+                (0.8, -5.4, 5.4, -0.8),
+                (-5.4, 0.8, -0.8, 5.4),
+                (0.8, 0.8, 5.4, 5.4),
+            ] {
+                painter.rect_stroke(
+                    Rect::from_min_max(p(x0, y0), p(x1, y1)),
+                    CornerRadius::same(1),
+                    st,
+                    StrokeKind::Inside,
+                );
+            }
         }
     }
 }

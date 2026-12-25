@@ -197,6 +197,7 @@ mod imp {
             action: u32,
             change_filter: *mut c_void,
         ) -> i32;
+        fn GetWindowLongPtrW(hwnd: Hwnd, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: Hwnd, index: i32, new_long: isize) -> isize;
         fn CallWindowProcW(
             prev_func: WndProc,
@@ -205,6 +206,7 @@ mod imp {
             wparam: Wparam,
             lparam: Lparam,
         ) -> Lresult;
+        fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn GetCursorPos(lp_point: *mut Point) -> i32;
         fn MonitorFromPoint(pt: Point, dw_flags: u32) -> isize;
         fn GetMonitorInfoW(hmonitor: isize, lpmi: *mut MonitorInfo) -> i32;
@@ -323,12 +325,13 @@ mod imp {
             }
             return 0;
         }
-        let prev = PREV_WNDPROC.load(Ordering::Relaxed);
-        if prev != 0 {
+        let prev = PREV_WNDPROC.load(Ordering::Acquire);
+        let self_fn = drop_subclass_proc as *const () as isize;
+        if prev != 0 && prev != self_fn {
             let func: WndProc = std::mem::transmute(prev);
             CallWindowProcW(func, hwnd, msg, wparam, lparam)
         } else {
-            0
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
     }
 
@@ -352,9 +355,18 @@ mod imp {
             ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
             ChangeWindowMessageFilterEx(hwnd, WM_COPYGLOBALDATA, MSGFLT_ALLOW, std::ptr::null_mut());
             DragAcceptFiles(hwnd, 1);
-            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, drop_subclass_proc as *const () as isize);
-            if prev != 0 {
-                PREV_WNDPROC.store(prev, Ordering::Relaxed);
+            let self_fn = drop_subclass_proc as *const () as isize;
+            let cur = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+            if cur == self_fn {
+                DROP_HOOKED_HWND.store(hwnd, Ordering::Relaxed);
+                return;
+            }
+            if cur != 0 {
+                PREV_WNDPROC.store(cur, Ordering::Release);
+            }
+            let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, self_fn);
+            if prev != 0 && prev != self_fn {
+                PREV_WNDPROC.store(prev, Ordering::Release);
                 DROP_HOOKED_HWND.store(hwnd, Ordering::Relaxed);
             }
         }

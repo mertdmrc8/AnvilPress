@@ -20,8 +20,30 @@ const ALLOWED_DOWNLOAD_PREFIX: &str =
 static DL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub(crate) fn is_allowed_download_input_url(url: &str) -> bool {
-    url.starts_with(ALLOWED_DOWNLOAD_PREFIX)
-        && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+    let Some(rest) = url.strip_prefix(ALLOWED_DOWNLOAD_PREFIX) else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.bytes().any(|b| b <= 0x20 || b == 0x7F)
+        || rest.contains('\\')
+        || rest.contains('@')
+        || rest.contains('?')
+        || rest.contains('#')
+    {
+        return false;
+    }
+    let lower = rest.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
+        return false;
+    }
+    // Tam olarak `<tag>/<dosya.exe>` (2 segment, `.` / `..` veya boş segment yok)
+    let segments: Vec<&str> = rest.split('/').collect();
+    if segments.len() != 2 {
+        return false;
+    }
+    segments
+        .iter()
+        .all(|s| !s.is_empty() && *s != "." && *s != "..")
 }
 
 pub(crate) fn is_allowed_redirect_url(final_url: &str) -> bool {

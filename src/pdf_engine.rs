@@ -13,11 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use hayro::hayro_interpret::InterpreterSettings;
-use hayro::hayro_syntax::Pdf as HayroPdf;
+use hayro::hayro_syntax::{LoadPdfError, Pdf as HayroPdf};
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use image::codecs::jpeg::JpegEncoder;
 use lopdf::content::{Content, Operation};
+use lopdf::encryption::crypt_filters::{Aes128CryptFilter, Aes256CryptFilter, CryptFilter};
+use lopdf::encryption::{EncryptionState, EncryptionVersion, Permissions};
 use lopdf::{dictionary, Document, Object, ObjectId, Stream};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
@@ -330,13 +332,61 @@ pub fn render_hayro_page_safe(
 
 /// Yalnızca `hayro` ile hızlı ve panik-güvenli belge açma (UI bloklamaz, 240+ MB PDF'yi ms'ler içinde okur).
 pub fn parse_pdf_metadata_only(data: Vec<u8>) -> Result<(Arc<Vec<u8>>, Vec<(f32, f32)>), String> {
-    if data.len() < 16 {
-        return Err("Dosya geçerli bir PDF değil (çok küçük).".to_string());
+    parse_pdf_metadata_with_password(data, None).map_err(|e| e.to_user_message())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PdfOpenError {
+    PasswordRequired,
+    WrongPassword,
+    Other(String),
+}
+
+impl PdfOpenError {
+    pub fn to_user_message(&self) -> String {
+        match self {
+            Self::PasswordRequired => {
+                "Bu PDF parola korumalıdır. Açmak için parolayı girin.".to_string()
+            }
+            Self::WrongPassword => {
+                "Girilen parola yanlış. Lütfen parolayı kontrol edip tekrar deneyin.".to_string()
+            }
+            Self::Other(msg) => msg.clone(),
+        }
     }
-    let arc = Arc::new(data);
-    let hpdf = catch_unwind(AssertUnwindSafe(|| HayroPdf::new(Arc::clone(&arc))))
-        .map_err(|_| "PDF dosyası ayrıştırılırken motor hatası yakalandı.".to_string())?
-        .map_err(|e| format!("PDF açılamadı (şifreli veya bozuk olabilir): {:?}", e))?;
+}
+
+/// Parolalı veya parolasız PDF açıcı (v1.11.0):
+/// - Şifreli PDF açılışında parola yoksa `PdfOpenError::PasswordRequired`, parola hatalıysa `PdfOpenError::WrongPassword` döner.
+/// - Doğru parola verildiğinde belgeyi bellek içinde `lopdf` ile şifresiz çalışma kopyasına çözer ki tüm düzenleme/arama/karartma araçları kesintisiz çalışsın.
+pub fn parse_pdf_metadata_with_password(
+    data: Vec<u8>,
+    password: Option<&str>,
+) -> Result<(Arc<Vec<u8>>, Vec<(f32, f32)>), PdfOpenError> {
+    if data.len() < 16 {
+        return Err(PdfOpenError::Other(
+            "Dosya geçerli bir PDF değil (çok küçük).".to_string(),
+        ));
+    }
+    let pw_str = password.unwrap_or("");
+    let raw_arc = Arc::new(data);
+    let hpdf = catch_unwind(AssertUnwindSafe(|| {
+        HayroPdf::new_with_password(Arc::clone(&raw_arc), pw_str)
+    }))
+    .map_err(|_| {
+        PdfOpenError::Other("PDF dosyası ayrıştırılırken motor hatası yakalandı.".to_string())
+    })?
+    .map_err(|e| match e {
+        LoadPdfError::Decryption(_) => {
+            if password.is_some() && !pw_str.is_empty() {
+                PdfOpenError::WrongPassword
+            } else {
+                PdfOpenError::PasswordRequired
+            }
+        }
+        other => PdfOpenError::Other(format!("PDF açılamadı (bozuk olabilir): {:?}", other)),
+    })?;
+
     let sizes: Vec<(f32, f32)> = hpdf
         .pages()
         .iter()
@@ -350,9 +400,55 @@ pub fn parse_pdf_metadata_only(data: Vec<u8>) -> Result<(Arc<Vec<u8>>, Vec<(f32,
         })
         .collect();
     if sizes.is_empty() {
-        return Err("PDF belgesinde hiç sayfa bulunamadı.".to_string());
+        return Err(PdfOpenError::Other(
+            "PDF belgesinde hiç sayfa bulunamadı.".to_string(),
+        ));
     }
-    Ok((arc, sizes))
+
+    // Parolalı belge başarıyla açıldıysa çalışma oturumu için şifresiz bellek kopyasına çöz
+    if let Some(pw) = password {
+        if !pw.is_empty() {
+            if let Ok(decrypted) = decrypt_pdf_bytes_with_password(raw_arc.as_slice(), pw) {
+                let dec_arc = Arc::new(decrypted);
+                if let Ok(Ok(dec_pdf)) = catch_unwind(AssertUnwindSafe(|| {
+                    HayroPdf::new(Arc::clone(&dec_arc))
+                })) {
+                    let dec_sizes: Vec<(f32, f32)> = dec_pdf
+                        .pages()
+                        .iter()
+                        .map(|p| {
+                            let (w, h) = p.render_dimensions();
+                            if w.is_finite() && h.is_finite() && w > 1.0 && h > 1.0 {
+                                (w, h)
+                            } else {
+                                (595.0, 842.0)
+                            }
+                        })
+                        .collect();
+                    if !dec_sizes.is_empty() {
+                        return Ok((dec_arc, dec_sizes));
+                    }
+                }
+            }
+        }
+    } else {
+        // Sahip (owner) parolasıyla kısıtlı ama kullanıcı parolasız PDF'leri de temizce kontrol et
+        if let Ok(mut doc) = Document::load_mem(raw_arc.as_slice()) {
+            if doc.is_encrypted() && doc.decrypt("").is_ok() {
+                doc.trailer.remove(b"Encrypt");
+                if let Ok(clean) = save_doc_to_bytes(&mut doc) {
+                    let clean_arc = Arc::new(clean);
+                    if let Ok(Ok(_)) = catch_unwind(AssertUnwindSafe(|| {
+                        HayroPdf::new(Arc::clone(&clean_arc))
+                    })) {
+                        return Ok((clean_arc, sizes));
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((raw_arc, sizes))
 }
 
 #[derive(Clone)]
@@ -1097,7 +1193,7 @@ impl PdfWorkspace {
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
         let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
-        let font_res = ensure_pdf_font(&mut doc, pid, font.pdf_base_font())?;
+        let font_res = ensure_turkish_pdf_font(&mut doc, pid, font.pdf_base_font())?;
 
         let mut ops: Vec<Operation> = Vec::new();
         ops.push(Operation::new("q", vec![]));
@@ -1130,7 +1226,7 @@ impl PdfWorkspace {
                 vec![a.into(), b.into(), c.into(), d.into(), tx.into(), ty.into()],
             ));
             for (i, line) in lines.iter().enumerate() {
-                let encoded = encode_winansi_turkish_safe(line);
+                let encoded = encode_cp1254_turkish(line);
                 if i == 0 {
                     ops.push(Operation::new("Tj", vec![Object::string_literal(encoded)]));
                 } else {
@@ -1442,6 +1538,8 @@ impl PdfWorkspace {
         let pid = *page_ids
             .get(page_idx)
             .ok_or_else(|| "Geçersiz sayfa.".to_string())?;
+        let old_page_box = get_page_box(&doc, pid);
+        let old_rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
         remove_intersecting_annots(&mut doc, pid, pdf_box);
 
@@ -1450,6 +1548,7 @@ impl PdfWorkspace {
             .get(page_idx)
             .copied()
             .unwrap_or((595.0, 842.0));
+        remap_page_annots_to_upright(&mut doc, pid, old_page_box, old_rot, vis_w, vis_h);
 
         let img_id = doc.add_object(Stream::new(
             dictionary! {
@@ -2774,7 +2873,7 @@ Write-Output $res.Text"#,
                 continue;
             }
 
-            let font_res = ensure_helvetica_font(&mut doc, pid)?;
+            let font_res = ensure_turkish_helvetica_font(&mut doc, pid)?;
             let pbox = get_page_box(&doc, pid);
             let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
             let inset_box = [
@@ -2796,7 +2895,7 @@ Write-Output $res.Text"#,
                 ),
             ];
             for (i, line) in text.lines().enumerate() {
-                let enc = encode_winansi_turkish_safe(line);
+                let enc = encode_cp1254_turkish(line);
                 if i == 0 {
                     ops.push(Operation::new("Tj", vec![Object::string_literal(enc)]));
                 } else {
@@ -2946,6 +3045,28 @@ pub fn parse_page_range_ordered(
 
 pub fn parse_page_range(spec: &str, total: usize) -> Result<Vec<usize>, String> {
     parse_page_range_ordered(spec, total, false, true)
+}
+
+/// Türkçe uyumlu büyük harfe çevirme (`i` → `İ`, `ı` → `I`, `ş` → `Ş`, `ğ` → `Ğ`, `ç` → `Ç`, `ö` → `Ö`, `ü` → `Ü`).
+pub fn uppercase_turkish(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            'i' => out.push('İ'),
+            'ı' => out.push('I'),
+            'ş' => out.push('Ş'),
+            'ğ' => out.push('Ğ'),
+            'ç' => out.push('Ç'),
+            'ö' => out.push('Ö'),
+            'ü' => out.push('Ü'),
+            other => {
+                for uc in other.to_uppercase() {
+                    out.push(uc);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Türkçe büyük/küçük harf duyarlı ama diakritik koruyan normalizasyon (`İ↔i`, `I↔ı`, `Ş↔ş`, `Ç↔ç`, `Ğ↔ğ`, `Ö↔ö`, `Ü↔ü`).
@@ -4069,7 +4190,7 @@ impl PdfFontChoice {
     }
 }
 
-fn build_turkish_helvetica_font(doc: &mut Document) -> ObjectId {
+fn build_turkish_pdf_font(doc: &mut Document, base_font: &str) -> ObjectId {
     let enc_id = doc.add_object(dictionary! {
         "Type" => "Encoding",
         "BaseEncoding" => "WinAnsiEncoding",
@@ -4089,32 +4210,28 @@ fn build_turkish_helvetica_font(doc: &mut Document) -> ObjectId {
     doc.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type1",
-        "BaseFont" => "Helvetica",
+        "BaseFont" => base_font,
         "Encoding" => Object::Reference(enc_id),
     })
 }
 
-fn ensure_turkish_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
-    let font_id = build_turkish_helvetica_font(doc);
+fn build_turkish_helvetica_font(doc: &mut Document) -> ObjectId {
+    build_turkish_pdf_font(doc, "Helvetica")
+}
+
+fn ensure_turkish_pdf_font(
+    doc: &mut Document,
+    pid: ObjectId,
+    base_font: &str,
+) -> Result<String, String> {
+    let font_id = build_turkish_pdf_font(doc, base_font);
     let name = format!("AnvilTF{}", font_id.0);
     register_page_resource(doc, pid, b"Font", name.as_bytes(), Object::Reference(font_id))?;
     Ok(name)
 }
 
-fn ensure_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
-    ensure_pdf_font(doc, pid, "Helvetica")
-}
-
-fn ensure_pdf_font(doc: &mut Document, pid: ObjectId, base_font: &str) -> Result<String, String> {
-    let font_id = doc.add_object(dictionary! {
-        "Type" => "Font",
-        "Subtype" => "Type1",
-        "BaseFont" => base_font,
-        "Encoding" => "WinAnsiEncoding",
-    });
-    let name = format!("AnvilF{}", font_id.0);
-    register_page_resource(doc, pid, b"Font", name.as_bytes(), Object::Reference(font_id))?;
-    Ok(name)
+fn ensure_turkish_helvetica_font(doc: &mut Document, pid: ObjectId) -> Result<String, String> {
+    ensure_turkish_pdf_font(doc, pid, "Helvetica")
 }
 
 fn register_page_resource(
@@ -4419,6 +4536,87 @@ fn remove_intersecting_annots(doc: &mut Document, pid: ObjectId, box_rect: [f32;
     if !removed_ids.is_empty() {
         let empty_pages = std::collections::HashSet::new();
         purge_acroform_fields_by_ids_or_pages(doc, &removed_ids, &empty_pages);
+    }
+}
+
+/// Düzleştirme (`redact_area`) sonrasında sayfanın `Rotate`/`CropBox` sıfırlanmasından önce,
+/// hayatta kalan ek açıklamaların `/Rect` koordinatlarını yeni dik `[0, 0, vis_w, vis_h]` alanına eşler.
+fn remap_page_annots_to_upright(
+    doc: &mut Document,
+    pid: ObjectId,
+    old_page_box: [f32; 4],
+    old_rot: i32,
+    vis_w: f32,
+    vis_h: f32,
+) {
+    let box_unchanged = old_rot == 0
+        && old_page_box[0].abs() < 0.5
+        && old_page_box[1].abs() < 0.5
+        && (old_page_box[2] - vis_w).abs() < 0.5
+        && (old_page_box[3] - vis_h).abs() < 0.5;
+    if box_unchanged {
+        return;
+    }
+    let existing = doc
+        .get_object(pid)
+        .and_then(Object::as_dict)
+        .ok()
+        .and_then(|d| d.get(b"Annots").ok())
+        .and_then(|a| match a {
+            Object::Array(v) => Some(v.clone()),
+            Object::Reference(r) => doc.get_object(*r).and_then(Object::as_array).cloned().ok(),
+            _ => None,
+        });
+    let Some(mut arr) = existing else { return };
+    let mut inline_changed = false;
+    for item in &mut arr {
+        match item {
+            Object::Reference(r) => {
+                let new_rect = doc
+                    .get_object(*r)
+                    .and_then(Object::as_dict)
+                    .ok()
+                    .and_then(|d| d.get(b"Rect").ok())
+                    .and_then(|o| parse_rect_array_doc(doc, o))
+                    .map(|old_r| {
+                        let nr = pdf_box_to_norm_rect(old_page_box, old_rot, old_r);
+                        let nx0 = nr[0] * vis_w;
+                        let nx1 = nr[2] * vis_w;
+                        let ny0 = (1.0 - nr[3]) * vis_h;
+                        let ny1 = (1.0 - nr[1]) * vis_h;
+                        vec![nx0.into(), ny0.into(), nx1.into(), ny1.into()]
+                    });
+                if let Some(nr_arr) = new_rect {
+                    if let Ok(ad) = doc.get_object_mut(*r).and_then(Object::as_dict_mut) {
+                        ad.set("Rect", Object::Array(nr_arr));
+                    }
+                }
+            }
+            Object::Dictionary(ref mut d) => {
+                if let Some(old_r) = d
+                    .get(b"Rect")
+                    .ok()
+                    .and_then(|o| parse_rect_array_doc(doc, o))
+                {
+                    let nr = pdf_box_to_norm_rect(old_page_box, old_rot, old_r);
+                    let nx0 = nr[0] * vis_w;
+                    let nx1 = nr[2] * vis_w;
+                    let ny0 = (1.0 - nr[3]) * vis_h;
+                    let ny1 = (1.0 - nr[1]) * vis_h;
+                    d.set(
+                        "Rect",
+                        Object::Array(vec![nx0.into(), ny0.into(), nx1.into(), ny1.into()]),
+                    );
+                    inline_changed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if inline_changed {
+        if let Ok(pd) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+            pd.set("Annots", Object::Array(arr));
+        }
     }
 }
 
@@ -5533,7 +5731,7 @@ pub fn add_watermark_to_slice(
     }
     let mut doc = load_lopdf_from_slice(raw)?;
     let page_ids = ordered_page_ids(&doc)?;
-    let safe_txt = encode_winansi_turkish_safe(trimmed);
+    let safe_txt = encode_cp1254_turkish(trimmed);
     let sz = font_size.clamp(14.0, 120.0);
     let alpha = opacity.clamp(0.06, 0.85);
 
@@ -5546,7 +5744,7 @@ pub fn add_watermark_to_slice(
 
     for &idx in pages {
         let Some(&pid) = page_ids.get(idx) else { continue };
-        let font_name = ensure_pdf_font(&mut doc, pid, "Helvetica-Bold")?;
+        let font_name = ensure_turkish_pdf_font(&mut doc, pid, "Helvetica-Bold")?;
         register_page_resource(
             &mut doc,
             pid,
@@ -5620,12 +5818,12 @@ pub fn add_page_numbers_to_slice(
             continue;
         }
         let Some(&pid) = page_ids.get(idx) else { continue };
-        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let font_name = ensure_turkish_helvetica_font(&mut doc, pid)?;
         let num = start_num + seq;
         let label = tpl
             .replace("{n}", &num.to_string())
             .replace("{total}", &total.to_string());
-        let safe = encode_winansi_turkish_safe(&label);
+        let safe = encode_cp1254_turkish(&label);
         let bx = get_page_box(&doc, pid);
         let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
         let (vis_w, vis_h) = if rot == 90 || rot == 270 {
@@ -5672,11 +5870,11 @@ pub fn add_page_numbers_to_slice(
 
 /// Yüksek çözünürlüklü şeffaf PNG ofis damgası üretir (`ONAYLANDI`, `TASLAK`, `GİZLİ` vb.).
 pub fn render_stamp_png(label: &str, rgb: [u8; 3], subtext: &str) -> Result<Vec<u8>, String> {
-    let text = label.trim().to_uppercase();
+    let text = uppercase_turkish(label.trim());
     if text.is_empty() {
         return Err("Damga metni boş olamaz.".to_string());
     }
-    let sub = subtext.trim().to_uppercase();
+    let sub = uppercase_turkish(subtext.trim());
     let char_count = text.chars().count().max(4);
     let scale: u32 = 5;
     let pad_x: u32 = 34;
@@ -9403,8 +9601,8 @@ pub fn embed_signature_or_stamp_in_slice(
     if let Some(ts_raw) = timestamp_text {
         let ts_clean = ts_raw.trim();
         if !ts_clean.is_empty() {
-            let font_name = ensure_helvetica_font(&mut doc, pid)?;
-            let enc = encode_winansi_turkish_safe(ts_clean);
+            let font_name = ensure_turkish_helvetica_font(&mut doc, pid)?;
+            let enc = encode_cp1254_turkish(ts_clean);
             let page_box = get_page_box(&doc, pid);
             let (vis_w, vis_h) = if rot == 90 || rot == 270 {
                 (
@@ -10060,9 +10258,9 @@ pub fn apply_page_or_bates_numbering_to_slice(
     let mut stamped = 0usize;
     for (seq, page_idx) in (start_idx..=end_idx).enumerate() {
         let pid = page_ids[page_idx];
-        let font_name = ensure_helvetica_font(&mut doc, pid)?;
+        let font_name = ensure_turkish_helvetica_font(&mut doc, pid)?;
         let label = format_page_or_bates_label(cfg, seq, total);
-        let safe = encode_winansi_turkish_safe(&label);
+        let safe = encode_cp1254_turkish(&label);
         let ops = stamp_anchor_text_ops(
             &mut doc,
             pid,
@@ -10185,7 +10383,7 @@ pub fn apply_watermark_and_headers_to_slice(
         None
     };
 
-    let wm_safe = encode_winansi_turkish_safe(wm_text);
+    let wm_safe = encode_cp1254_turkish(wm_text);
     let wm_sz = cfg.watermark_font_size.clamp(14.0, 140.0);
     let wm_rgb = [
         cfg.watermark_color_rgb[0].clamp(0.0, 1.0),
@@ -10199,7 +10397,7 @@ pub fn apply_watermark_and_headers_to_slice(
         let mut combined_ops: Vec<Operation> = Vec::new();
 
         if let Some((gs_id, ref gs_name)) = wm_gs {
-            let wm_font = ensure_pdf_font(&mut doc, pid, "Helvetica-Bold")?;
+            let wm_font = ensure_turkish_pdf_font(&mut doc, pid, "Helvetica-Bold")?;
             register_page_resource(
                 &mut doc,
                 pid,
@@ -10242,13 +10440,13 @@ pub fn apply_watermark_and_headers_to_slice(
         }
 
         if has_hf {
-            let hf_font = ensure_helvetica_font(&mut doc, pid)?;
+            let hf_font = ensure_turkish_helvetica_font(&mut doc, pid)?;
             for &(anchor, tpl) in &hf_slots {
                 if tpl.is_empty() {
                     continue;
                 }
                 let resolved = substitute_hf_tokens(tpl, page_idx + 1, total);
-                let safe = encode_winansi_turkish_safe(&resolved);
+                let safe = encode_cp1254_turkish(&resolved);
                 let slot_ops = stamp_anchor_text_ops(
                     &mut doc,
                     pid,
@@ -11109,6 +11307,932 @@ pub fn extract_embedded_images(
     out_dir: &Path,
 ) -> Result<Vec<ExtractedImageInfo>, String> {
     let raw = std::fs::read(pdf_path)
-        .map_err(|e| format!("PDF okunamadı ({}): {}", pdf_path.display(), e))?;
+        .map_err(|e| format!("PDF okunamadı ({}): {}", path_display_lossy(pdf_path), e))?;
     extract_embedded_images_from_slice(&raw, out_dir)
+}
+
+#[allow(dead_code)]
+fn path_display_lossy(p: &Path) -> String {
+    p.display().to_string()
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v1.11.0 — Özellik 1: PDF Şifreleme & İzin Yönetimi (AES-256 / AES-128)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PdfEncryptionAlg {
+    Aes256,
+    Aes128,
+}
+
+impl PdfEncryptionAlg {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::Aes256 => "AES-256 (PDF 2.0 — Önerilen)",
+            Self::Aes128 => "AES-128 (PDF 1.7 — Geniş Uyumlu)",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct PdfSecurityConfig {
+    pub user_password: String,
+    pub owner_password: String,
+    pub algorithm: PdfEncryptionAlg,
+    pub allow_print: bool,
+    pub allow_copy: bool,
+    pub allow_modify: bool,
+    pub allow_annotate: bool,
+}
+
+impl Default for PdfSecurityConfig {
+    fn default() -> Self {
+        Self {
+            user_password: String::new(),
+            owner_password: String::new(),
+            algorithm: PdfEncryptionAlg::Aes256,
+            allow_print: true,
+            allow_copy: true,
+            allow_modify: false,
+            allow_annotate: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PdfEncryptionInfo {
+    pub is_encrypted: bool,
+    pub requires_open_password: bool,
+    pub version_code: i64,
+    pub revision_code: i64,
+    pub algorithm_label: String,
+}
+
+fn fill_crypto_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status != 0 {
+            return Err(format!(
+                "Sistem kriptografik rastgele sayı üreticisi başarısız oldu (0x{:08X}).",
+                status as u32
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open("/dev/urandom")
+            .map_err(|e| format!("Rastgele sayı kaynağı açılamadı: {}", e))?;
+        f.read_exact(buf)
+            .map_err(|e| format!("Rastgele bayt okunamadı: {}", e))?;
+        Ok(())
+    }
+}
+
+/// PDF belgesini AES-256 veya AES-128 ile şifreler ve yazdırma/kopyalama/düzenleme izin bayraklarını uygular.
+pub fn encrypt_pdf_bytes(raw: &[u8], cfg: &PdfSecurityConfig) -> Result<Vec<u8>, String> {
+    let user_pw = cfg.user_password.as_str();
+    let owner_pw = if cfg.owner_password.is_empty() {
+        user_pw
+    } else {
+        cfg.owner_password.as_str()
+    };
+    if user_pw.is_empty() && owner_pw.is_empty() {
+        return Err("En az bir açılış veya sahip parolası girmelisiniz.".to_string());
+    }
+
+    let mut doc = load_lopdf_from_slice(raw)?;
+    if doc.is_encrypted() {
+        doc.trailer.remove(b"Encrypt");
+    }
+
+    // PDF 1.6+/2.0 şifreleme için trailer /ID gereklidir
+    if doc.trailer.get(b"ID").is_err() {
+        let mut id_bytes = [0u8; 16];
+        fill_crypto_random_bytes(&mut id_bytes)?;
+        doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal(id_bytes.to_vec()),
+                Object::string_literal(id_bytes.to_vec()),
+            ]),
+        );
+    }
+
+    let mut perms = Permissions::empty();
+    if cfg.allow_print {
+        perms |= Permissions::PRINTABLE | Permissions::PRINTABLE_IN_HIGH_QUALITY;
+    }
+    if cfg.allow_copy {
+        perms |= Permissions::COPYABLE | Permissions::COPYABLE_FOR_ACCESSIBILITY;
+    }
+    if cfg.allow_modify {
+        perms |= Permissions::MODIFIABLE | Permissions::ASSEMBLABLE;
+    }
+    if cfg.allow_annotate {
+        perms |= Permissions::ANNOTABLE | Permissions::FILLABLE;
+    }
+
+    let state = match cfg.algorithm {
+        PdfEncryptionAlg::Aes256 => {
+            if doc.version.as_str() < "2.0" {
+                doc.version = "2.0".to_string();
+            }
+            let mut fek = [0u8; 32];
+            fill_crypto_random_bytes(&mut fek)?;
+            let mut filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+            filters.insert(b"StdCF".to_vec(), Arc::new(Aes256CryptFilter));
+            EncryptionState::try_from(EncryptionVersion::V5 {
+                encrypt_metadata: true,
+                crypt_filters: filters,
+                file_encryption_key: &fek,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner_pw,
+                user_password: user_pw,
+                permissions: perms,
+            })
+            .map_err(|e| format!("AES-256 şifreleme hazırlanamadı: {}", e))?
+        }
+        PdfEncryptionAlg::Aes128 => {
+            if doc.version.as_str() < "1.7" {
+                doc.version = "1.7".to_string();
+            }
+            let mut filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
+            filters.insert(b"StdCF".to_vec(), Arc::new(Aes128CryptFilter));
+            EncryptionState::try_from(EncryptionVersion::V4 {
+                document: &doc,
+                encrypt_metadata: true,
+                crypt_filters: filters,
+                stream_filter: b"StdCF".to_vec(),
+                string_filter: b"StdCF".to_vec(),
+                owner_password: owner_pw,
+                user_password: user_pw,
+                permissions: perms,
+            })
+            .map_err(|e| format!("AES-128 şifreleme hazırlanamadı: {}", e))?
+        }
+    };
+
+    doc.encrypt(&state)
+        .map_err(|e| format!("PDF şifrelenemedi: {}", e))?;
+    save_doc_to_bytes(&mut doc)
+}
+
+/// Şifreli bir PDF'i verilen parola ile çözer ve şifresiz PDF baytlarını döndürür.
+pub fn decrypt_pdf_bytes_with_password(raw: &[u8], password: &str) -> Result<Vec<u8>, PdfOpenError> {
+    let mut doc = catch_unwind(AssertUnwindSafe(|| {
+        Document::load_mem_with_options(raw, lopdf::LoadOptions::with_password(password))
+    }))
+    .map_err(|_| {
+        PdfOpenError::Other("PDF nesneleri ayrıştırılırken hata yakalandı.".to_string())
+    })?
+    .map_err(|e| match e {
+        lopdf::Error::InvalidPassword | lopdf::Error::Decryption(_) => {
+            if password.is_empty() {
+                PdfOpenError::PasswordRequired
+            } else {
+                PdfOpenError::WrongPassword
+            }
+        }
+        other => PdfOpenError::Other(format!("PDF ayrıştırılamadı: {}", other)),
+    })?;
+
+    if doc.is_encrypted() && doc.decrypt(password).is_err() {
+        return if password.is_empty() {
+            Err(PdfOpenError::PasswordRequired)
+        } else {
+            Err(PdfOpenError::WrongPassword)
+        };
+    }
+
+    if let Ok(enc_id) = doc.trailer.get(b"Encrypt").and_then(Object::as_reference) {
+        doc.objects.remove(&enc_id);
+    }
+    doc.trailer.remove(b"Encrypt");
+    doc.encryption_state = None;
+    save_doc_to_bytes(&mut doc).map_err(PdfOpenError::Other)
+}
+
+/// PDF bayt diliminin şifreleme durumunu ve algoritma bilgilerini denetler.
+pub fn inspect_pdf_encryption_from_slice(raw: &[u8]) -> PdfEncryptionInfo {
+    let Ok(doc) = Document::load_mem(raw) else {
+        return PdfEncryptionInfo {
+            is_encrypted: false,
+            requires_open_password: false,
+            version_code: 0,
+            revision_code: 0,
+            algorithm_label: "Bilinmiyor".to_string(),
+        };
+    };
+    if !doc.is_encrypted() {
+        return PdfEncryptionInfo {
+            is_encrypted: false,
+            requires_open_password: false,
+            version_code: 0,
+            revision_code: 0,
+            algorithm_label: "Şifresiz".to_string(),
+        };
+    }
+
+    let enc_dict = doc
+        .trailer
+        .get(b"Encrypt")
+        .ok()
+        .and_then(|o| resolve_dict_from_obj(&doc, o));
+    let version_code = enc_dict
+        .as_ref()
+        .and_then(|d| d.get(b"V").ok())
+        .and_then(|o| deref_obj(&doc, o).as_i64().ok())
+        .unwrap_or(0);
+    let revision_code = enc_dict
+        .as_ref()
+        .and_then(|d| d.get(b"R").ok())
+        .and_then(|o| deref_obj(&doc, o).as_i64().ok())
+        .unwrap_or(0);
+
+    let algorithm_label = match version_code {
+        5 => "AES-256".to_string(),
+        4 => "AES-128".to_string(),
+        2 | 3 => "RC4-128".to_string(),
+        1 => "RC4-40".to_string(),
+        _ => format!("PDF Şifreleme (V{})", version_code),
+    };
+
+    let requires_open_password = match catch_unwind(AssertUnwindSafe(|| {
+        HayroPdf::new(Arc::new(raw.to_vec()))
+    })) {
+        Ok(Err(LoadPdfError::Decryption(_))) => true,
+        _ => false,
+    };
+
+    PdfEncryptionInfo {
+        is_encrypted: true,
+        requires_open_password,
+        version_code,
+        revision_code,
+        algorithm_label,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v1.11.0 — Özellik 3: Etkileşimli Tuval Metin Seçimi & Konumsal Metin Çıkarımı
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Debug)]
+pub struct PageTextSpan {
+    pub text: String,
+    pub norm_rect: [f32; 4],
+    #[allow(dead_code)]
+    pub line_index: usize,
+    pub char_rects: Vec<[f32; 4]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SelectedTextResult {
+    pub text: String,
+    pub highlight_rects: Vec<[f32; 4]>,
+}
+
+/// Tek bir PDF sayfasındaki metin satırlarını ve her karakterin dik görünüm (döndürme dahil)
+/// normalize `[x0, y0, x1, y1]` koordinatlarını okuma sırasına göre çıkarır.
+pub fn extract_page_text_spans_from_slice(
+    raw: &[u8],
+    page_idx: usize,
+) -> Result<Vec<PageTextSpan>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let Some(&pid) = page_ids.get(page_idx) else {
+        return Err(format!("Geçersiz sayfa numarası: {}", page_idx + 1));
+    };
+    let page_box = get_page_box(&doc, pid);
+    let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let Some(lines) = extract_page_lines_with_boxes(&doc, pid) else {
+        return Ok(Vec::new());
+    };
+
+    let mut spans: Vec<PageTextSpan> = Vec::with_capacity(lines.len());
+    for (line_idx, (raw_chars, char_boxes)) in lines.into_iter().enumerate() {
+        if raw_chars.len() != char_boxes.len() || raw_chars.is_empty() {
+            continue;
+        }
+        let mut clean_text = String::with_capacity(raw_chars.len());
+        let mut char_rects: Vec<[f32; 4]> = Vec::with_capacity(raw_chars.len());
+        let mut line_rect = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for (ch, pbox) in raw_chars.into_iter().zip(char_boxes.into_iter()) {
+            let nr = pdf_box_to_norm_rect(page_box, rot, pbox);
+            if !nr.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let nr_clamped = [
+                nr[0].min(nr[2]).clamp(0.0, 1.0),
+                nr[1].min(nr[3]).clamp(0.0, 1.0),
+                nr[0].max(nr[2]).clamp(0.0, 1.0),
+                nr[1].max(nr[3]).clamp(0.0, 1.0),
+            ];
+            clean_text.push(ch);
+            char_rects.push(nr_clamped);
+            line_rect[0] = line_rect[0].min(nr_clamped[0]);
+            line_rect[1] = line_rect[1].min(nr_clamped[1]);
+            line_rect[2] = line_rect[2].max(nr_clamped[2]);
+            line_rect[3] = line_rect[3].max(nr_clamped[3]);
+        }
+        if clean_text.trim().is_empty() || !line_rect.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        spans.push(PageTextSpan {
+            text: clean_text,
+            norm_rect: line_rect,
+            line_index: line_idx,
+            char_rects,
+        });
+    }
+
+    // Görsel okuma sırası: yukarıdan aşağıya, aynı satır bandında soldan sağa
+    spans.sort_by(|a, b| {
+        let ay = (a.norm_rect[1] + a.norm_rect[3]) * 0.5;
+        let by = (b.norm_rect[1] + b.norm_rect[3]) * 0.5;
+        let row_tol = ((a.norm_rect[3] - a.norm_rect[1]).max(b.norm_rect[3] - b.norm_rect[1]) * 0.45)
+            .max(0.008);
+        if (ay - by).abs() <= row_tol {
+            a.norm_rect[0]
+                .partial_cmp(&b.norm_rect[0])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        } else {
+            ay.partial_cmp(&by).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    });
+
+    Ok(spans)
+}
+
+/// Normalize sürükleme dikdörtgeniyle kesişen karakterleri okuma sırasına göre seçer ve
+/// satır bazlı birleştirilmiş vurgu kutuları üretir.
+pub fn select_text_in_norm_rect(
+    spans: &[PageTextSpan],
+    drag_rect: [f32; 4],
+) -> SelectedTextResult {
+    let rx0 = drag_rect[0].min(drag_rect[2]).clamp(0.0, 1.0);
+    let ry0 = drag_rect[1].min(drag_rect[3]).clamp(0.0, 1.0);
+    let rx1 = drag_rect[0].max(drag_rect[2]).clamp(0.0, 1.0);
+    let ry1 = drag_rect[1].max(drag_rect[3]).clamp(0.0, 1.0);
+    if (rx1 - rx0) < 0.001 && (ry1 - ry0) < 0.001 {
+        return SelectedTextResult::default();
+    }
+
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut highlight_rects: Vec<[f32; 4]> = Vec::new();
+    let tol = 0.0015_f32;
+
+    for span in spans {
+        if span.norm_rect[2] < rx0 - tol
+            || span.norm_rect[0] > rx1 + tol
+            || span.norm_rect[3] < ry0 - tol
+            || span.norm_rect[1] > ry1 + tol
+        {
+            continue;
+        }
+        let mut matched_chars = String::new();
+        let mut seg_rect = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for (ch, cr) in span.text.chars().zip(span.char_rects.iter()) {
+            let cx = (cr[0] + cr[2]) * 0.5;
+            let cy = (cr[1] + cr[3]) * 0.5;
+            let center_in = cx >= rx0 - tol && cx <= rx1 + tol && cy >= ry0 - tol && cy <= ry1 + tol;
+            let overlaps = cr[2] >= rx0 && cr[0] <= rx1 && cr[3] >= ry0 && cr[1] <= ry1;
+            if center_in || (overlaps && (rx1 - rx0) >= 0.008 && (ry1 - ry0) >= 0.008) {
+                matched_chars.push(ch);
+                seg_rect[0] = seg_rect[0].min(cr[0]);
+                seg_rect[1] = seg_rect[1].min(cr[1]);
+                seg_rect[2] = seg_rect[2].max(cr[2]);
+                seg_rect[3] = seg_rect[3].max(cr[3]);
+            }
+        }
+        let trimmed = matched_chars.trim();
+        if !trimmed.is_empty() && seg_rect.iter().all(|v| v.is_finite()) {
+            out_lines.push(trimmed.to_string());
+            highlight_rects.push([
+                (seg_rect[0] - 0.002).clamp(0.0, 1.0),
+                (seg_rect[1] - 0.002).clamp(0.0, 1.0),
+                (seg_rect[2] + 0.002).clamp(0.0, 1.0),
+                (seg_rect[3] + 0.002).clamp(0.0, 1.0),
+            ]);
+        }
+    }
+
+    SelectedTextResult {
+        text: out_lines.join("\n"),
+        highlight_rects,
+    }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// v1.11.0 — Özellik 5: Canlı Karartma Önizleme & KVKK Denetim Raporu (.txt/.json)
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum SensitiveMatchKind {
+    TcKimlik,
+    Iban,
+    Email,
+    Phone,
+    CustomPattern,
+    ManualArea,
+}
+
+impl SensitiveMatchKind {
+    pub fn label_tr(self) -> &'static str {
+        match self {
+            Self::TcKimlik => "T.C. Kimlik No",
+            Self::Iban => "TR IBAN",
+            Self::Email => "E-posta Adresi",
+            Self::Phone => "Telefon Numarası",
+            Self::CustomPattern => "Özel Kalıp",
+            Self::ManualArea => "Manuel Alan",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RedactionPreviewMatch {
+    pub id: usize,
+    pub page_index: usize,
+    pub kind: SensitiveMatchKind,
+    pub norm_rect: [f32; 4],
+    pub masked_preview: String,
+    pub context_snippet: String,
+    pub approved: bool,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct KvkkCategoryCount {
+    pub category: String,
+    pub approved_count: usize,
+    pub excluded_count: usize,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct KvkkAuditEntry {
+    pub page_number: usize,
+    pub category: String,
+    pub masked_value: String,
+    pub status: String,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct KvkkAuditReport {
+    pub generated_at: String,
+    pub source_file: String,
+    pub total_scanned: usize,
+    pub total_approved: usize,
+    pub total_excluded: usize,
+    pub pages_modified: usize,
+    pub manual_areas_count: usize,
+    pub metadata_scrubbed: bool,
+    pub categories: Vec<KvkkCategoryCount>,
+    pub entries: Vec<KvkkAuditEntry>,
+}
+
+/// Denetim raporunda ve önizleme listesinde ham kişisel veriyi sızdırmadan maskeler.
+pub fn mask_sensitive_text(raw: &str, kind: SensitiveMatchKind) -> String {
+    let trimmed = raw.trim();
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.is_empty() {
+        return "***".to_string();
+    }
+    match kind {
+        SensitiveMatchKind::TcKimlik => {
+            if chars.len() >= 6 {
+                let head: String = chars[..2].iter().collect();
+                let tail: String = chars[chars.len() - 2..].iter().collect();
+                format!("{}*******{}", head, tail)
+            } else {
+                "***********".to_string()
+            }
+        }
+        SensitiveMatchKind::Iban => {
+            let compact: Vec<char> = chars.iter().copied().filter(|c| !c.is_whitespace()).collect();
+            if compact.len() >= 10 {
+                let head: String = compact[..4].iter().collect();
+                let tail: String = compact[compact.len() - 4..].iter().collect();
+                format!("{} **** **** **** {}", head, tail)
+            } else {
+                "TR** **** ****".to_string()
+            }
+        }
+        SensitiveMatchKind::Email => {
+            if let Some(at) = trimmed.find('@') {
+                let local: Vec<char> = trimmed[..at].chars().collect();
+                let domain = &trimmed[at + 1..];
+                let head: String = local.iter().take(1).collect();
+                format!("{}***@{}", head, domain)
+            } else {
+                "***@***".to_string()
+            }
+        }
+        SensitiveMatchKind::Phone => {
+            if chars.len() >= 6 {
+                let head: String = chars[..3].iter().collect();
+                let tail: String = chars[chars.len() - 2..].iter().collect();
+                format!("{}*** ** {}", head, tail)
+            } else {
+                "*** *** ** **".to_string()
+            }
+        }
+        SensitiveMatchKind::CustomPattern => {
+            if chars.len() <= 2 {
+                "*".repeat(chars.len())
+            } else {
+                let first = chars[0];
+                let last = chars[chars.len() - 1];
+                format!("{}{}{}", first, "*".repeat(chars.len().saturating_sub(2).min(8)), last)
+            }
+        }
+        SensitiveMatchKind::ManualArea => "Manuel Karartma Alanı".to_string(),
+    }
+}
+
+fn is_email_local_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-')
+}
+
+fn is_email_domain_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-')
+}
+
+fn find_email_char_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        if chars[i] == '@' && i > 0 && i + 3 < n {
+            let mut l = i;
+            while l > 0 && is_email_local_char(chars[l - 1]) {
+                l -= 1;
+            }
+            let mut r = i + 1;
+            while r < n && is_email_domain_char(chars[r]) {
+                r += 1;
+            }
+            while l < i && chars[l] == '.' {
+                l += 1;
+            }
+            while r > i + 1 && (chars[r - 1] == '.' || chars[r - 1] == '-') {
+                r -= 1;
+            }
+            let domain = &chars[i + 1..r];
+            let has_dot = domain.contains(&'.');
+            let tld_len = domain
+                .rsplit(|&c| c == '.')
+                .next()
+                .map(|s| s.len())
+                .unwrap_or(0);
+            if l < i && has_dot && tld_len >= 2 {
+                out.push((l, r));
+                i = r;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn find_phone_char_spans(chars: &[char]) -> Vec<(usize, usize)> {
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let boundary_before = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+        let starts_tr_phone = boundary_before
+            && ((chars[i] == '+' && i + 2 < n && chars[i + 1] == '9' && chars[i + 2] == '0')
+                || (chars[i] == '0' && i + 1 < n && (chars[i + 1].is_ascii_digit() || matches!(chars[i + 1], ' ' | '(' | '-' | '.'))));
+        if starts_tr_phone {
+            let mut j = i;
+            let mut digits = 0usize;
+            let mut last_end = i;
+            let mut has_sep = false;
+            while j < n && digits < 13 {
+                let c = chars[j];
+                if c.is_ascii_digit() {
+                    digits += 1;
+                    j += 1;
+                    last_end = j;
+                } else if matches!(c, ' ' | '-' | '(' | ')' | '.' | '+') {
+                    if j > i {
+                        has_sep = true;
+                    }
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            let boundary_after = last_end >= n || !chars[last_end].is_ascii_alphanumeric();
+            let valid_tr_plus = chars[i] == '+' && digits == 12;
+            let valid_tr_zero = chars[i] == '0'
+                && digits == 11
+                && (has_sep || chars.get(i + 1).copied() == Some('5'));
+            if boundary_after && (valid_tr_plus || valid_tr_zero) {
+                out.push((i, last_end));
+                i = last_end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// PDF'teki tüm hassas verileri (TC Kimlik, TR IBAN, E-posta, Telefon, özel Türkçe kelimeler)
+/// kalıcı değişiklik yapmadan önce tarar ve sayfa üstü canlı önizleme kutularıyla listeler.
+pub fn scan_redaction_preview_matches(
+    raw: &[u8],
+    redact_tc: bool,
+    redact_iban: bool,
+    redact_email: bool,
+    redact_phone: bool,
+    custom_patterns: &[String],
+) -> Result<Vec<RedactionPreviewMatch>, String> {
+    let doc = load_lopdf_from_slice(raw)?;
+    let page_ids = ordered_page_ids(&doc)?;
+    let mut matches: Vec<RedactionPreviewMatch> = Vec::new();
+    let mut next_id = 1usize;
+
+    for (page_idx, &pid) in page_ids.iter().enumerate() {
+        let Some(lines) = extract_page_lines_with_boxes(&doc, pid) else {
+            continue;
+        };
+        let page_box = get_page_box(&doc, pid);
+        let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+
+        for (raw_chars, char_boxes) in lines {
+            if raw_chars.len() != char_boxes.len() || raw_chars.is_empty() {
+                continue;
+            }
+            let mut typed_spans: Vec<(usize, usize, SensitiveMatchKind)> = Vec::new();
+            if redact_tc {
+                for (s, e) in find_sensitive_char_spans(&raw_chars, &[], true, false) {
+                    typed_spans.push((s, e, SensitiveMatchKind::TcKimlik));
+                }
+            }
+            if redact_iban {
+                for (s, e) in find_sensitive_char_spans(&raw_chars, &[], false, true) {
+                    typed_spans.push((s, e, SensitiveMatchKind::Iban));
+                }
+            }
+            if redact_email {
+                for (s, e) in find_email_char_spans(&raw_chars) {
+                    typed_spans.push((s, e, SensitiveMatchKind::Email));
+                }
+            }
+            if redact_phone {
+                for (s, e) in find_phone_char_spans(&raw_chars) {
+                    typed_spans.push((s, e, SensitiveMatchKind::Phone));
+                }
+            }
+            if !custom_patterns.is_empty() {
+                for (s, e) in find_sensitive_char_spans(&raw_chars, custom_patterns, false, false) {
+                    typed_spans.push((s, e, SensitiveMatchKind::CustomPattern));
+                }
+            }
+
+            // Çakışan aralıkları öncelik sırasıyla (daha uzun/ilk tespit edilen) tekilleştir
+            typed_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut deduped: Vec<(usize, usize, SensitiveMatchKind)> = Vec::new();
+            for (s, e, kind) in typed_spans {
+                if deduped.iter().any(|&(ps, pe, _)| s < pe && e > ps) {
+                    continue;
+                }
+                deduped.push((s, e, kind));
+            }
+
+            for (s, e, kind) in deduped {
+                let mut pdf_box = [
+                    f32::INFINITY,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    f32::NEG_INFINITY,
+                ];
+                for b in &char_boxes[s..e] {
+                    pdf_box[0] = pdf_box[0].min(b[0]);
+                    pdf_box[1] = pdf_box[1].min(b[1]);
+                    pdf_box[2] = pdf_box[2].max(b[2]);
+                    pdf_box[3] = pdf_box[3].max(b[3]);
+                }
+                if !pdf_box.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let nr = pdf_box_to_norm_rect(page_box, rot, pdf_box);
+                if !nr.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let norm_rect = [
+                    (nr[0].min(nr[2]) - 0.002).clamp(0.0, 1.0),
+                    (nr[1].min(nr[3]) - 0.002).clamp(0.0, 1.0),
+                    (nr[0].max(nr[2]) + 0.002).clamp(0.0, 1.0),
+                    (nr[1].max(nr[3]) + 0.002).clamp(0.0, 1.0),
+                ];
+                let raw_match: String = raw_chars[s..e].iter().collect();
+                let masked = mask_sensitive_text(&raw_match, kind);
+                let ctx_start = s.saturating_sub(14);
+                let ctx_end = (e + 14).min(raw_chars.len());
+                let before: String = raw_chars[ctx_start..s].iter().collect();
+                let after: String = raw_chars[e..ctx_end].iter().collect();
+                let context_snippet = format!("{}{}{}", before.trim_start(), masked, after.trim_end());
+
+                matches.push(RedactionPreviewMatch {
+                    id: next_id,
+                    page_index: page_idx,
+                    kind,
+                    norm_rect,
+                    masked_preview: masked,
+                    context_snippet,
+                    approved: true,
+                });
+                next_id += 1;
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
+/// Yalnızca kullanıcının onayladığı önizleme eşleşmelerini + manuel karartma alanlarını kalıcı olarak
+/// karartır (hariç tutulan eşleşmelere DOKUNULMAZ) ve maskelenmiş KVKK Denetim Raporu üretir.
+pub fn apply_true_redaction_selected_matches(
+    raw: &[u8],
+    manual_rects: &[RedactionRect],
+    preview_matches: &[RedactionPreviewMatch],
+    scrub_metadata: bool,
+    source_name: &str,
+) -> Result<(Vec<u8>, RedactionReport, KvkkAuditReport), String> {
+    let mut all_rects: Vec<RedactionRect> = manual_rects.to_vec();
+    for m in preview_matches {
+        if m.approved {
+            all_rects.push(RedactionRect {
+                page_index: m.page_index,
+                norm_rect: m.norm_rect,
+            });
+        }
+    }
+
+    let (out_bytes, report) = if all_rects.is_empty() && !scrub_metadata {
+        (raw.to_vec(), RedactionReport::default())
+    } else {
+        apply_true_redaction_to_slice_ex(raw, &all_rects, &[], false, false, scrub_metadata)?
+    };
+
+    let mut cat_map: BTreeMap<&'static str, (usize, usize)> = BTreeMap::new();
+    let mut entries: Vec<KvkkAuditEntry> = Vec::with_capacity(preview_matches.len() + manual_rects.len());
+    let mut total_approved = 0usize;
+    let mut total_excluded = 0usize;
+
+    for m in preview_matches {
+        let entry = cat_map.entry(m.kind.label_tr()).or_insert((0, 0));
+        if m.approved {
+            entry.0 += 1;
+            total_approved += 1;
+        } else {
+            entry.1 += 1;
+            total_excluded += 1;
+        }
+        entries.push(KvkkAuditEntry {
+            page_number: m.page_index + 1,
+            category: m.kind.label_tr().to_string(),
+            masked_value: m.masked_preview.clone(),
+            status: if m.approved {
+                "Karartıldı".to_string()
+            } else {
+                "Hariç Tutuldu".to_string()
+            },
+        });
+    }
+
+    for r in manual_rects {
+        let entry = cat_map
+            .entry(SensitiveMatchKind::ManualArea.label_tr())
+            .or_insert((0, 0));
+        entry.0 += 1;
+        total_approved += 1;
+        entries.push(KvkkAuditEntry {
+            page_number: r.page_index + 1,
+            category: SensitiveMatchKind::ManualArea.label_tr().to_string(),
+            masked_value: format!(
+                "Alan ({:.0}%,{:.0}%)–({:.0}%,{:.0}%)",
+                r.norm_rect[0] * 100.0,
+                r.norm_rect[1] * 100.0,
+                r.norm_rect[2] * 100.0,
+                r.norm_rect[3] * 100.0
+            ),
+            status: "Karartıldı".to_string(),
+        });
+    }
+
+    let categories: Vec<KvkkCategoryCount> = cat_map
+        .into_iter()
+        .map(|(cat, (approved_count, excluded_count))| KvkkCategoryCount {
+            category: cat.to_string(),
+            approved_count,
+            excluded_count,
+        })
+        .collect();
+
+    let audit = KvkkAuditReport {
+        generated_at: format_local_timestamp_tr(),
+        source_file: source_name.to_string(),
+        total_scanned: preview_matches.len() + manual_rects.len(),
+        total_approved,
+        total_excluded,
+        pages_modified: report.pages_modified,
+        manual_areas_count: manual_rects.len(),
+        metadata_scrubbed: scrub_metadata,
+        categories,
+        entries,
+    };
+
+    Ok((out_bytes, report, audit))
+}
+
+/// KVKK Denetim Raporunu UTF-8 BOM'lu okunabilir düz metin (`.txt`) biçimine dönüştürür.
+pub fn build_kvkk_audit_report_txt(report: &KvkkAuditReport) -> String {
+    let mut out = String::from("\u{FEFF}");
+    out.push_str("══════════════════════════════════════════════════════════════\n");
+    out.push_str("  ANVILPRESS KVKK KALICI KARARTMA DENETİM RAPORU\n");
+    out.push_str("══════════════════════════════════════════════════════════════\n");
+    out.push_str(&format!("Tarih / Saat       : {}\n", report.generated_at));
+    out.push_str(&format!("Kaynak Belge       : {}\n", report.source_file));
+    out.push_str(&format!("Taranan Toplam     : {}\n", report.total_scanned));
+    out.push_str(&format!("Kalıcı Karartılan  : {}\n", report.total_approved));
+    out.push_str(&format!("Hariç Tutulan      : {}\n", report.total_excluded));
+    out.push_str(&format!("Değiştirilen Sayfa : {}\n", report.pages_modified));
+    out.push_str(&format!("Manuel Alan Sayısı : {}\n", report.manual_areas_count));
+    out.push_str(&format!(
+        "Meta Veri Temizliği: {}\n",
+        if report.metadata_scrubbed {
+            "Evet (XMP & Info silindi)"
+        } else {
+            "Hayır"
+        }
+    ));
+    out.push_str("\n── Kategori Özeti ───────────────────────────────────────────\n");
+    if report.categories.is_empty() {
+        out.push_str("  (Kayıt yok)\n");
+    } else {
+        for c in &report.categories {
+            out.push_str(&format!(
+                "  • {:<20} : {} karartıldı, {} hariç tutuldu\n",
+                c.category, c.approved_count, c.excluded_count
+            ));
+        }
+    }
+    out.push_str("\n── Ayrıntılı Maskelenmiş Kayıtlar (Ham Veri İçermez) ────────\n");
+    for (idx, e) in report.entries.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>3}. Sayfa {:>3} | {:<18} | {:<14} | {}\n",
+            idx + 1,
+            e.page_number,
+            e.category,
+            e.status,
+            e.masked_value
+        ));
+    }
+    out
+}
+
+/// KVKK Denetim Raporunu yapılandırılmış `.json` biçimine dönüştürür.
+pub fn build_kvkk_audit_report_json(report: &KvkkAuditReport) -> Result<String, String> {
+    serde_json::to_string_pretty(report)
+        .map_err(|e| format!("KVKK JSON raporu serileştirilemedi: {}", e))
 }
