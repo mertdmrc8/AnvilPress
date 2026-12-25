@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 pub enum ThemeMode {
     Dark,
     DarkGray,
-    #[serde(alias = "Light")]
     Colorful,
+    #[serde(alias = "Light")]
     White,
     Midnight,
 }
@@ -49,20 +49,20 @@ impl ThemeMode {
 
     pub fn label_tr(self) -> &'static str {
         match self {
-            Self::Dark => "Obsidian Koyu",
-            Self::DarkGray => "Koyu Gri (Bento)",
-            Self::Colorful => "Renkli (AnvilPress Mor)",
-            Self::White => "Alabaster Açık",
+            Self::Dark => "Koyu",
+            Self::DarkGray => "Koyu Gri",
+            Self::Colorful => "Renkli",
+            Self::White => "Açık",
             Self::Midnight => "Gece Mavisi",
         }
     }
 
     pub fn short_label_tr(self) -> &'static str {
         match self {
-            Self::Dark => "Obsidian",
+            Self::Dark => "Koyu",
             Self::DarkGray => "Koyu Gri",
             Self::Colorful => "Renkli",
-            Self::White => "Alabaster",
+            Self::White => "Açık",
             Self::Midnight => "Gece",
         }
     }
@@ -345,6 +345,7 @@ pub fn apply_press_theme(ctx: &egui::Context, mode: ThemeMode) {
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
     visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
     ctx.set_visuals(visuals);
 }
 

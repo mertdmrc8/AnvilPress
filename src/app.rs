@@ -20,27 +20,28 @@ use crate::icons::{paint_icon, Icon};
 use crate::modals::{self, FeedbackCategory};
 use crate::pdf_engine::{
     apply_image_transforms_bytes, apply_page_or_bates_numbering_to_slice,
-    apply_true_redaction_selected_matches, apply_watermark_and_headers_to_slice,
+    apply_true_redaction_selected_matches_with_criteria, apply_watermark_and_headers_to_slice,
     auto_generate_bookmarks_from_slice, compare_pdf_bytes, compress_pdf_bytes, create_sample_pdf,
     default_stamps_dir, downscale_for_gpu_preview, embed_signature_or_stamp_in_slice,
-    encode_rgba_to_png, encrypt_pdf_bytes, extract_embedded_images_from_slice,
-    extract_form_fields_from_slice, extract_image_preview_rgba, extract_outlines_from_slice,
-    extract_page_text_spans_from_slice, extract_pages_from_slice_with_options,
-    extract_single_page_text_from_slice, fill_form_in_slice, inspect_page_images_from_slice,
-    inspect_pdf_encryption_from_slice, inspect_pdf_metadata_from_slice,
-    load_image_from_memory_safe, load_stamp_library_from_dir, parse_pdf_metadata_only,
-    parse_pdf_metadata_with_password, read_metadata_from_slice, read_pdf_bookmarks_from_slice,
-    remove_page_image_from_slice, replace_page_image_from_slice, run_windows_ocr_on_bytes,
-    scan_redaction_preview_matches, search_text_in_bytes_with_options, select_text_in_norm_rect,
-    split_pdf_at_page_to_files, transform_page_image_from_slice,
-    update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic, write_pdf_bookmarks_to_slice,
-    zeroize_string, CompressionPreset, ExtractedImageInfo, KvkkAuditReport, OutlineItem,
-    PageImageInfo,
-    PageNumberConfig, PageTextSpan, PdfBookmarkItem, PdfDiffReport, PdfEncryptionAlg,
-    PdfEncryptionInfo, PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfOpenError,
-    PdfSecurityConfig, PdfWorkspace, RedactionPreviewMatch, RedactionRect, RedactionReport,
-    RenderEngine, SearchHit, SearchOptions, SearchResults, SelectedTextResult, ShapeKind,
-    StampLibraryEntry, StampPlacement, WatermarkHeaderConfig,
+    encode_rgba_to_png, encrypt_pdf_bytes, extract_all_page_notes_from_doc,
+    extract_embedded_images_from_slice, extract_form_fields_from_slice, extract_image_preview_rgba,
+    extract_outlines_from_slice, extract_page_text_spans_from_doc,
+    extract_pages_from_slice_with_options, extract_single_page_text_from_slice, fill_form_in_slice,
+    inspect_page_images_from_slice, inspect_pdf_encryption_from_slice,
+    inspect_pdf_metadata_from_slice, load_hayro_pdf, load_image_from_memory_safe,
+    load_lopdf_from_slice, load_stamp_library_from_dir, new_render_cache, parse_pdf_metadata_only,
+    parse_pdf_metadata_with_password_and_info, read_metadata_from_slice,
+    read_pdf_bookmarks_from_slice, remove_page_image_from_slice, render_hayro_page_with_cache,
+    replace_page_image_from_slice, run_windows_ocr_on_bytes, scan_redaction_preview_matches,
+    search_text_in_bytes_with_options, select_text_in_norm_rect, split_pdf_at_page_to_files,
+    transform_page_image_from_slice, update_or_scrub_pdf_metadata_in_slice, write_bytes_atomic,
+    write_pdf_bookmarks_to_slice, zeroize_string, CompressionPreset, ExtractedImageInfo,
+    KvkkAuditReport, LoadedHayroPdf, OutlineItem, PageImageInfo, PageNote, PageNumberConfig,
+    PageTextSpan, PdfBookmarkItem, PdfDiffReport, PdfEncryptionAlg, PdfEncryptionInfo,
+    PdfFontChoice, PdfFormField, PdfMetadataInfo, PdfOpenError, PdfRenderCache, PdfSecurityConfig,
+    PdfWorkspace, RedactionPreviewMatch, RedactionRect, RedactionReport, RenderEngine, SearchHit,
+    SearchOptions, SearchResults, SelectedTextResult, ShapeKind, StampLibraryEntry,
+    StampPlacement, WatermarkHeaderConfig,
 };
 use crate::print::PrintState;
 use crate::settings::PressSettings;
@@ -253,6 +254,10 @@ enum WorkerReq {
         bytes: Arc<Vec<u8>>,
         page_idx: usize,
     },
+    ExtractAllNotes {
+        rev: u64,
+        bytes: Arc<Vec<u8>>,
+    },
     MergeFiles {
         gen_id: u64,
         base_bytes: Option<Arc<Vec<u8>>>,
@@ -401,7 +406,7 @@ enum WorkerResp {
     Opened {
         gen_id: u64,
         path: PathBuf,
-        result: Result<(Arc<Vec<u8>>, Vec<(f32, f32)>), String>,
+        result: Result<(Arc<Vec<u8>>, Vec<(f32, f32)>, Option<PdfEncryptionInfo>), String>,
     },
     PasswordRequired {
         gen_id: u64,
@@ -411,12 +416,20 @@ enum WorkerResp {
     EncryptedSaved {
         target: PathBuf,
         alg_label: String,
-        result: Result<(), String>,
+        result: Result<Option<PdfEncryptionInfo>, String>,
     },
     PageTextSpansExtracted {
         rev: u64,
         page_idx: usize,
         spans: Vec<PageTextSpan>,
+    },
+    TextSpansSkipped {
+        rev: u64,
+        page_idx: usize,
+    },
+    AllNotesExtracted {
+        rev: u64,
+        notes: HashMap<usize, Vec<PageNote>>,
     },
     Merged {
         gen_id: u64,
@@ -439,6 +452,10 @@ enum WorkerResp {
         rev: u64,
         page_idx: usize,
         result: Result<(usize, usize, Vec<u8>), String>,
+    },
+    ThumbSkipped {
+        rev: u64,
+        page_idx: usize,
     },
     SearchDone {
         rev: u64,
@@ -585,6 +602,7 @@ pub struct RedactionState {
     pub last_report: Option<RedactionReport>,
     pub preview_matches: Vec<RedactionPreviewMatch>,
     pub preview_scanned_rev: Option<u64>,
+    pub preview_scan_fingerprint: Option<(u64, bool, bool, bool, bool, String)>,
     pub last_audit_report: Option<KvkkAuditReport>,
 }
 
@@ -603,8 +621,27 @@ impl Default for RedactionState {
             last_report: None,
             preview_matches: Vec::new(),
             preview_scanned_rev: None,
+            preview_scan_fingerprint: None,
             last_audit_report: None,
         }
+    }
+}
+
+impl RedactionState {
+    pub fn scan_fingerprint(&self, rev: u64) -> (u64, bool, bool, bool, bool, String) {
+        (
+            rev,
+            self.redact_tc,
+            self.redact_iban,
+            self.redact_email,
+            self.redact_phone,
+            self.custom_words_text.clone(),
+        )
+    }
+
+    pub fn invalidate_preview(&mut self) {
+        self.preview_scanned_rev = None;
+        self.preview_scan_fingerprint = None;
     }
 }
 
@@ -790,202 +827,293 @@ impl Default for FeedbackState {
     }
 }
 
-fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerResp>) {
-    let (req_tx, req_rx) = mpsc::channel::<WorkerReq>();
-    let (resp_tx, resp_rx) = mpsc::channel::<WorkerResp>();
+fn collect_prioritized_worker_batch(
+    first: WorkerReq,
+    req_rx: &Receiver<WorkerReq>,
+    resp_tx: &Sender<WorkerResp>,
+    pending: &mut VecDeque<WorkerReq>,
+) -> Vec<WorkerReq> {
+    // Kuyrukta birikmiş istekleri topla ve öncelik sırasına koy:
+    // 1) RenderPage (en son 3 görünür sayfa)
+    // 2) Kontrol/yazma/arama/dönüştürme istekleri + ExtractAllNotes (rev başına 1)
+    // 3) RenderThumb (en son 8) ve ExtractPageTextSpans (en son 4) — bayatlar atlanır!
+    let mut batch = vec![first];
+    while let Some(p) = pending.pop_front() {
+        batch.push(p);
+    }
+    while let Ok(more) = req_rx.try_recv() {
+        batch.push(more);
+    }
 
-    let builder = std::thread::Builder::new()
-        .name("anvilpress-pdf-worker".into())
-        .stack_size(8 * 1024 * 1024); // 8 MB yığın: karmaşık PDF'lerde stack overflow'u önler!
+    let mut page_reqs: Vec<WorkerReq> = Vec::new();
+    let mut thumb_reqs: Vec<WorkerReq> = Vec::new();
+    let mut span_reqs: Vec<WorkerReq> = Vec::new();
+    let mut notes_req: Option<WorkerReq> = None;
+    let mut control_reqs: Vec<WorkerReq> = Vec::new();
+    for req in batch {
+        match req {
+            WorkerReq::RenderPage { .. } => page_reqs.push(req),
+            WorkerReq::RenderThumb { .. } => thumb_reqs.push(req),
+            WorkerReq::ExtractPageTextSpans { .. } => span_reqs.push(req),
+            WorkerReq::ExtractAllNotes { .. } => notes_req = Some(req),
+            other => control_reqs.push(other),
+        }
+    }
 
-    let _ = builder.spawn(move || {
-        let mut render_eng = RenderEngine::default();
-        while let Ok(first) = req_rx.recv() {
-            // Kuyrukta birikmiş istekleri topla ve eski/geçersiz sayfa çizimlerini atla!
-            let mut batch = vec![first];
-            while let Ok(more) = req_rx.try_recv() {
-                batch.push(more);
+    let mut kept_pages: Vec<WorkerReq> = Vec::new();
+    let mut seen_pages: HashSet<(u64, usize)> = HashSet::new();
+    for req in page_reqs.into_iter().rev() {
+        if let WorkerReq::RenderPage {
+            rev,
+            page_idx,
+            max_px,
+            ..
+        } = &req
+        {
+            if kept_pages.len() < 3 && seen_pages.insert((*rev, *page_idx)) {
+                kept_pages.push(req);
+            } else {
+                let _ = resp_tx.send(WorkerResp::PageSkipped {
+                    rev: *rev,
+                    page_idx: *page_idx,
+                    bucket: *max_px,
+                });
             }
+        }
+    }
+    kept_pages.reverse();
 
-            // Sürekli kaydırmada aynı anda görünen en son 3 farklı sayfanın çizimini öne al; eski/çakışanları temizce atla
-            let mut page_reqs: Vec<WorkerReq> = Vec::new();
-            let mut other_reqs: Vec<WorkerReq> = Vec::new();
-            for req in batch {
-                match req {
-                    WorkerReq::RenderPage { .. } => page_reqs.push(req),
-                    other => other_reqs.push(other),
+    let mut kept_thumbs: Vec<WorkerReq> = Vec::new();
+    let mut seen_thumbs: HashSet<(u64, usize)> = HashSet::new();
+    for req in thumb_reqs.into_iter().rev() {
+        if let WorkerReq::RenderThumb { rev, page_idx, .. } = &req {
+            if kept_thumbs.len() < 8 && seen_thumbs.insert((*rev, *page_idx)) {
+                kept_thumbs.push(req);
+            } else {
+                let _ = resp_tx.send(WorkerResp::ThumbSkipped {
+                    rev: *rev,
+                    page_idx: *page_idx,
+                });
+            }
+        }
+    }
+    kept_thumbs.reverse();
+
+    let mut kept_spans: Vec<WorkerReq> = Vec::new();
+    let mut seen_spans: HashSet<(u64, usize)> = HashSet::new();
+    for req in span_reqs.into_iter().rev() {
+        if let WorkerReq::ExtractPageTextSpans { rev, page_idx, .. } = &req {
+            if kept_spans.len() < 4 && seen_spans.insert((*rev, *page_idx)) {
+                kept_spans.push(req);
+            } else {
+                let _ = resp_tx.send(WorkerResp::TextSpansSkipped {
+                    rev: *rev,
+                    page_idx: *page_idx,
+                });
+            }
+        }
+    }
+    kept_spans.reverse();
+
+    let mut ordered: Vec<WorkerReq> = Vec::with_capacity(
+        kept_pages.len() + control_reqs.len() + kept_thumbs.len() + kept_spans.len() + 1,
+    );
+    ordered.extend(kept_pages);
+    ordered.extend(control_reqs);
+    if let Some(nr) = notes_req {
+        ordered.push(nr);
+    }
+    ordered.extend(kept_thumbs);
+    ordered.extend(kept_spans);
+    ordered
+}
+
+fn execute_worker_req<'a>(
+    req: WorkerReq,
+    active_render: Option<(u64, &'a LoadedHayroPdf, &PdfRenderCache<'a>)>,
+    render_eng: &mut RenderEngine,
+    cached_lopdf: &mut Option<(u64, lopdf::Document)>,
+) -> WorkerResp {
+    match req {
+        WorkerReq::OpenFile {
+            gen_id,
+            path,
+            mut password,
+        } => {
+            let out_resp = if !path.is_file() {
+                WorkerResp::Opened {
+                    gen_id,
+                    path: path.clone(),
+                    result: Err(format!("Dosya bulunamadı: {}", path.display())),
                 }
-            }
-            let mut kept_pages: Vec<WorkerReq> = Vec::new();
-            let mut seen_pages: HashSet<(u64, usize)> = HashSet::new();
-            for req in page_reqs.into_iter().rev() {
-                if let WorkerReq::RenderPage {
-                    rev,
-                    page_idx,
-                    max_px,
-                    ..
-                } = &req
-                {
-                    if kept_pages.len() < 3 && seen_pages.insert((*rev, *page_idx)) {
-                        kept_pages.push(req);
-                    } else {
-                        let _ = resp_tx.send(WorkerResp::PageSkipped {
-                            rev: *rev,
-                            page_idx: *page_idx,
-                            bucket: *max_px,
-                        });
-                    }
-                }
-            }
-            kept_pages.reverse();
-            for p_req in kept_pages.into_iter().rev() {
-                other_reqs.insert(0, p_req);
-            }
-
-            for req in other_reqs {
-                let resp = match req {
-                    WorkerReq::OpenFile {
+            } else {
+                match std::fs::read(&path) {
+                    Err(e) => WorkerResp::Opened {
                         gen_id,
                         path,
-                        mut password,
-                    } => {
-                        let out_resp = if !path.is_file() {
+                        result: Err(format!("Dosya okunamadı: {}", e)),
+                    },
+                    Ok(raw) => match parse_pdf_metadata_with_password_and_info(
+                        raw,
+                        password.as_deref(),
+                    ) {
+                        Ok(loaded) => {
+                            *cached_lopdf = None;
                             WorkerResp::Opened {
                                 gen_id,
-                                path: path.clone(),
-                                result: Err(format!("Dosya bulunamadı: {}", path.display())),
+                                path,
+                                result: Ok(loaded),
                             }
-                        } else {
-                            match std::fs::read(&path) {
-                                Err(e) => WorkerResp::Opened {
-                                    gen_id,
-                                    path,
-                                    result: Err(format!("Dosya okunamadı: {}", e)),
-                                },
-                                Ok(raw) => match parse_pdf_metadata_with_password(
-                                    raw,
-                                    password.as_deref(),
-                                ) {
-                                    Ok(loaded) => WorkerResp::Opened {
-                                        gen_id,
-                                        path,
-                                        result: Ok(loaded),
-                                    },
-                                    Err(PdfOpenError::PasswordRequired) => {
-                                        WorkerResp::PasswordRequired {
-                                            gen_id,
-                                            path,
-                                            wrong_password: false,
-                                        }
-                                    }
-                                    Err(PdfOpenError::WrongPassword) => {
-                                        WorkerResp::PasswordRequired {
-                                            gen_id,
-                                            path,
-                                            wrong_password: true,
-                                        }
-                                    }
-                                    Err(PdfOpenError::Other(msg)) => WorkerResp::Opened {
-                                        gen_id,
-                                        path,
-                                        result: Err(msg),
-                                    },
-                                },
-                            }
-                        };
-                        if let Some(ref mut pw) = password {
-                            zeroize_string(pw);
                         }
-                        out_resp
-                    }
-                    WorkerReq::EncryptPdf {
-                        bytes,
-                        config,
-                        target,
-                    } => {
-                        let alg_label = config.algorithm.label_tr().to_string();
-                        let res = encrypt_pdf_bytes(bytes.as_slice(), &config)
-                            .and_then(|out| write_bytes_atomic(&target, &out));
-                        WorkerResp::EncryptedSaved {
-                            target,
-                            alg_label,
-                            result: res,
-                        }
-                    }
-                    WorkerReq::ExtractPageTextSpans {
-                        rev,
-                        bytes,
-                        page_idx,
-                    } => {
-                        let spans = extract_page_text_spans_from_slice(bytes.as_slice(), page_idx)
-                            .unwrap_or_default();
-                        WorkerResp::PageTextSpansExtracted {
-                            rev,
-                            page_idx,
-                            spans,
-                        }
-                    }
-                    WorkerReq::MergeFiles {
-                        gen_id,
-                        base_bytes,
-                        paths,
-                        insert_after,
-                    } => {
-                        let first_path = paths.first().cloned();
-                        let mut temp = PdfWorkspace::default();
-                        let res = (|| -> Result<(Vec<u8>, usize), String> {
-                            if let Some(b) = base_bytes {
-                                let (arc, sizes) = parse_pdf_metadata_only((*b).clone())?;
-                                temp.set_loaded_document(arc, sizes, None);
-                            }
-                            let added = temp.merge_pdf_files(&paths, insert_after)?;
-                            let out = temp
-                                .bytes
-                                .map(|a| (*a).clone())
-                                .ok_or_else(|| "Birleştirme çıktısı oluşturulamadı.".to_string())?;
-                            Ok((out, added))
-                        })();
-                        match res {
-                            Ok((out, added)) => WorkerResp::Merged {
-                                gen_id,
-                                added_hint: added,
-                                first_path,
-                                result: Ok(out),
-                            },
-                            Err(e) => WorkerResp::Merged {
-                                gen_id,
-                                added_hint: 0,
-                                first_path,
-                                result: Err(e),
-                            },
-                        }
-                    }
-                    WorkerReq::RenderPage {
-                        rev,
-                        bytes,
-                        page_idx,
-                        max_px,
-                    } => {
-                        let res = render_eng.render_rgba(rev, bytes, page_idx, max_px);
-                        WorkerResp::PageRendered {
-                            rev,
-                            page_idx,
-                            bucket: max_px,
-                            result: res,
-                        }
-                    }
-                    WorkerReq::RenderThumb {
-                        rev,
-                        bytes,
-                        page_idx,
-                    } => {
-                        let res = render_eng.render_rgba(rev, bytes, page_idx, 180);
-                        WorkerResp::ThumbRendered {
-                            rev,
-                            page_idx,
-                            result: res,
-                        }
-                    }
+                        Err(PdfOpenError::PasswordRequired) => WorkerResp::PasswordRequired {
+                            gen_id,
+                            path,
+                            wrong_password: false,
+                        },
+                        Err(PdfOpenError::WrongPassword) => WorkerResp::PasswordRequired {
+                            gen_id,
+                            path,
+                            wrong_password: true,
+                        },
+                        Err(PdfOpenError::Other(msg)) => WorkerResp::Opened {
+                            gen_id,
+                            path,
+                            result: Err(msg),
+                        },
+                    },
+                }
+            };
+            if let Some(ref mut pw) = password {
+                zeroize_string(pw);
+            }
+            out_resp
+        }
+        WorkerReq::EncryptPdf {
+            bytes,
+            config,
+            target,
+        } => {
+            let alg_label = config.algorithm.label_tr().to_string();
+            let res = encrypt_pdf_bytes(bytes.as_slice(), &config).and_then(|out| {
+                let info = inspect_pdf_encryption_from_slice(&out);
+                write_bytes_atomic(&target, &out)?;
+                Ok(if info.is_encrypted { Some(info) } else { None })
+            });
+            WorkerResp::EncryptedSaved {
+                target,
+                alg_label,
+                result: res,
+            }
+        }
+        WorkerReq::ExtractPageTextSpans {
+            rev,
+            bytes,
+            page_idx,
+        } => {
+            if cached_lopdf.as_ref().map(|(r, _)| *r) != Some(rev) {
+                *cached_lopdf = load_lopdf_from_slice(bytes.as_slice())
+                    .ok()
+                    .map(|d| (rev, d));
+            }
+            let spans = cached_lopdf
+                .as_ref()
+                .and_then(|(_, d)| extract_page_text_spans_from_doc(d, page_idx).ok())
+                .unwrap_or_default();
+            WorkerResp::PageTextSpansExtracted {
+                rev,
+                page_idx,
+                spans,
+            }
+        }
+        WorkerReq::ExtractAllNotes { rev, bytes } => {
+            if cached_lopdf.as_ref().map(|(r, _)| *r) != Some(rev) {
+                *cached_lopdf = load_lopdf_from_slice(bytes.as_slice())
+                    .ok()
+                    .map(|d| (rev, d));
+            }
+            let notes = cached_lopdf
+                .as_ref()
+                .map(|(_, d)| extract_all_page_notes_from_doc(d))
+                .unwrap_or_default();
+            WorkerResp::AllNotesExtracted { rev, notes }
+        }
+        WorkerReq::MergeFiles {
+            gen_id,
+            base_bytes,
+            paths,
+            insert_after,
+        } => {
+            let first_path = paths.first().cloned();
+            let mut temp = PdfWorkspace::default();
+            let res = (|| -> Result<(Vec<u8>, usize), String> {
+                if let Some(b) = base_bytes {
+                    let (arc, sizes) = parse_pdf_metadata_only((*b).clone())?;
+                    temp.set_loaded_document(arc, sizes, None);
+                }
+                let added = temp.merge_pdf_files(&paths, insert_after)?;
+                let out = temp
+                    .bytes
+                    .map(|a| (*a).clone())
+                    .ok_or_else(|| "Birleştirme çıktısı oluşturulamadı.".to_string())?;
+                Ok((out, added))
+            })();
+            match res {
+                Ok((out, added)) => WorkerResp::Merged {
+                    gen_id,
+                    added_hint: added,
+                    first_path,
+                    result: Ok(out),
+                },
+                Err(e) => WorkerResp::Merged {
+                    gen_id,
+                    added_hint: 0,
+                    first_path,
+                    result: Err(e),
+                },
+            }
+        }
+        WorkerReq::RenderPage {
+            rev,
+            bytes,
+            page_idx,
+            max_px,
+        } => {
+            let res = if let Some((srev, hpdf, cache)) = active_render {
+                if srev == rev {
+                    render_hayro_page_with_cache(hpdf, cache, page_idx, max_px)
+                } else {
+                    render_eng.render_rgba(rev, bytes, page_idx, max_px)
+                }
+            } else {
+                render_eng.render_rgba(rev, bytes, page_idx, max_px)
+            };
+            WorkerResp::PageRendered {
+                rev,
+                page_idx,
+                bucket: max_px,
+                result: res,
+            }
+        }
+        WorkerReq::RenderThumb {
+            rev,
+            bytes,
+            page_idx,
+        } => {
+            let res = if let Some((srev, hpdf, cache)) = active_render {
+                if srev == rev {
+                    render_hayro_page_with_cache(hpdf, cache, page_idx, 180)
+                } else {
+                    render_eng.render_rgba(rev, bytes, page_idx, 180)
+                }
+            } else {
+                render_eng.render_rgba(rev, bytes, page_idx, 180)
+            };
+            WorkerResp::ThumbRendered {
+                rev,
+                page_idx,
+                result: res,
+            }
+        }
                     WorkerReq::Search {
                         rev,
                         bytes,
@@ -1082,7 +1210,7 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                         norm_rect,
                     } => {
                         let res = extract_image_preview_rgba(
-                            &mut render_eng,
+                            render_eng,
                             rev,
                             bytes,
                             page_idx,
@@ -1168,7 +1296,7 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                                 apply_image_transforms_bytes(&rep, rot_cw, flip_h, flip_v)?
                             } else {
                                 let (w, h, rgba) = extract_image_preview_rgba(
-                                    &mut render_eng,
+                                    render_eng,
                                     rev,
                                     bytes,
                                     page_idx,
@@ -1397,7 +1525,99 @@ fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerRe
                             result: res,
                         }
                     }
-                };
+                }
+}
+
+fn spawn_pdf_worker(ctx: egui::Context) -> (Sender<WorkerReq>, Receiver<WorkerResp>) {
+    let (req_tx, req_rx) = mpsc::channel::<WorkerReq>();
+    let (resp_tx, resp_rx) = mpsc::channel::<WorkerResp>();
+
+    let builder = std::thread::Builder::new()
+        .name("anvilpress-pdf-worker".into())
+        .stack_size(8 * 1024 * 1024); // 8 MB yığın: karmaşık PDF'lerde stack overflow'u önler!
+
+    let _ = builder.spawn(move || {
+        let mut render_eng = RenderEngine::default();
+        // Revizyon başına tek ayrıştırılmış `lopdf::Document` önbelleği (P0-2 & P1-perf):
+        // ExtractPageTextSpans ve ExtractAllNotes her sayfada PDF'yi sıfırdan ayrıştırmaz!
+        let mut cached_lopdf: Option<(u64, lopdf::Document)> = None;
+        let mut pending: VecDeque<WorkerReq> = VecDeque::new();
+
+        loop {
+            let first = if let Some(p) = pending.pop_front() {
+                p
+            } else {
+                match req_rx.recv() {
+                    Ok(r) => r,
+                    Err(_) => return,
+                }
+            };
+            let mut ordered =
+                collect_prioritized_worker_batch(first, &req_rx, &resp_tx, &mut pending);
+
+            // Revizyon başına tek `HayroPdf` + sıcak `RenderCache` oturumu (P1-perf):
+            // Aynı revizyondaki tüm RenderPage & RenderThumb çağrıları yazı tipi/XObject
+            // önbelleğini yeniden kullanır; yeni belge/revizyon geldiğinde oturum bırakılır.
+            let session_seed = ordered.iter().find_map(|r| match r {
+                WorkerReq::RenderPage { rev, bytes, .. }
+                | WorkerReq::RenderThumb { rev, bytes, .. } => Some((*rev, Arc::clone(bytes))),
+                _ => None,
+            });
+            if let Some((session_rev, seed_bytes)) = session_seed {
+                if let Ok(hpdf) = load_hayro_pdf(seed_bytes) {
+                    let cache = new_render_cache();
+                    let mut batch_to_run = ordered;
+                    'session: loop {
+                        let mut iter = batch_to_run.into_iter();
+                        while let Some(req) = iter.next() {
+                            let breaks_session = match &req {
+                                WorkerReq::OpenFile { .. } => true,
+                                WorkerReq::RenderPage { rev, .. }
+                                | WorkerReq::RenderThumb { rev, .. } => *rev != session_rev,
+                                _ => false,
+                            };
+                            if breaks_session {
+                                let mut rest: VecDeque<WorkerReq> = VecDeque::new();
+                                rest.push_back(req);
+                                rest.extend(iter);
+                                while let Some(p) = pending.pop_front() {
+                                    rest.push_back(p);
+                                }
+                                pending = rest;
+                                break 'session;
+                            }
+                            let resp = execute_worker_req(
+                                req,
+                                Some((session_rev, &hpdf, &cache)),
+                                &mut render_eng,
+                                &mut cached_lopdf,
+                            );
+                            if resp_tx.send(resp).is_err() {
+                                return;
+                            }
+                            ctx.request_repaint();
+                        }
+                        let next_first = if let Some(p) = pending.pop_front() {
+                            p
+                        } else {
+                            match req_rx.recv() {
+                                Ok(r) => r,
+                                Err(_) => return,
+                            }
+                        };
+                        batch_to_run = collect_prioritized_worker_batch(
+                            next_first,
+                            &req_rx,
+                            &resp_tx,
+                            &mut pending,
+                        );
+                    }
+                    continue;
+                }
+            }
+
+            for req in ordered.drain(..) {
+                let resp = execute_worker_req(req, None, &mut render_eng, &mut cached_lopdf);
                 if resp_tx.send(resp).is_err() {
                     return;
                 }
@@ -1522,6 +1742,7 @@ pub struct AnvilPressApp {
     worker_tx: Sender<WorkerReq>,
     worker_rx: Receiver<WorkerResp>,
     io_generation: u64,
+    notes_requested_rev: Option<u64>,
     in_flight_pages: HashSet<(u64, usize, u32)>,
     in_flight_thumbs: HashSet<(u64, usize)>,
     failed_pages: HashSet<(u64, usize)>,
@@ -1651,6 +1872,7 @@ impl AnvilPressApp {
             worker_tx,
             worker_rx,
             io_generation: 0,
+            notes_requested_rev: None,
             in_flight_pages: HashSet::new(),
             in_flight_thumbs: HashSet::new(),
             failed_pages: HashSet::new(),
@@ -1709,6 +1931,7 @@ impl AnvilPressApp {
         self.form_fill_state.loaded_rev = None;
         self.form_fill_state.loading = false;
         self.bookmarks_state.loaded_rev = None;
+        self.notes_requested_rev = None;
         self.page_text_spans_cache.clear();
         self.in_flight_text_spans.clear();
         self.clear_text_selection();
@@ -1731,6 +1954,20 @@ impl AnvilPressApp {
         self.text_sel_drag_start = None;
         self.text_sel_drag_cur = None;
         self.text_sel_result = SelectedTextResult::default();
+    }
+
+    fn ensure_all_page_notes_requested(&mut self) {
+        let rev = self.ws.revision;
+        if self.ws.has_notes_cache_for_current_rev() || self.notes_requested_rev == Some(rev) {
+            return;
+        }
+        if let Some(ref bytes) = self.ws.bytes {
+            self.notes_requested_rev = Some(rev);
+            let _ = self.worker_tx.send(WorkerReq::ExtractAllNotes {
+                rev,
+                bytes: Arc::clone(bytes),
+            });
+        }
     }
 
     fn ensure_page_text_spans(&mut self, page_idx: usize) {
@@ -1923,16 +2160,21 @@ impl AnvilPressApp {
         self.redaction_state.rects.clear();
         self.redaction_state.last_report = None;
         self.redaction_state.preview_matches.clear();
-        self.redaction_state.preview_scanned_rev = None;
+        self.redaction_state.invalidate_preview();
     }
 
     pub fn open_security_modal(&mut self) {
         self.security_modal.close_and_clear();
         self.security_modal.info = self
             .ws
-            .bytes
-            .as_ref()
-            .map(|b| inspect_pdf_encryption_from_slice(b.as_slice()));
+            .source_encryption_info
+            .clone()
+            .or_else(|| {
+                self.ws
+                    .bytes
+                    .as_ref()
+                    .map(|b| inspect_pdf_encryption_from_slice(b.as_slice()))
+            });
         self.security_modal.open = true;
     }
 
@@ -2166,6 +2408,13 @@ impl AnvilPressApp {
 
     pub fn request_save_filled_form_async(&mut self, flatten: bool, target: PathBuf) {
         let Some(ref bytes) = self.ws.bytes else { return };
+        if self.is_blocked_encrypted_overwrite(&target) {
+            self.form_fill_state.error = Some(
+                "Şifreli kaynak PDF düz metin formla üzerine yazılamaz. Farklı bir dosya adı seçin veya Güvenlik penceresinden şifreli kaydedin."
+                    .to_string(),
+            );
+            return;
+        }
         self.form_fill_state.saving = true;
         self.form_fill_state.error = None;
         self.busy_label = Some(if flatten {
@@ -2218,6 +2467,8 @@ impl AnvilPressApp {
         let count = matches.len();
         self.redaction_state.preview_matches = matches;
         self.redaction_state.preview_scanned_rev = Some(self.ws.revision);
+        self.redaction_state.preview_scan_fingerprint =
+            Some(self.redaction_state.scan_fingerprint(self.ws.revision));
         self.redaction_state.error = None;
         self.status_msg = Some((
             if count == 0 {
@@ -2252,7 +2503,9 @@ impl AnvilPressApp {
             );
         }
 
+        let cur_fp = self.redaction_state.scan_fingerprint(self.ws.revision);
         let preview_matches = if self.redaction_state.preview_scanned_rev == Some(self.ws.revision)
+            && self.redaction_state.preview_scan_fingerprint.as_ref() == Some(&cur_fp)
         {
             self.redaction_state.preview_matches.clone()
         } else if any_auto {
@@ -2285,12 +2538,17 @@ impl AnvilPressApp {
             .unwrap_or("AnvilPress_Belge.pdf")
             .to_string();
 
-        let (out, report, audit) = apply_true_redaction_selected_matches(
+        let (out, report, audit) = apply_true_redaction_selected_matches_with_criteria(
             raw.as_slice(),
             &self.redaction_state.rects,
             &preview_matches,
             self.redaction_state.scrub_metadata,
             &src_name,
+            &patterns,
+            self.redaction_state.redact_tc,
+            self.redaction_state.redact_iban,
+            self.redaction_state.redact_email,
+            self.redaction_state.redact_phone,
         )?;
         self.ws.selected_page = self.current_page;
         self.ws.commit_edited_bytes(out)?;
@@ -2312,8 +2570,16 @@ impl AnvilPressApp {
     }
 
     pub fn apply_true_redaction_and_save(&mut self, dst: PathBuf) -> Result<RedactionReport, String> {
+        if self.is_blocked_encrypted_overwrite(&dst) {
+            let msg = "Şifreli kaynak PDF doğrudan düz metin olarak üzerine yazılamaz; farklı bir dosya adı seçin."
+                .to_string();
+            self.redaction_state.error = Some(msg.clone());
+            self.status_msg = Some((msg.clone(), true));
+            return Err(msg);
+        }
         let report = self.apply_true_redaction_in_memory()?;
         self.ws.save_to(&dst)?;
+        self.ws.source_encryption_info = None;
         self.settings.push_recent(&dst);
         self.status_msg = Some((
             format!(
@@ -2519,6 +2785,7 @@ impl AnvilPressApp {
         self.ws.undo()?;
         let restored = self.ws.selected_page;
         self.clear_pending_redaction_state();
+        self.redaction_state.last_audit_report = None;
         self.invalidate_textures();
         self.lock_page_view(restored);
         self.status_msg = Some(("Son işlem geri alındı.".into(), false));
@@ -2923,6 +3190,15 @@ impl AnvilPressApp {
         if !self.ws.is_open() {
             return;
         }
+        // P0-1: Başlangıçta şifreli/izin korumalı açılmış bir PDF dosyasının üzerine
+        // Ctrl+S ile ASLA sessizce şifresiz düz metin yazma!
+        if self.ws.is_source_encrypted() {
+            self.open_security_modal();
+            let warn = "Bu belge parola/izin korumalı açıldı. Şifrelemenin kaybolmaması için aşağıdan yeniden şifreleyerek kaydedin veya Farklı Kaydet (Ctrl+Shift+S) ile yeni bir dosyaya kaydedin.".to_string();
+            self.security_modal.error = Some(warn.clone());
+            self.status_msg = Some((warn, true));
+            return;
+        }
         if let Some(path) = self.ws.source_path.clone() {
             match self.ws.save_to(&path) {
                 Ok(()) => {
@@ -2936,18 +3212,81 @@ impl AnvilPressApp {
         }
     }
 
-    pub fn save_pdf_as_dialog(&mut self) {
-        if !self.ws.is_open() {
-            return;
+    pub fn paths_equal_normalized(a: &std::path::Path, b: &std::path::Path) -> bool {
+        let norm = |p: &std::path::Path| -> String {
+            let abs = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+            let s = abs.to_string_lossy();
+            let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            let unified = stripped.replace('/', "\\");
+            #[cfg(windows)]
+            {
+                unified.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                unified
+            }
+        };
+        norm(a) == norm(b)
+    }
+
+    pub fn is_blocked_encrypted_overwrite(&self, target: &std::path::Path) -> bool {
+        if !self.ws.is_source_encrypted() {
+            return false;
         }
-        let default_name = self
-            .ws
+        self.ws
+            .source_path
+            .as_deref()
+            .is_some_and(|src| Self::paths_equal_normalized(src, target))
+    }
+
+    pub fn save_pdf_to_path_checked(&mut self, dst: PathBuf) -> Result<(), String> {
+        if self.is_blocked_encrypted_overwrite(&dst) {
+            let msg = "Şifreli kaynak PDF doğrudan düz metin olarak üzerine yazılamaz! Farklı bir dosya adı seçin veya Güvenlik penceresinden şifreli kaydedin."
+                .to_string();
+            self.status_msg = Some((msg.clone(), true));
+            return Err(msg);
+        }
+        match self.ws.save_to(&dst) {
+            Ok(()) => {
+                self.ws.source_encryption_info = None;
+                self.settings.push_recent(&dst);
+                self.status_msg = Some((format!("Kaydedildi: {}", dst.display()), false));
+                Ok(())
+            }
+            Err(e) => {
+                self.status_msg = Some((e.clone(), true));
+                Err(e)
+            }
+        }
+    }
+
+    pub fn default_save_as_filename(&self) -> String {
+        if self.ws.is_source_encrypted() {
+            let stem = self
+                .ws
+                .source_path
+                .as_ref()
+                .and_then(|p| p.file_stem())
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("AnvilPress_Belge");
+            return format!("{}_acik.pdf", stem);
+        }
+        self.ws
             .source_path
             .as_ref()
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("AnvilPress_Belge.pdf")
-            .to_string();
+            .to_string()
+    }
+
+    pub fn save_pdf_as_dialog(&mut self) {
+        if !self.ws.is_open() {
+            return;
+        }
+        let default_name = self.default_save_as_filename();
         let mut dlg = rfd::FileDialog::new()
             .set_title("PDF Olarak Kaydet")
             .set_file_name(&default_name)
@@ -2956,13 +3295,7 @@ impl AnvilPressApp {
             dlg = dlg.set_directory(dir);
         }
         if let Some(dst) = dlg.save_file() {
-            match self.ws.save_to(&dst) {
-                Ok(()) => {
-                    self.settings.push_recent(&dst);
-                    self.status_msg = Some((format!("Kaydedildi: {}", dst.display()), false));
-                }
-                Err(e) => self.status_msg = Some((e, true)),
-            }
+            let _ = self.save_pdf_to_path_checked(dst);
         }
     }
 
@@ -3040,9 +3373,14 @@ impl AnvilPressApp {
                     }
                     self.busy_label = None;
                     match result {
-                        Ok((arc, sizes)) => {
+                        Ok((arc, sizes, enc_info)) => {
                             let count = sizes.len();
-                            self.ws.set_loaded_document(arc, sizes, Some(path.clone()));
+                            self.ws.set_loaded_document_with_encryption(
+                                arc,
+                                sizes,
+                                Some(path.clone()),
+                                enc_info,
+                            );
                             self.last_extracted_pdf = None;
                             self.command_modal = None;
                             self.modal_error = None;
@@ -3112,7 +3450,11 @@ impl AnvilPressApp {
                 } => {
                     self.busy_label = None;
                     match result {
-                        Ok(()) => {
+                        Ok(enc_info) => {
+                            if self.ws.source_path.as_ref() == Some(&target) {
+                                self.ws.dirty = false;
+                                self.ws.source_encryption_info = enc_info;
+                            }
                             self.security_modal.close_and_clear();
                             self.status_msg = Some((
                                 format!(
@@ -3131,6 +3473,15 @@ impl AnvilPressApp {
                             self.status_msg = Some((e, true));
                         }
                     }
+                }
+                WorkerResp::TextSpansSkipped { rev, page_idx } => {
+                    self.in_flight_text_spans.remove(&(rev, page_idx));
+                }
+                WorkerResp::AllNotesExtracted { rev, notes } => {
+                    self.ws.set_all_page_notes_cache(rev, notes);
+                }
+                WorkerResp::ThumbSkipped { rev, page_idx } => {
+                    self.in_flight_thumbs.remove(&(rev, page_idx));
                 }
                 WorkerResp::PageTextSpansExtracted {
                     rev,
@@ -3890,23 +4241,43 @@ impl AnvilPressApp {
         let typing = ctx.wants_keyboard_input();
 
         if modal_open {
-            if ctx.input(|i| i.key_pressed(Key::Escape)) {
-                self.command_modal = None;
-                self.signature_modal_open = false;
-                self.convert_modal_open = false;
-                self.settings_modal_open = false;
-                self.viewing_note = None;
-                self.pending_drop_prompt = None;
-                self.print_state.open = false;
-                self.confirm_close_open = false;
-                self.pending_dirty_action = None;
-                self.compare_state.close_and_release();
-                self.form_fill_state.open = false;
-                self.redaction_state.open = false;
-                self.password_prompt.close_and_clear();
-                self.security_modal.close_and_clear();
-                self.bookmarks_state.open = false;
-                self.feedback_state.open = false;
+            // Açık bir ComboBox / açılır liste varken Esc yalnızca açılır listeyi kapatmalı,
+            // üstteki tüm modalı silmemeli! Çoklu modalda tek Esc yalnızca en üstteki katmanı kapatır.
+            if !ctx.memory(|m| m.any_popup_open())
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+            {
+                if self.confirm_close_open {
+                    self.confirm_close_open = false;
+                    self.pending_dirty_action = None;
+                } else if self.pending_drop_prompt.is_some() {
+                    self.pending_drop_prompt = None;
+                } else if self.password_prompt.open {
+                    self.password_prompt.close_and_clear();
+                } else if self.command_modal.is_some() {
+                    self.command_modal = None;
+                } else if self.viewing_note.is_some() {
+                    self.viewing_note = None;
+                } else if self.security_modal.open {
+                    self.security_modal.close_and_clear();
+                } else if self.redaction_state.open {
+                    self.redaction_state.open = false;
+                } else if self.form_fill_state.open {
+                    self.form_fill_state.open = false;
+                } else if self.compare_state.open {
+                    self.compare_state.close_and_release();
+                } else if self.signature_modal_open {
+                    self.signature_modal_open = false;
+                } else if self.convert_modal_open {
+                    self.convert_modal_open = false;
+                } else if self.print_state.open {
+                    self.print_state.open = false;
+                } else if self.bookmarks_state.open {
+                    self.bookmarks_state.open = false;
+                } else if self.feedback_state.open {
+                    self.feedback_state.open = false;
+                } else if self.settings_modal_open {
+                    self.settings_modal_open = false;
+                }
             }
             return;
         }
@@ -7475,11 +7846,15 @@ impl AnvilPressApp {
             self.ws.selected_page = after_pg;
             match self.ws.insert_blank_page(after_pg) {
                 Ok(new_idx) => {
+                    self.current_page = new_idx;
+                    self.ws.selected_page = new_idx;
+                    self.grid_anchor_page = Some(new_idx);
+                    self.page_jump_buf = (new_idx + 1).to_string();
+                    self.page_jump_synced_page = new_idx;
                     self.clear_pending_redaction_state();
                     self.invalidate_textures();
                     self.grid_selected_pages.clear();
                     self.grid_selected_pages.insert(new_idx);
-                    self.current_page = new_idx;
                     self.status_msg = Some(("Boş sayfa eklendi.".into(), false));
                 }
                 Err(e) => self.status_msg = Some((e, true)),
@@ -7650,6 +8025,7 @@ impl AnvilPressApp {
                             let render_px = (page_r.width().max(page_r.height()) * ppp)
                                 .clamp(700.0, 2200.0) as u32;
                             let tex = self.get_or_request_page_texture(idx, render_px);
+                            self.ensure_all_page_notes_requested();
                             let notes = self.ws.list_page_notes_cached(idx);
 
                             let sheet_bg = match self.reading_tint {

@@ -283,7 +283,7 @@ fn draw_drop_choice_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pr
                     app.request_merge_pdfs_async(paths.clone(), None);
                     close_now = true;
                 }
-                if fluent_secondary_btn(ui, pal, "Vazgeç", 74.0).clicked() {
+                if fluent_secondary_btn(ui, pal, "İptal", 74.0).clicked() {
                     close_now = true;
                 }
             });
@@ -346,7 +346,7 @@ fn draw_confirm_close_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &
                     run_pending = true;
                     close_now = true;
                 }
-                if fluent_secondary_btn(ui, pal, "Vazgeç", 76.0).clicked() {
+                if fluent_secondary_btn(ui, pal, "İptal", 76.0).clicked() {
                     close_now = true;
                 }
             });
@@ -1873,7 +1873,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         if fluent_primary_btn(ui, pal.accent, "Döndür", 96.0).clicked() {
@@ -2121,7 +2121,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
 
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                            if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                                 close_now = true;
                             }
                             ui.add_enabled_ui(!busy, |ui| {
@@ -2168,7 +2168,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     }
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy, |ui| {
@@ -2196,7 +2196,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     ui.radio_value(all_pages, true, format!("Tüm Sayfalar (1–{})", total));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy, |ui| {
@@ -2291,7 +2291,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         });
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         if fluent_primary_btn(ui, pal.accent, "Uygula", 96.0).clicked() {
@@ -2329,7 +2329,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         if fluent_primary_btn(ui, pal.accent, "Notu Kaydet", 110.0).clicked() {
@@ -2364,7 +2364,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                     ui.add_space(12.0);
                     let delete_pressed = ctx.input(|i| i.key_pressed(egui::Key::Delete));
                     ui.horizontal_wrapped(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         let rm_btn = egui::Button::new(
@@ -2615,7 +2615,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         || !config.footer_center.trim().is_empty()
                         || !config.footer_right.trim().is_empty();
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy && has_any, |ui| {
@@ -2938,7 +2938,7 @@ fn draw_command_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
                         effective_cfg.end_page = end_page_1.saturating_sub(1);
                     }
                     ui.horizontal(|ui| {
-                        if fluent_secondary_btn(ui, pal, "Vazgeç", 80.0).clicked() {
+                        if fluent_secondary_btn(ui, pal, "İptal", 80.0).clicked() {
                             close_now = true;
                         }
                         ui.add_enabled_ui(!busy, |ui| {
@@ -3936,14 +3936,23 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
     let mut remove_rect_idx: Option<usize> = None;
     let mut jump_to_match_page: Option<usize> = None;
 
+    let max_h = (ctx.screen_rect().height() - 56.0).clamp(380.0, 560.0);
+    let body_max_h = (max_h - 104.0).max(200.0);
+
     egui::Window::new("Kalıcı Karartma (True Redaction)")
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([560.0, 610.0])
+        .default_size([560.0, max_h])
+        .max_height(max_h)
         .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
         .show(ctx, |ui| {
             ui.set_min_width(480.0);
+            egui::ScrollArea::vertical()
+                .id_salt("ap_redact_modal_body_scroll")
+                .max_height(body_max_h)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(
@@ -4066,6 +4075,9 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                 if cb_phone.hovered() {
                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
+                if cb_tc.changed() || cb_iban.changed() || cb_email.changed() || cb_phone.changed() {
+                    app.redaction_state.invalidate_preview();
+                }
             });
             let cb_meta = ui.checkbox(
                 &mut app.redaction_state.scrub_metadata,
@@ -4082,12 +4094,15 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                     .color(pal.text_primary),
             );
             ui.add_space(2.0);
-            ui.add(
+            let kw_resp = ui.add(
                 egui::TextEdit::multiline(&mut app.redaction_state.custom_words_text)
                     .desired_rows(2)
                     .desired_width(f32::INFINITY)
                     .hint_text("ör. Gizli Proje Adı, Müşteri Soyadı, Şifre"),
             );
+            if kw_resp.changed() {
+                app.redaction_state.invalidate_preview();
+            }
 
             ui.add_space(8.0);
             // 3) Canlı Önizleme Tarama & Eşleşme Onay Listesi (v1.11.0)
@@ -4245,8 +4260,11 @@ fn draw_redaction_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                     }
                 });
             }
+                });
 
-            ui.add_space(10.0);
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
             let can_run = app.ws.is_open();
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(can_run, |ui| {

@@ -1,6 +1,6 @@
 [package]
 name = "anvilpress"
-version = "1.11.2"
+version = "1.11.3"
 edition = "2021"
 license = "MIT"
 authors = ["mertdmrc8"]

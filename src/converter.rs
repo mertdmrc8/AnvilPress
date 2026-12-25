@@ -17,14 +17,17 @@ use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
 use crate::pdf_engine::{
-    checked_rgb_len, compress_pdf_bytes, compress_pdf_bytes_batch,
+    checked_rgb_len, commit_staged_file, compress_pdf_bytes, compress_pdf_bytes_batch,
     extract_all_pages_text_from_slice, merge_pdf_files_to_path, pdf_page_count_from_slice,
-    run_windows_ocr_on_bytes, safe_image_limits, CompressionPreset, PdfWorkspace, RenderEngine,
+    run_windows_ocr_on_bytes, safe_image_limits, write_bytes_atomic, CompressionPreset,
+    PdfWorkspace, RenderEngine,
 };
 
 const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_XLSX_COLS: usize = 16_384;
-const MAX_XLSX_CELLS: usize = 2_000_000;
+const MAX_XLSX_CELLS: usize = 500_000;
+const MAX_XLSX_SHEETS: usize = 128;
+const MAX_EXPORT_PDF_PAGES: usize = 500;
 static MERGE_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn open_image_safe(src: &Path) -> Result<DynamicImage, String> {
@@ -131,9 +134,30 @@ pub(crate) fn decode_text_bytes_turkish(bytes: &[u8]) -> String {
     bytes.iter().map(|&b| cp1254_byte_to_char(b)).collect()
 }
 
+const MAX_TEXT_BYTES: u64 = 32 * 1024 * 1024;
+
 pub(crate) fn read_text_file_turkish(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path)
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > MAX_TEXT_BYTES {
+            return Err(format!(
+                "Metin dosyası maksimum güvenli boyutu (32 MiB) aşıyor ({:.1} MiB): {}",
+                meta.len() as f64 / (1024.0 * 1024.0),
+                path.display()
+            ));
+        }
+    }
+    let file = std::fs::File::open(path)
         .map_err(|e| format!("Metin dosyası okunamadı ({}): {}", path.display(), e))?;
+    let mut bytes = Vec::new();
+    file.take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Metin dosyası okunamadı ({}): {}", path.display(), e))?;
+    if bytes.len() as u64 > MAX_TEXT_BYTES {
+        return Err(format!(
+            "Metin dosyası maksimum güvenli boyutu (32 MiB) aşıyor: {}",
+            path.display()
+        ));
+    }
     Ok(decode_text_bytes_turkish(&bytes))
 }
 
@@ -196,7 +220,7 @@ pub fn export_pdf_bytes_to_txt(raw: &[u8], page_count: usize, target: &Path) -> 
         }
         out.push_str(txt);
     }
-    std::fs::write(target, out.as_bytes())
+    write_bytes_atomic(target, out.as_bytes())
         .map_err(|e| format!("Metin dosyası yazılamadı: {}", e))
 }
 
@@ -230,44 +254,60 @@ pub fn export_pdf_bytes_to_images_zip_with_quality(
 ) -> Result<(), String> {
     let quality = jpeg_quality.clamp(40, 100);
     let mut engine = RenderEngine::default();
-    let file = std::fs::File::create(target)
-        .map_err(|e| format!("ZIP dosyası oluşturulamadı: {}", e))?;
-    let mut zip = ZipWriter::new(file);
-    let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-    let ext = if as_jpeg { "jpg" } else { "png" };
+    let seq = MERGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_file_name(format!(".apzip{}_{}.tmp", std::process::id(), seq));
 
-    for idx in 0..page_count {
-        let (w, h, rgba) = engine.render_rgba(1, Arc::clone(&data), idx, 1650)?;
-        let encoded = if as_jpeg {
-            let rgb_len = w
-                .checked_mul(h)
-                .and_then(|px| px.checked_mul(3))
-                .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
-            let mut rgb = Vec::with_capacity(rgb_len);
-            for px in rgba.chunks_exact(4) {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            let mut jpg = Vec::new();
-            let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
-            enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
-                .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
-            jpg
-        } else {
-            let mut png = Vec::new();
-            let enc = PngEncoder::new(&mut png);
-            enc.write_image(&rgba, w as u32, h as u32, ColorType::Rgba8.into())
-                .map_err(|e| format!("PNG kodlama hatası: {}", e))?;
-            png
-        };
-        zip.start_file(format!("Sayfa-{:04}.{}", idx + 1, ext), opts)
-            .map_err(|e| format!("ZIP girişi oluşturulamadı: {}", e))?;
-        zip.write_all(&encoded)
-            .map_err(|e| format!("ZIP yazma hatası: {}", e))?;
+    let write_res: Result<(), String> = (|| {
+        let file = std::fs::File::create(&tmp)
+            .map_err(|e| format!("ZIP dosyası oluşturulamadı: {}", e))?;
+        let mut zip = ZipWriter::new(file);
+        let opts = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+        let ext = if as_jpeg { "jpg" } else { "png" };
+
+        for idx in 0..page_count {
+            let (w, h, rgba) = engine.render_rgba(1, Arc::clone(&data), idx, 1650)?;
+            let encoded = if as_jpeg {
+                let rgb_len = w
+                    .checked_mul(h)
+                    .and_then(|px| px.checked_mul(3))
+                    .ok_or_else(|| "Görsel boyutu bellek sınırını aşıyor.".to_string())?;
+                let mut rgb = Vec::with_capacity(rgb_len);
+                for px in rgba.chunks_exact(4) {
+                    rgb.push(px[0]);
+                    rgb.push(px[1]);
+                    rgb.push(px[2]);
+                }
+                let mut jpg = Vec::new();
+                let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
+                enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
+                    .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
+                jpg
+            } else {
+                let mut png = Vec::new();
+                let enc = PngEncoder::new(&mut png);
+                enc.write_image(&rgba, w as u32, h as u32, ColorType::Rgba8.into())
+                    .map_err(|e| format!("PNG kodlama hatası: {}", e))?;
+                png
+            };
+            zip.start_file(format!("Sayfa-{:04}.{}", idx + 1, ext), opts)
+                .map_err(|e| format!("ZIP girişi oluşturulamadı: {}", e))?;
+            zip.write_all(&encoded)
+                .map_err(|e| format!("ZIP yazma hatası: {}", e))?;
+        }
+        let finished_file = zip.finish().map_err(|e| format!("ZIP kapatılamadı: {}", e))?;
+        finished_file
+            .sync_all()
+            .map_err(|e| format!("ZIP diske eşitlenemedi: {}", e))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
-    zip.finish().map_err(|e| format!("ZIP kapatılamadı: {}", e))?;
-    Ok(())
+
+    // Geçici ZIP diske eşitlendi; hedefi önceden silmeden MoveFileExW ile atomik olarak taşı
+    commit_staged_file(&tmp, target)
 }
 
 /// Şeffaf PNG'leri beyaz arka plan üzerine harmanlayarak (siyah arka plan olmadan!) güvenli PDF üretir.
@@ -363,7 +403,7 @@ pub fn export_images_to_pdf(sources: &[PathBuf], target: &Path) -> Result<(), St
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| format!("PDF oluşturulamadı: {}", e))?;
-    std::fs::write(target, out).map_err(|e| format!("PDF yazılamadı: {}", e))
+    write_bytes_atomic(target, &out).map_err(|e| format!("PDF yazılamadı: {}", e))
 }
 
 fn xml_escape(input: &str) -> String {
@@ -448,7 +488,7 @@ pub fn export_pdf_bytes_to_docx(
         }
         zip.finish().map_err(|e| format!("DOCX kapatılamadı: {}", e))?;
     }
-    std::fs::write(target, buf.into_inner())
+    write_bytes_atomic(target, &buf.into_inner())
         .map_err(|e| format!("DOCX dosyası kaydedilemedi: {}", e))
 }
 
@@ -1270,7 +1310,8 @@ pub fn unique_output_path(source: &Path, suffix: &str, ext: &str) -> PathBuf {
     unique_output_path_in_dir(source, suffix, ext, None, false)
 }
 
-/// İsteğe bağlı alt klasörü oluşturarak benzersiz çıkış yolu üretir.
+/// İsteğe bağlı alt klasörü oluşturarak benzersiz çıkış yolunu atomik (`create_new`) biçimde rezerve eder.
+/// Eşzamanlı başlatılan dönüştürme süreçleri arasındaki `exists() -> write()` dosya ezme yarışını önler.
 pub fn unique_output_path_with_subfolder(
     source: &Path,
     suffix: &str,
@@ -1278,14 +1319,22 @@ pub fn unique_output_path_with_subfolder(
     subfolder: Option<&str>,
 ) -> Result<PathBuf, String> {
     let base_dir = source.parent().unwrap_or_else(|| Path::new("."));
-    if let Some(sub_raw) = subfolder {
-        let safe_sub = sanitize_subfolder_name(sub_raw);
-        let sub_dir = base_dir.join(&safe_sub);
+    let safe_sub = if let Some(sub_raw) = subfolder {
+        let s = sanitize_subfolder_name(sub_raw);
+        let sub_dir = base_dir.join(&s);
         std::fs::create_dir_all(&sub_dir)
             .map_err(|e| format!("Çıktı alt klasörü oluşturulamadı ({}): {}", sub_dir.display(), e))?;
-        return Ok(unique_output_path_in_dir(source, suffix, ext, Some(&safe_sub), false));
-    }
-    Ok(unique_output_path_in_dir(source, suffix, ext, None, false))
+        Some(s)
+    } else {
+        None
+    };
+    Ok(unique_output_path_in_dir(
+        source,
+        suffix,
+        ext,
+        safe_sub.as_deref(),
+        true,
+    ))
 }
 
 /// Diskte klasör oluşturmadan önizleme için çıkış yolunu hesaplar (UI önizleme metni için).
@@ -1299,12 +1348,27 @@ pub fn preview_output_path_with_subfolder(
     unique_output_path_in_dir(source, suffix, ext, safe_sub.as_deref(), false)
 }
 
+fn try_reserve_or_check(candidate: &Path, reserve: bool) -> bool {
+    if !reserve {
+        return !candidate.exists();
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(candidate)
+    {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(_) => !candidate.exists(),
+    }
+}
+
 fn unique_output_path_in_dir(
     source: &Path,
     suffix: &str,
     ext: &str,
     safe_subfolder: Option<&str>,
-    _unused: bool,
+    reserve: bool,
 ) -> PathBuf {
     let parent = source.parent().unwrap_or_else(|| Path::new("."));
     let dir = match safe_subfolder {
@@ -1317,16 +1381,18 @@ fn unique_output_path_in_dir(
         .filter(|s| !s.is_empty())
         .unwrap_or("belge");
     let first = dir.join(format!("{}{}.{}", stem, suffix, ext));
-    if !first.exists() {
+    if try_reserve_or_check(&first, reserve) {
         return first;
     }
     for n in 2..=9999 {
         let candidate = dir.join(format!("{}{} ({}).{}", stem, suffix, n, ext));
-        if !candidate.exists() {
+        if try_reserve_or_check(&candidate, reserve) {
             return candidate;
         }
     }
-    dir.join(format!("{}{}_{}.{}", stem, suffix, std::process::id(), ext))
+    let fallback = dir.join(format!("{}{}_{}.{}", stem, suffix, std::process::id(), ext));
+    let _ = try_reserve_or_check(&fallback, reserve);
+    fallback
 }
 
 fn render_single_pdf_page_image(
@@ -1353,13 +1419,13 @@ fn render_single_pdf_page_image(
         let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
         enc.encode(&rgb, w as u32, h as u32, image::ExtendedColorType::Rgb8)
             .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
-        std::fs::write(target, jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
+        write_bytes_atomic(target, &jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
     } else {
         let mut png = Vec::new();
         let enc = PngEncoder::new(&mut png);
         enc.write_image(&rgba, w as u32, h as u32, ColorType::Rgba8.into())
             .map_err(|e| format!("PNG kodlama hatası: {}", e))?;
-        std::fs::write(target, png).map_err(|e| format!("PNG yazılamadı: {}", e))
+        write_bytes_atomic(target, &png).map_err(|e| format!("PNG yazılamadı: {}", e))
     }
 }
 
@@ -1396,7 +1462,7 @@ fn convert_image_file(
             let mut enc = JpegEncoder::new_with_quality(&mut jpg, quality);
             enc.encode(&rgb, iw, ih, image::ExtendedColorType::Rgb8)
                 .map_err(|e| format!("JPEG kodlama hatası: {}", e))?;
-            std::fs::write(target, jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
+            write_bytes_atomic(target, &jpg).map_err(|e| format!("JPEG yazılamadı: {}", e))
         }
         ImageFormat::Ico => {
             let resized = if img.width() > 256 || img.height() > 256 {
@@ -1404,16 +1470,28 @@ fn convert_image_file(
             } else {
                 img
             };
+            let mut buf = Cursor::new(Vec::new());
             DynamicImage::ImageRgba8(resized.to_rgba8())
-                .save_with_format(target, ImageFormat::Ico)
+                .write_to(&mut buf, ImageFormat::Ico)
+                .map_err(|e| format!("ICO kodlanamadı: {}", e))?;
+            write_bytes_atomic(target, &buf.into_inner())
                 .map_err(|e| format!("ICO kaydedilemedi: {}", e))
         }
-        ImageFormat::Bmp | ImageFormat::WebP => normalize_image_to_8bit(img)
-            .save_with_format(target, format)
-            .map_err(|e| format!("Görsel kaydedilemedi: {}", e)),
-        other => img
-            .save_with_format(target, other)
-            .map_err(|e| format!("Görsel kaydedilemedi: {}", e)),
+        ImageFormat::Bmp | ImageFormat::WebP => {
+            let mut buf = Cursor::new(Vec::new());
+            normalize_image_to_8bit(img)
+                .write_to(&mut buf, format)
+                .map_err(|e| format!("Görsel kodlanamadı: {}", e))?;
+            write_bytes_atomic(target, &buf.into_inner())
+                .map_err(|e| format!("Görsel kaydedilemedi: {}", e))
+        }
+        other => {
+            let mut buf = Cursor::new(Vec::new());
+            img.write_to(&mut buf, other)
+                .map_err(|e| format!("Görsel kodlanamadı: {}", e))?;
+            write_bytes_atomic(target, &buf.into_inner())
+                .map_err(|e| format!("Görsel kaydedilemedi: {}", e))
+        }
     }
 }
 
@@ -1432,6 +1510,55 @@ fn decode_xml_entities(s: &str) -> String {
                     "quot" => Some('"'),
                     "apos" => Some('\''),
                     "nbsp" => Some(' '),
+                    // Türkçe, Latin-1 ve yaygın tipografik HTML5 adlandırılmış varlıkları
+                    "ccedil" => Some('ç'),
+                    "Ccedil" => Some('Ç'),
+                    "ouml" => Some('ö'),
+                    "Ouml" => Some('Ö'),
+                    "uuml" => Some('ü'),
+                    "Uuml" => Some('Ü'),
+                    "gbreve" => Some('ğ'),
+                    "Gbreve" => Some('Ğ'),
+                    "scedil" => Some('ş'),
+                    "Scedil" => Some('Ş'),
+                    "Idot" => Some('İ'),
+                    "inodot" => Some('ı'),
+                    "aacute" => Some('á'),
+                    "Aacute" => Some('Á'),
+                    "eacute" => Some('é'),
+                    "Eacute" => Some('É'),
+                    "iacute" => Some('í'),
+                    "Iacute" => Some('Í'),
+                    "oacute" => Some('ó'),
+                    "Oacute" => Some('Ó'),
+                    "uacute" => Some('ú'),
+                    "Uacute" => Some('Ú'),
+                    "acirc" => Some('â'),
+                    "Acirc" => Some('Â'),
+                    "icirc" => Some('î'),
+                    "Icirc" => Some('Î'),
+                    "ucirc" => Some('û'),
+                    "Ucirc" => Some('Û'),
+                    "rsquo" => Some('’'),
+                    "lsquo" => Some('‘'),
+                    "rdquo" => Some('”'),
+                    "ldquo" => Some('“'),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "hellip" => Some('…'),
+                    "bull" => Some('•'),
+                    "euro" => Some('€'),
+                    "copy" => Some('©'),
+                    "reg" => Some('®'),
+                    "trade" => Some('™'),
+                    "deg" => Some('°'),
+                    "plusmn" => Some('±'),
+                    "times" => Some('×'),
+                    "divide" => Some('÷'),
+                    "laquo" => Some('«'),
+                    "raquo" => Some('»'),
+                    "sect" => Some('§'),
+                    "para" => Some('¶'),
                     _ if ent.starts_with("#x") || ent.starts_with("#X") => {
                         u32::from_str_radix(&ent[2..], 16)
                             .ok()
@@ -1476,6 +1603,7 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
     let mut in_t = false;
     let mut del_depth: usize = 0;
     let mut instr_depth: usize = 0;
+    let mut ppr_depth: usize = 0;
     let mut tc_depth: usize = 0;
     let mut tc_in_row_count: usize = 0;
     let mut para_in_cell_count: usize = 0;
@@ -1483,7 +1611,7 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
     for ch in xml.chars() {
         if ch == '<' {
             if !buf.is_empty() {
-                if in_t && del_depth == 0 && instr_depth == 0 {
+                if in_t && del_depth == 0 && instr_depth == 0 && ppr_depth == 0 {
                     out.push_str(&decode_xml_entities(&buf));
                 }
                 buf.clear();
@@ -1507,6 +1635,8 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
                 (true, _, "w:del" | "w:delText") => del_depth = del_depth.saturating_sub(1),
                 (false, false, "w:instrText") => instr_depth += 1,
                 (true, _, "w:instrText") => instr_depth = instr_depth.saturating_sub(1),
+                (false, false, "w:pPr" | "w:tabs") => ppr_depth += 1,
+                (true, _, "w:pPr" | "w:tabs") => ppr_depth = ppr_depth.saturating_sub(1),
                 (false, false, "w:tr") if del_depth == 0 && instr_depth == 0 => {
                     tc_in_row_count = 0;
                 }
@@ -1535,14 +1665,14 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
                 (true, _, "w:tr") if del_depth == 0 && instr_depth == 0 => {
                     out.push('\n');
                 }
-                (false, _, "w:br") if del_depth == 0 && instr_depth == 0 => {
+                (false, _, "w:br") if del_depth == 0 && instr_depth == 0 && ppr_depth == 0 => {
                     if tc_depth == 0 {
                         out.push('\n');
                     } else {
                         out.push(' ');
                     }
                 }
-                (false, _, "w:tab") if del_depth == 0 && instr_depth == 0 => {
+                (false, _, "w:tab") if del_depth == 0 && instr_depth == 0 && ppr_depth == 0 => {
                     out.push('\t');
                 }
                 _ => {}
@@ -1822,9 +1952,39 @@ pub(crate) fn parse_rtf_to_text_turkish(raw: &str) -> String {
     out.trim().to_string()
 }
 
+/// macOS/NFD birleşik Türkçe karakter dizilerini (`S`+U+0327 → `Ş`, `G`+U+0306 → `Ğ`, `I`+U+0307 → `İ` vb.) NFC'ye birleştirir.
+pub(crate) fn normalize_turkish_nfc(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let combined = match (ch, chars.peek().copied()) {
+            ('S', Some('\u{0327}')) => Some('Ş'),
+            ('s', Some('\u{0327}')) => Some('ş'),
+            ('C', Some('\u{0327}')) => Some('Ç'),
+            ('c', Some('\u{0327}')) => Some('ç'),
+            ('G', Some('\u{0306}')) => Some('Ğ'),
+            ('g', Some('\u{0306}')) => Some('ğ'),
+            ('I', Some('\u{0307}')) => Some('İ'),
+            ('O', Some('\u{0308}')) => Some('Ö'),
+            ('o', Some('\u{0308}')) => Some('ö'),
+            ('U', Some('\u{0308}')) => Some('Ü'),
+            ('u', Some('\u{0308}')) => Some('ü'),
+            _ => None,
+        };
+        if let Some(c) = combined {
+            chars.next();
+            out.push(c);
+        } else if !matches!(ch, '\u{0306}' | '\u{0307}' | '\u{0308}' | '\u{0327}') {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(text.len());
-    for ch in text.chars() {
+    let nfc = normalize_turkish_nfc(text);
+    let mut out = Vec::with_capacity(nfc.len());
+    for ch in nfc.chars() {
         match ch {
             '\t' => out.extend_from_slice(b"    "),
             '\r' | '\n' => out.push(b' '),
@@ -1842,6 +2002,7 @@ pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
             'ı' => out.push(0xFD),
             'Ş' => out.push(0xDE),
             'ş' => out.push(0xFE),
+            '₺' => out.extend_from_slice(b"TL"),
             '€' => out.push(0x80),
             '…' => out.push(0x85),
             '–' => out.push(0x96),
@@ -1865,9 +2026,24 @@ pub(crate) fn encode_pdf_turkish_winansi(text: &str) -> Vec<u8> {
     out
 }
 
-fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
+fn estimate_helvetica_char_pt(ch: char, font_pt: f32) -> f32 {
+    let em = match ch {
+        ' ' | '\t' => 0.28,
+        'i' | 'l' | 'ı' | 'I' | 'İ' | 'j' | 't' | 'f' | 'r' | '.' | ',' | ':' | ';' | '!' | '|'
+        | '\'' | '`' => 0.34,
+        '(' | ')' | '[' | ']' | '{' | '}' | '/' | '\\' | '-' | '1' => 0.39,
+        'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' | '—' => 0.84,
+        '₺' => 1.15, // "TL" yedeği 2 büyük harf genişliğindedir
+        c if c.is_uppercase() => 0.72,
+        c if c.is_ascii_digit() => 0.58,
+        _ => 0.56,
+    };
+    em * font_pt
+}
+
+fn wrap_text_lines_pt(text: &str, max_width_pt: f32, font_pt: f32) -> Vec<String> {
     let mut lines = Vec::new();
-    let normalized = text
+    let normalized = normalize_turkish_nfc(text)
         .replace("\r\n", "\n")
         .replace('\r', "\n")
         .replace('\t', "    ");
@@ -1877,26 +2053,30 @@ fn wrap_text_lines(text: &str, max_chars: usize) -> Vec<String> {
             continue;
         }
         let mut current = String::new();
-        let mut cur_len = 0usize;
+        let mut cur_pt = 0.0_f32;
         for word in raw_line.split_inclusive(' ') {
-            let wlen = word.chars().count();
-            if cur_len > 0 && cur_len + wlen > max_chars {
+            let w_pt: f32 = word
+                .chars()
+                .map(|c| estimate_helvetica_char_pt(c, font_pt))
+                .sum();
+            if cur_pt > 0.0 && cur_pt + w_pt > max_width_pt {
                 lines.push(current.trim_end().to_string());
                 current.clear();
-                cur_len = 0;
+                cur_pt = 0.0;
             }
-            if wlen > max_chars {
+            if w_pt > max_width_pt {
                 for ch in word.chars() {
-                    if cur_len >= max_chars {
+                    let ch_pt = estimate_helvetica_char_pt(ch, font_pt);
+                    if cur_pt > 0.0 && cur_pt + ch_pt > max_width_pt {
                         lines.push(std::mem::take(&mut current));
-                        cur_len = 0;
+                        cur_pt = 0.0;
                     }
                     current.push(ch);
-                    cur_len += 1;
+                    cur_pt += ch_pt;
                 }
             } else {
                 current.push_str(word);
-                cur_len += wlen;
+                cur_pt += w_pt;
             }
         }
         if !current.is_empty() {
@@ -1939,14 +2119,22 @@ pub fn export_plain_text_to_pdf(text: &str, title: &str, target: &Path) -> Resul
         "Encoding" => encoding_id,
     });
 
-    let wrapped = wrap_text_lines(text, 84);
     let page_w = 595.28_f32;
     let page_h = 841.89_f32;
     let margin_x = 54.0_f32;
     let margin_top = 58.0_f32;
     let margin_bottom = 52.0_f32;
     let line_h = 15.0_f32;
+    let mut wrapped = wrap_text_lines_pt(text, page_w - margin_x * 2.0, 10.5);
     let lines_per_page = ((page_h - margin_top - margin_bottom - 24.0) / line_h).floor().max(1.0) as usize;
+    let max_lines = lines_per_page.saturating_mul(MAX_EXPORT_PDF_PAGES);
+    if wrapped.len() > max_lines {
+        wrapped.truncate(max_lines.saturating_sub(1));
+        wrapped.push(format!(
+            "[Belge {} sayfa güvenlik sınırına ulaştı; devamı kırpıldı.]",
+            MAX_EXPORT_PDF_PAGES
+        ));
+    }
     let total_pages = wrapped.len().div_ceil(lines_per_page).max(1);
 
     let mut kids: Vec<Object> = Vec::with_capacity(total_pages);
@@ -2047,7 +2235,7 @@ pub fn export_plain_text_to_pdf(text: &str, title: &str, target: &Path) -> Resul
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| format!("PDF oluşturulamadı: {}", e))?;
-    std::fs::write(target, out).map_err(|e| format!("PDF yazılamadı: {}", e))
+    write_bytes_atomic(target, &out).map_err(|e| format!("PDF yazılamadı: {}", e))
 }
 
 fn export_plain_text_to_docx(text: &str, target: &Path) -> Result<(), String> {
@@ -2089,7 +2277,7 @@ fn export_plain_text_to_docx(text: &str, target: &Path) -> Result<(), String> {
         }
         zip.finish().map_err(|e| format!("DOCX kapatılamadı: {}", e))?;
     }
-    std::fs::write(target, buf.into_inner())
+    write_bytes_atomic(target, &buf.into_inner())
         .map_err(|e| format!("DOCX kaydedilemedi: {}", e))
 }
 
@@ -2113,7 +2301,27 @@ fn export_plain_text_to_html(text: &str, title: &str, target: &Path) -> Result<(
         xml_escape(title),
         paras
     );
-    std::fs::write(target, html.as_bytes()).map_err(|e| format!("HTML yazılamadı: {}", e))
+    write_bytes_atomic(target, html.as_bytes()).map_err(|e| format!("HTML yazılamadı: {}", e))
+}
+
+fn with_reserved_output<T, F>(
+    source: &Path,
+    suffix: &str,
+    ext: &str,
+    subfolder: Option<&str>,
+    f: F,
+) -> Result<(PathBuf, T), String>
+where
+    F: FnOnce(&Path) -> Result<T, String>,
+{
+    let out = unique_output_path_with_subfolder(source, suffix, ext, subfolder)?;
+    match f(&out) {
+        Ok(val) => Ok((out, val)),
+        Err(e) => {
+            let _ = std::fs::remove_file(&out);
+            Err(e)
+        }
+    }
 }
 
 /// Seçilen çark hedefini kaynak dosyanın yanına yeni dosya olarak dönüştürür ve çıktı yolunu döndürür.
@@ -2141,15 +2349,17 @@ pub fn execute_quick_convert_with_options(
         QuickTargetKind::PdfToDocx => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
             let page_count = pdf_page_count_from_slice(&raw)?;
-            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
-            export_pdf_bytes_to_docx(&raw, page_count, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "docx", sub, |p| {
+                export_pdf_bytes_to_docx(&raw, page_count, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::PdfToTxt => {
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
             let page_count = pdf_page_count_from_slice(&raw)?;
-            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
-            export_pdf_bytes_to_txt(&raw, page_count, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "txt", sub, |p| {
+                export_pdf_bytes_to_txt(&raw, page_count, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::PdfToHtml => {
@@ -2157,8 +2367,9 @@ pub fn execute_quick_convert_with_options(
             let page_count = pdf_page_count_from_slice(&raw)?;
             let texts = extract_all_pages_text_from_slice(&raw, page_count)?;
             let joined = texts.join("\n\n");
-            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
-            export_plain_text_to_html(&joined, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "html", sub, |p| {
+                export_plain_text_to_html(&joined, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::PdfToPng | QuickTargetKind::PdfToJpg => {
@@ -2168,19 +2379,21 @@ pub fn execute_quick_convert_with_options(
             let data = Arc::new(raw);
             if page_count == 1 {
                 let ext = if as_jpeg { "jpg" } else { "png" };
-                let out = unique_output_path_with_subfolder(source, "", ext, sub)?;
-                render_single_pdf_page_image(data, &out, as_jpeg, opts.jpeg_quality)?;
+                let (out, ()) = with_reserved_output(source, "", ext, sub, |p| {
+                    render_single_pdf_page_image(data, p, as_jpeg, opts.jpeg_quality)
+                })?;
                 Ok(out)
             } else {
                 let suffix = if as_jpeg { "_jpg" } else { "_png" };
-                let out = unique_output_path_with_subfolder(source, suffix, "zip", sub)?;
-                export_pdf_bytes_to_images_zip_with_quality(
-                    data,
-                    page_count,
-                    &out,
-                    as_jpeg,
-                    opts.jpeg_quality,
-                )?;
+                let (out, ()) = with_reserved_output(source, suffix, "zip", sub, |p| {
+                    export_pdf_bytes_to_images_zip_with_quality(
+                        data,
+                        page_count,
+                        p,
+                        as_jpeg,
+                        opts.jpeg_quality,
+                    )
+                })?;
                 Ok(out)
             }
         }
@@ -2188,9 +2401,10 @@ pub fn execute_quick_convert_with_options(
             let raw = std::fs::read(source).map_err(|e| format!("PDF okunamadı: {}", e))?;
             let compressed = compress_pdf_bytes(&raw, opts.compress_preset)
                 .or_else(|_| compress_pdf_bytes(&raw, CompressionPreset::Low))?;
-            let out = unique_output_path_with_subfolder(source, "_sikistirilmis", "pdf", sub)?;
-            std::fs::write(&out, compressed.0)
-                .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
+            let (out, ()) = with_reserved_output(source, "_sikistirilmis", "pdf", sub, |p| {
+                write_bytes_atomic(p, &compressed.0)
+                    .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))
+            })?;
             Ok(out)
         }
         QuickTargetKind::PdfOcr => {
@@ -2204,91 +2418,104 @@ pub fn execute_quick_convert_with_options(
                 }
                 return Err("OCR çıktısı oluşturulamadı.".to_string());
             };
-            let out = unique_output_path_with_subfolder(source, "_ocr", "pdf", sub)?;
-            std::fs::write(&out, bytes)
-                .map_err(|e| format!("OCR PDF kaydedilemedi: {}", e))?;
+            let (out, ()) = with_reserved_output(source, "_ocr", "pdf", sub, |p| {
+                write_bytes_atomic(p, &bytes).map_err(|e| format!("OCR PDF kaydedilemedi: {}", e))
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToPdf => {
-            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
-            export_images_to_pdf(&[source.to_path_buf()], &out)?;
+            let (out, ()) = with_reserved_output(source, "", "pdf", sub, |p| {
+                export_images_to_pdf(&[source.to_path_buf()], p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToPng => {
-            let out = unique_output_path_with_subfolder(source, "", "png", sub)?;
-            convert_image_file(source, &out, ImageFormat::Png, opts.jpeg_quality)?;
+            let (out, ()) = with_reserved_output(source, "", "png", sub, |p| {
+                convert_image_file(source, p, ImageFormat::Png, opts.jpeg_quality)
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToJpg => {
-            let out = unique_output_path_with_subfolder(source, "", "jpg", sub)?;
-            convert_image_file(source, &out, ImageFormat::Jpeg, opts.jpeg_quality)?;
+            let (out, ()) = with_reserved_output(source, "", "jpg", sub, |p| {
+                convert_image_file(source, p, ImageFormat::Jpeg, opts.jpeg_quality)
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToWebp => {
-            let out = unique_output_path_with_subfolder(source, "", "webp", sub)?;
-            convert_image_file(source, &out, ImageFormat::WebP, opts.jpeg_quality)?;
+            let (out, ()) = with_reserved_output(source, "", "webp", sub, |p| {
+                convert_image_file(source, p, ImageFormat::WebP, opts.jpeg_quality)
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToBmp => {
-            let out = unique_output_path_with_subfolder(source, "", "bmp", sub)?;
-            convert_image_file(source, &out, ImageFormat::Bmp, opts.jpeg_quality)?;
+            let (out, ()) = with_reserved_output(source, "", "bmp", sub, |p| {
+                convert_image_file(source, p, ImageFormat::Bmp, opts.jpeg_quality)
+            })?;
             Ok(out)
         }
         QuickTargetKind::ImageToIco => {
-            let out = unique_output_path_with_subfolder(source, "", "ico", sub)?;
-            convert_image_file(source, &out, ImageFormat::Ico, opts.jpeg_quality)?;
+            let (out, ()) = with_reserved_output(source, "", "ico", sub, |p| {
+                convert_image_file(source, p, ImageFormat::Ico, opts.jpeg_quality)
+            })?;
             Ok(out)
         }
         QuickTargetKind::TextToPdf => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
-            export_plain_text_to_pdf(&clean, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "pdf", sub, |p| {
+                export_plain_text_to_pdf(&clean, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::TextToDocx => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
-            export_plain_text_to_docx(&clean, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "docx", sub, |p| {
+                export_plain_text_to_docx(&clean, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::TextToTxt => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             let mut content = String::from("\u{FEFF}");
             content.push_str(&clean);
-            std::fs::write(&out, content.as_bytes())
-                .map_err(|e| format!("TXT kaydedilemedi: {}", e))?;
+            let (out, ()) = with_reserved_output(source, "", "txt", sub, |p| {
+                write_bytes_atomic(p, content.as_bytes())
+                    .map_err(|e| format!("TXT kaydedilemedi: {}", e))
+            })?;
             Ok(out)
         }
         QuickTargetKind::TextToHtml => {
             let raw = read_text_file_turkish(source)?;
             let clean = strip_html_or_rtf_to_text(source, &raw);
-            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
-            export_plain_text_to_html(&clean, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "html", sub, |p| {
+                export_plain_text_to_html(&clean, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::DocxToPdf => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
-            export_plain_text_to_pdf(&text, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "pdf", sub, |p| {
+                export_plain_text_to_pdf(&text, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::DocxToTxt => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
             let mut content = String::from("\u{FEFF}");
             content.push_str(&text);
-            std::fs::write(&out, content.as_bytes())
-                .map_err(|e| format!("TXT kaydedilemedi: {}", e))?;
+            let (out, ()) = with_reserved_output(source, "", "txt", sub, |p| {
+                write_bytes_atomic(p, content.as_bytes())
+                    .map_err(|e| format!("TXT kaydedilemedi: {}", e))
+            })?;
             Ok(out)
         }
         QuickTargetKind::DocxToHtml => {
             let text = extract_text_from_docx(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
-            export_plain_text_to_html(&text, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "html", sub, |p| {
+                export_plain_text_to_html(&text, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::CsvToXlsx => {
@@ -2298,45 +2525,55 @@ pub fn execute_quick_convert_with_options(
             } else {
                 None
             };
-            let rows = parse_delimited_text_with_sep(&raw, forced_sep);
-            let out = unique_output_path_with_subfolder(source, "", "xlsx", sub)?;
-            export_rows_to_xlsx(title, &rows, &out)?;
+            let detected_sep = forced_sep.unwrap_or_else(|| {
+                detect_delimiter_outside_quotes(raw.strip_prefix('\u{FEFF}').unwrap_or(&raw))
+            });
+            let rows = parse_delimited_text_with_sep(&raw, Some(detected_sep));
+            let (out, ()) = with_reserved_output(source, "", "xlsx", sub, |p| {
+                export_rows_to_xlsx_for_sep(title, &rows, p, detected_sep)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToPdf => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "pdf", sub)?;
-            export_sheets_to_pdf(&sheets, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "pdf", sub, |p| {
+                export_sheets_to_pdf(&sheets, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToCsv => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "csv", sub)?;
-            export_sheets_to_csv(&sheets, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "csv", sub, |p| {
+                export_sheets_to_csv(&sheets, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToHtml => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "html", sub)?;
-            export_sheets_to_html(&sheets, title, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "html", sub, |p| {
+                export_sheets_to_html(&sheets, title, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToDocx => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "docx", sub)?;
-            export_sheets_to_docx(&sheets, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "docx", sub, |p| {
+                export_sheets_to_docx(&sheets, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToTxt => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "txt", sub)?;
-            export_sheets_to_txt(&sheets, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "txt", sub, |p| {
+                export_sheets_to_txt(&sheets, p)
+            })?;
             Ok(out)
         }
         QuickTargetKind::XlsxToJson => {
             let sheets = read_xlsx_sheets(source)?;
-            let out = unique_output_path_with_subfolder(source, "", "json", sub)?;
-            export_sheets_to_json(&sheets, &out)?;
+            let (out, ()) = with_reserved_output(source, "", "json", sub, |p| {
+                export_sheets_to_json(&sheets, p)
+            })?;
             Ok(out)
         }
         batch_kind => {
@@ -2497,8 +2734,10 @@ pub fn execute_batch_quick_convert_with_options(
 
     match kind {
         QuickTargetKind::BatchMergePdfs => {
-            let out = unique_output_path_with_subfolder(&sources[0], "_birlestirilmis", "pdf", sub)?;
-            let pages = merge_pdf_files_to_path(sources, &out)?;
+            let (out, pages) =
+                with_reserved_output(&sources[0], "_birlestirilmis", "pdf", sub, |p| {
+                    merge_pdf_files_to_path(sources, p)
+                })?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
                 outputs: vec![out],
@@ -2508,8 +2747,9 @@ pub fn execute_batch_quick_convert_with_options(
             })
         }
         QuickTargetKind::BatchImagesToPdf => {
-            let out = unique_output_path_with_subfolder(&sources[0], "_gorseller", "pdf", sub)?;
-            export_images_to_pdf(sources, &out)?;
+            let (out, ()) = with_reserved_output(&sources[0], "_gorseller", "pdf", sub, |p| {
+                export_images_to_pdf(sources, p)
+            })?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
                 outputs: vec![out],
@@ -2544,8 +2784,8 @@ pub fn execute_batch_quick_convert_with_options(
             drop(guard);
             let mut ws = PdfWorkspace::default();
             let pages = ws.merge_pdf_byte_list(&pdf_bytes_list, None)?;
-            let out = unique_output_path_with_subfolder(&sources[0], "_birlestirilmis", "pdf", sub)?;
-            ws.save_to(&out)?;
+            let (out, ()) =
+                with_reserved_output(&sources[0], "_birlestirilmis", "pdf", sub, |p| ws.save_to(p))?;
             Ok(BatchConvertResult {
                 primary_output: out.clone(),
                 outputs: vec![out],
@@ -2566,10 +2806,11 @@ pub fn execute_batch_quick_convert_with_options(
                             .or_else(|_| compress_pdf_bytes_batch(&raw))
                     })
                     .and_then(|comp| {
-                        let out =
-                            unique_output_path_with_subfolder(src, "_sikistirilmis", "pdf", sub)?;
-                        std::fs::write(&out, comp)
-                            .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))?;
+                        let (out, ()) =
+                            with_reserved_output(src, "_sikistirilmis", "pdf", sub, |p| {
+                                write_bytes_atomic(p, &comp)
+                                    .map_err(|e| format!("Sıkıştırılmış PDF kaydedilemedi: {}", e))
+                            })?;
                         Ok(out)
                     }) {
                     Ok(out) => outputs.push(out),
@@ -2937,9 +3178,276 @@ pub(crate) fn parse_shared_strings_xml(xml: &str) -> Vec<String> {
     out
 }
 
+#[derive(Clone, Debug, Default)]
+struct XlsxStyles {
+    /// `cellXfs` index -> `numFmtId`
+    xf_num_fmts: Vec<u32>,
+    /// Custom `numFmtId` -> `formatCode`
+    custom_fmts: HashMap<u32, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum XlsxNumFmtKind {
+    General,
+    Date { with_time: bool },
+    TimeOnly,
+    Percent,
+}
+
+fn classify_xlsx_num_fmt(styles: &XlsxStyles, style_idx: Option<usize>) -> XlsxNumFmtKind {
+    let Some(idx) = style_idx else {
+        return XlsxNumFmtKind::General;
+    };
+    let Some(&fmt_id) = styles.xf_num_fmts.get(idx) else {
+        return XlsxNumFmtKind::General;
+    };
+    match fmt_id {
+        9 | 10 => return XlsxNumFmtKind::Percent,
+        14..=17 => return XlsxNumFmtKind::Date { with_time: false },
+        18..=21 | 45..=47 => return XlsxNumFmtKind::TimeOnly,
+        22 => return XlsxNumFmtKind::Date { with_time: true },
+        _ => {}
+    }
+    if let Some(code) = styles.custom_fmts.get(&fmt_id) {
+        // İlk (pozitif) bölümdeki tırnak/köşeli parantez dışındaki biçim belirteçlerini incele
+        let section = code.split(';').next().unwrap_or(code);
+        let mut clean = String::new();
+        let mut in_quotes = false;
+        let mut in_bracket = false;
+        let mut bracket_buf = String::new();
+        let mut has_elapsed_time = false;
+        let mut escaped = false;
+        for ch in section.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                in_quotes = !in_quotes;
+                continue;
+            }
+            if in_quotes {
+                continue;
+            }
+            if ch == '[' {
+                in_bracket = true;
+                bracket_buf.clear();
+                continue;
+            }
+            if ch == ']' {
+                in_bracket = false;
+                let lb = bracket_buf.to_ascii_lowercase();
+                if matches!(lb.as_str(), "h" | "hh" | "m" | "mm" | "s" | "ss") {
+                    has_elapsed_time = true;
+                }
+                bracket_buf.clear();
+                continue;
+            }
+            if in_bracket {
+                bracket_buf.push(ch);
+            } else {
+                clean.push(ch.to_ascii_lowercase());
+            }
+        }
+        if clean.contains('%') {
+            return XlsxNumFmtKind::Percent;
+        }
+        // Sayı yer tutucusu (`#` veya `0`) içeren biçimler (ör. `#,##0.00 USD`, `#,##0 TRY`, `#,##0 adet`)
+        // tarih değil sayısal biçimdir! Yalnızca `hh:mm:ss.00` gibi saniye kesirli saat biçimlerine izin ver.
+        let has_numeric_placeholder = clean.contains('#')
+            || (clean.contains('0') && !clean.contains(':'));
+        if has_numeric_placeholder {
+            return XlsxNumFmtKind::General;
+        }
+        let has_date = clean.contains('y') || clean.contains('d');
+        let has_time = has_elapsed_time || clean.contains('h') || clean.contains('s');
+        if has_date {
+            return XlsxNumFmtKind::Date {
+                with_time: has_time,
+            };
+        }
+        if has_time {
+            return XlsxNumFmtKind::TimeOnly;
+        }
+    }
+    XlsxNumFmtKind::General
+}
+
+fn parse_xlsx_styles_xml(xml: &str) -> XlsxStyles {
+    let mut styles = XlsxStyles::default();
+    if let Some(nf_start) = xml.find("<numFmts") {
+        let rest = &xml[nf_start..];
+        let end = rest.find("</numFmts>").unwrap_or(rest.len());
+        let mut scan = &rest[..end];
+        while let Some(pos) = scan.find("<numFmt") {
+            let cand = &scan[pos..];
+            let nb = cand.as_bytes().get(7).copied().unwrap_or(b' ');
+            if nb != b' ' && nb != b'>' && nb != b'/' {
+                scan = &cand[7..];
+                continue;
+            }
+            let Some(gt) = cand.find('>') else { break };
+            let tag = &cand[..gt];
+            if let (Some(id_s), Some(code)) = (xml_attr(tag, "numFmtId"), xml_attr(tag, "formatCode"))
+            {
+                if let Ok(id) = id_s.trim().parse::<u32>() {
+                    styles.custom_fmts.insert(id, decode_xml_entities(code));
+                }
+            }
+            scan = &cand[gt + 1..];
+        }
+    }
+    if let Some(xfs_start) = xml.find("<cellXfs") {
+        let rest = &xml[xfs_start..];
+        let end = rest.find("</cellXfs>").unwrap_or(rest.len());
+        let mut scan = &rest[..end];
+        while let Some(pos) = scan.find("<xf") {
+            let cand = &scan[pos..];
+            let nb = cand.as_bytes().get(3).copied().unwrap_or(b' ');
+            if nb != b' ' && nb != b'>' && nb != b'/' {
+                scan = &cand[3..];
+                continue;
+            }
+            let Some(gt) = cand.find('>') else { break };
+            let tag = &cand[..gt];
+            let fmt_id = xml_attr(tag, "numFmtId")
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            styles.xf_num_fmts.push(fmt_id);
+            scan = &cand[gt + 1..];
+        }
+    }
+    styles
+}
+
+fn format_excel_serial_time(serial: f64) -> Option<String> {
+    if !serial.is_finite() || serial < 0.0 || serial > 2_958_465.0 {
+        return None;
+    }
+    let total_secs = ((serial.fract().max(0.0)) * 86400.0).round() as u32 % 86400;
+    let hh = total_secs / 3600;
+    let mm = (total_secs % 3600) / 60;
+    let ss = total_secs % 60;
+    if ss > 0 {
+        Some(format!("{:02}:{:02}:{:02}", hh, mm, ss))
+    } else {
+        Some(format!("{:02}:{:02}", hh, mm))
+    }
+}
+
+/// Excel 1900 seri tarih numarasını (1900 artık yıl hatası dahil) `GG.AA.YYYY` biçimine çevirir.
+fn format_excel_serial_date(serial: f64, with_time: bool) -> Option<String> {
+    if !serial.is_finite() || serial < 0.0 || serial > 2_958_465.0 {
+        return None;
+    }
+    let mut whole_days = serial.floor() as i64;
+    let frac = (serial - whole_days as f64).max(0.0);
+    let mut total_secs = if with_time {
+        (frac * 86400.0).round() as i64
+    } else {
+        0
+    };
+    if total_secs >= 86400 {
+        whole_days += total_secs / 86400;
+        total_secs %= 86400;
+    }
+    // Excel 1900 sisteminde 60. gün var olmayan 29.02.1900'dur; 61+ için 1 gün düşülür.
+    // 1899-12-31 = Unix epoch - 25568 gün; 1900-01-01 (seri=1) = -25567.
+    let adj_days = if whole_days >= 60 {
+        whole_days - 1
+    } else {
+        whole_days
+    };
+    // Civil date from days since 1970-01-01 (Howard Hinnant algoritması)
+    let z = (adj_days - 25568) + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    if with_time && (frac > 1e-6 || total_secs > 0) {
+        let hh = (total_secs / 3600) % 24;
+        let mm = (total_secs % 3600) / 60;
+        Some(format!("{:02}.{:02}.{:04} {:02}:{:02}", d, m, y, hh, mm))
+    } else {
+        Some(format!("{:02}.{:02}.{:04}", d, m, y))
+    }
+}
+
+fn format_xlsx_float_clean(n: f64) -> String {
+    if !n.is_finite() {
+        return String::new();
+    }
+    if n == 0.0 {
+        return "0".to_string();
+    }
+    let abs = n.abs();
+    if abs < 1e-6 || abs >= 1e15 {
+        return format!("{:e}", n);
+    }
+    if n.fract() == 0.0 {
+        return format!("{:.0}", n);
+    }
+    // 12 ondalık basamağa yuvarlayarak IEEE-754 gürültüsünü (`0.30000000000000004` → `0.3`) gider
+    let s = format!("{:.12}", n);
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        s
+    }
+}
+
+fn format_xlsx_numeric_value(raw_v: &str, styles: &XlsxStyles, style_idx: Option<usize>) -> String {
+    let trimmed = raw_v.trim();
+    let Ok(num) = trimmed.parse::<f64>() else {
+        return trimmed.to_string();
+    };
+    if !num.is_finite() {
+        return trimmed.to_string();
+    }
+    match classify_xlsx_num_fmt(styles, style_idx) {
+        XlsxNumFmtKind::Date { with_time } => {
+            format_excel_serial_date(num, with_time).unwrap_or_else(|| format_xlsx_float_clean(num))
+        }
+        XlsxNumFmtKind::TimeOnly => {
+            format_excel_serial_time(num).unwrap_or_else(|| format_xlsx_float_clean(num))
+        }
+        XlsxNumFmtKind::Percent => {
+            let pct = num * 100.0;
+            let cleaned = if (pct - pct.round()).abs() < 1e-6 {
+                format!("{:.0}", pct.round())
+            } else {
+                let s = format!("{:.2}", pct);
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            };
+            format!("%{}", cleaned)
+        }
+        XlsxNumFmtKind::General => format_xlsx_float_clean(num),
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_xlsx_sheet_xml(
     xml: &str,
     shared: &[String],
+) -> Result<Vec<Vec<String>>, String> {
+    parse_xlsx_sheet_xml_with_styles(xml, shared, &XlsxStyles::default())
+}
+
+fn parse_xlsx_sheet_xml_with_styles(
+    xml: &str,
+    shared: &[String],
+    styles: &XlsxStyles,
 ) -> Result<Vec<Vec<String>>, String> {
     let mut rows: Vec<Vec<String>> = Vec::new();
     let mut rest = xml;
@@ -3006,6 +3514,7 @@ pub(crate) fn parse_xlsx_sheet_xml(
             }
             seq_col = col_idx + 1;
             let cell_type = xml_attr(c_tag, "t").unwrap_or("n");
+            let style_idx = xml_attr(c_tag, "s").and_then(|s| s.trim().parse::<usize>().ok());
 
             if self_closing {
                 c_scan = &cand[c_gt + 1..];
@@ -3072,6 +3581,7 @@ pub(crate) fn parse_xlsx_sheet_xml(
                             "YANLIŞ".to_string()
                         }
                     }
+                    ("n", Some(v)) => format_xlsx_numeric_value(&v, styles, style_idx),
                     (_, Some(v)) => v,
                     _ => String::new(),
                 }
@@ -3172,6 +3682,14 @@ pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, 
         Err(e) => return Err(format!("XLSX sharedStrings.xml okunamadı: {}", e)),
     };
 
+    let styles = match archive.by_name("xl/styles.xml") {
+        Ok(f) => {
+            let st_xml = read_zip_entry_to_string_capped(f, "xl/styles.xml")?;
+            parse_xlsx_styles_xml(&st_xml)
+        }
+        Err(_) => XlsxStyles::default(),
+    };
+
     // İlişki haritası (rId -> target path)
     let mut rel_map: HashMap<String, String> = HashMap::new();
     match archive.by_name("xl/_rels/workbook.xml.rels") {
@@ -3237,12 +3755,28 @@ pub fn read_xlsx_sheets(path: &Path) -> Result<Vec<(String, Vec<Vec<String>>)>, 
         return Err("XLSX içinde okunabilir çalışma sayfası bulunamadı.".to_string());
     }
 
+    if sheet_entries.len() > MAX_XLSX_SHEETS {
+        return Err(format!(
+            "XLSX çalışma sayfası sayısı güvenlik sınırını aşıyor (en fazla {} sayfa).",
+            MAX_XLSX_SHEETS
+        ));
+    }
+
     let mut out = Vec::with_capacity(sheet_entries.len());
+    let mut cumulative_cells: usize = 0;
     for (sheet_name, zip_path) in sheet_entries {
         match archive.by_name(&zip_path) {
             Ok(f) => {
                 let xml = read_zip_entry_to_string_capped(f, &sheet_name)?;
-                let rows = parse_xlsx_sheet_xml(&xml, &shared)?;
+                let rows = parse_xlsx_sheet_xml_with_styles(&xml, &shared, &styles)?;
+                let sheet_cells: usize = rows.iter().map(Vec::len).sum();
+                cumulative_cells = cumulative_cells.saturating_add(sheet_cells);
+                if cumulative_cells > MAX_XLSX_CELLS {
+                    return Err(format!(
+                        "XLSX toplam hücre sayısı güvenlik sınırını aşıyor (en fazla {} hücre).",
+                        MAX_XLSX_CELLS
+                    ));
+                }
                 out.push((sheet_name, rows));
             }
             Err(ZipError::FileNotFound) => {}
@@ -3283,7 +3817,7 @@ fn export_sheets_to_csv(sheets: &[(String, Vec<Vec<String>>)], target: &Path) ->
             out.push_str("\r\n");
         }
     }
-    std::fs::write(target, out.as_bytes()).map_err(|e| format!("CSV kaydedilemedi: {}", e))
+    write_bytes_atomic(target, out.as_bytes()).map_err(|e| format!("CSV kaydedilemedi: {}", e))
 }
 
 fn export_sheets_to_txt(sheets: &[(String, Vec<Vec<String>>)], target: &Path) -> Result<(), String> {
@@ -3301,7 +3835,7 @@ fn export_sheets_to_txt(sheets: &[(String, Vec<Vec<String>>)], target: &Path) ->
             out.push('\n');
         }
     }
-    std::fs::write(target, out.as_bytes()).map_err(|e| format!("TXT kaydedilemedi: {}", e))
+    write_bytes_atomic(target, out.as_bytes()).map_err(|e| format!("TXT kaydedilemedi: {}", e))
 }
 
 fn export_sheets_to_html(
@@ -3335,7 +3869,7 @@ fn export_sheets_to_html(
         xml_escape(title),
         sections
     );
-    std::fs::write(target, html.as_bytes()).map_err(|e| format!("HTML kaydedilemedi: {}", e))
+    write_bytes_atomic(target, html.as_bytes()).map_err(|e| format!("HTML kaydedilemedi: {}", e))
 }
 
 fn export_sheets_to_docx(
@@ -3417,7 +3951,7 @@ fn export_sheets_to_docx(
         }
         zip.finish().map_err(|e| format!("DOCX kapatılamadı: {}", e))?;
     }
-    std::fs::write(target, buf.into_inner()).map_err(|e| format!("DOCX kaydedilemedi: {}", e))
+    write_bytes_atomic(target, &buf.into_inner()).map_err(|e| format!("DOCX kaydedilemedi: {}", e))
 }
 
 fn export_sheets_to_json(
@@ -3428,15 +3962,23 @@ fn export_sheets_to_json(
         if rows.is_empty() {
             return serde_json::Value::Array(Vec::new());
         }
+        let mut seen_headers: HashMap<String, usize> = HashMap::new();
         let headers: Vec<String> = rows[0]
             .iter()
             .enumerate()
             .map(|(i, h)| {
                 let t = h.trim();
-                if t.is_empty() {
+                let base = if t.is_empty() {
                     format!("Sutun_{}", i + 1)
                 } else {
                     t.to_string()
+                };
+                let count = seen_headers.entry(base.clone()).or_insert(0);
+                *count += 1;
+                if *count == 1 {
+                    base
+                } else {
+                    format!("{}_{}", base, *count)
                 }
             })
             .collect();
@@ -3463,7 +4005,7 @@ fn export_sheets_to_json(
     };
     let pretty = serde_json::to_string_pretty(&root)
         .map_err(|e| format!("JSON oluşturulamadı: {}", e))?;
-    std::fs::write(target, pretty.as_bytes()).map_err(|e| format!("JSON kaydedilemedi: {}", e))
+    write_bytes_atomic(target, pretty.as_bytes()).map_err(|e| format!("JSON kaydedilemedi: {}", e))
 }
 
 /// XLSX çalışma sayfalarını ızgara çizgili, başlıklı, otomatik dikey/yatay A4 PDF 1.4 olarak dışa aktarır.
@@ -3640,6 +4182,12 @@ fn export_sheets_to_pdf(
                 y = y_bot;
             }
             page_specs.push((pw, ph, ops));
+            if page_specs.len() >= MAX_EXPORT_PDF_PAGES {
+                break;
+            }
+        }
+        if page_specs.len() >= MAX_EXPORT_PDF_PAGES {
+            break;
         }
     }
 
@@ -3688,7 +4236,7 @@ fn export_sheets_to_pdf(
     let mut out = Vec::new();
     doc.save_to(&mut out)
         .map_err(|e| format!("PDF oluşturulamadı: {}", e))?;
-    std::fs::write(target, out).map_err(|e| format!("PDF yazılamadı: {}", e))
+    write_bytes_atomic(target, &out).map_err(|e| format!("PDF yazılamadı: {}", e))
 }
 
 fn detect_delimiter_outside_quotes(text: &str) -> char {
@@ -3795,20 +4343,106 @@ pub(crate) fn parse_delimited_text_with_sep(raw: &str, forced_sep: Option<char>)
     rows
 }
 
-fn parse_xlsx_numeric_if_safe(val: &str) -> Option<f64> {
+fn parse_xlsx_numeric_if_safe_for_sep(val: &str, sep: char) -> Option<f64> {
     let t = val.trim();
     if t.is_empty() || t.starts_with('+') {
         return None;
     }
-    let unsigned = t.strip_prefix('-').unwrap_or(t);
-    if unsigned.starts_with('0') && unsigned != "0" && !unsigned.starts_with("0.") {
+    // Bilimsel gösterim gibi görünen ürün/parça kodlarını (`12E4`, `1e5`) metin olarak koru
+    if t.contains('e') || t.contains('E') {
         return None;
     }
-    let digit_count = unsigned.bytes().filter(|b| b.is_ascii_digit()).count();
+    let negative = t.starts_with('-');
+    let unsigned = t.strip_prefix('-').unwrap_or(t);
+    if unsigned.is_empty() {
+        return None;
+    }
+
+    // Türkçe `;` ayırıcılı CSV'de `.` binlik ayracı, `,` ondalık ayracıdır (`1.250` -> 1250, `1.250,50` -> 1250.5)
+    let normalized_unsigned = if sep == ';' {
+        if unsigned.contains(',') {
+            let mut parts = unsigned.split(',');
+            let int_part = parts.next()?;
+            let frac_part = parts.next()?;
+            if parts.next().is_some()
+                || int_part.is_empty()
+                || frac_part.is_empty()
+                || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            {
+                return None;
+            }
+            let clean_int = if int_part.contains('.') {
+                let groups: Vec<&str> = int_part.split('.').collect();
+                if groups.len() < 2
+                    || groups[0].is_empty()
+                    || groups[0].len() > 3
+                    || groups[0].starts_with('0')
+                    || !groups[0].bytes().all(|b| b.is_ascii_digit())
+                    || !groups[1..]
+                        .iter()
+                        .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return None;
+                }
+                groups.concat()
+            } else {
+                if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                int_part.to_string()
+            };
+            format!("{}.{}", clean_int, frac_part)
+        } else if unsigned.contains('.') {
+            let groups: Vec<&str> = unsigned.split('.').collect();
+            if groups.len() >= 2
+                && !groups[0].is_empty()
+                && groups[0].len() <= 3
+                && !groups[0].starts_with('0')
+                && groups[0].bytes().all(|b| b.is_ascii_digit())
+                && groups[1..]
+                    .iter()
+                    .all(|g| g.len() == 3 && g.bytes().all(|b| b.is_ascii_digit()))
+            {
+                // `1.250` veya `12.345.678` -> Türkçe binlik ayracı!
+                groups.concat()
+            } else {
+                // Noktalı ondalık ama sonu 0 bitiyorsa (ör. `3.10`) metin bırak
+                if unsigned.ends_with('0') {
+                    return None;
+                }
+                unsigned.to_string()
+            }
+        } else {
+            unsigned.to_string()
+        }
+    } else {
+        if let Some((_, frac)) = unsigned.split_once('.') {
+            if frac.ends_with('0') {
+                return None;
+            }
+        }
+        unsigned.to_string()
+    };
+
+    if normalized_unsigned.starts_with('0')
+        && normalized_unsigned != "0"
+        && !normalized_unsigned.starts_with("0.")
+    {
+        return None;
+    }
+    let digit_count = normalized_unsigned
+        .bytes()
+        .filter(|b| b.is_ascii_digit())
+        .count();
     if digit_count > 15 {
         return None;
     }
-    let num = t.parse::<f64>().ok()?;
+    let signed = if negative {
+        format!("-{}", normalized_unsigned)
+    } else {
+        normalized_unsigned
+    };
+    let num = signed.parse::<f64>().ok()?;
     if num.is_finite() {
         Some(num)
     } else {
@@ -3816,7 +4450,12 @@ fn parse_xlsx_numeric_if_safe(val: &str) -> Option<f64> {
     }
 }
 
-fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) -> Result<(), String> {
+fn export_rows_to_xlsx_for_sep(
+    sheet_name: &str,
+    rows: &[Vec<String>],
+    target: &Path,
+    sep: char,
+) -> Result<(), String> {
     let safe_name: String = sheet_name
         .chars()
         .filter(|c| !matches!(c, ':' | '\\' | '/' | '?' | '*' | '[' | ']'))
@@ -3835,7 +4474,7 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
                 continue;
             }
             let coord = format!("{}{}", col_index_to_excel_letters(c_idx), r_num);
-            if let Some(num) = parse_xlsx_numeric_if_safe(val) {
+            if let Some(num) = parse_xlsx_numeric_if_safe_for_sep(val, sep) {
                 sheet_data.push_str(&format!("<c r=\"{}\"><v>{}</v></c>", coord, num));
                 continue;
             }
@@ -3916,5 +4555,5 @@ fn export_rows_to_xlsx(sheet_name: &str, rows: &[Vec<String>], target: &Path) ->
         }
         zip.finish().map_err(|e| format!("XLSX kapatılamadı: {}", e))?;
     }
-    std::fs::write(target, buf.into_inner()).map_err(|e| format!("XLSX kaydedilemedi: {}", e))
+    write_bytes_atomic(target, &buf.into_inner()).map_err(|e| format!("XLSX kaydedilemedi: {}", e))
 }

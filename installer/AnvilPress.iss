@@ -2,7 +2,7 @@
 ; Varsayılan kurulum yeri: C:\Program Files\AnvilPress (kullanıcı değiştirebilir)
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.4.1"
+  #define MyAppVersion "1.11.3"
 #endif
 
 #define MyAppName "AnvilPress"
@@ -48,7 +48,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "Masaüstü kısayolu oluştur"; GroupDescription: "Ek Kısayollar:"
 Name: "associate_pdf"; Description: ".pdf dosyalarını AnvilPress ile ilişkilendir"; GroupDescription: "Dosya İlişkilendirmeleri:"
 Name: "context_menu_convert"; Description: "Masaüstü ve klasör sağ tık menüsüne 'AnvilPress ile Dönüştür' çarkını ekle"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
-Name: "win11_primary_menu"; Description: "Windows 11'de 'Daha fazla seçenek göster' olmadan doğrudan ana sağ tık menüsünde göster"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
+Name: "win11_primary_menu"; Description: "Windows 11'de 'Daha fazla seçenek göster' olmadan doğrudan ana sağ tık menüsünde göster"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"; Flags: unchecked
 
 [InstallDelete]
 Type: files; Name: "{app}\icons\*.ico"
@@ -67,15 +67,19 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Name: "{usersendto}\AnvilPress ile Dönüştür"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--quick-convert"; IconFilename: "{app}\icons\anvilpress_v{#MyAppVersion}.ico"; Tasks: context_menu_convert
 
 [Registry]
-Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "AnvilPress.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate_pdf
-Root: HKA; Subkey: "Software\Classes\AnvilPress.Document"; ValueType: string; ValueName: ""; ValueData: "AnvilPress PDF Belgesi"; Flags: uninsdeletekey; Tasks: associate_pdf
-Root: HKA; Subkey: "Software\Classes\AnvilPress.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\anvilpress.ico,0"; Tasks: associate_pdf
-Root: HKA; Subkey: "Software\Classes\AnvilPress.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate_pdf
+Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "AnvilPress.PDF"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate_pdf
+Root: HKA; Subkey: "Software\Classes\AnvilPress.PDF"; ValueType: string; ValueName: ""; ValueData: "AnvilPress PDF Belgesi"; Flags: uninsdeletekey; Tasks: associate_pdf
+Root: HKA; Subkey: "Software\Classes\AnvilPress.PDF\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\anvilpress.ico,0"; Tasks: associate_pdf
+Root: HKA; Subkey: "Software\Classes\AnvilPress.PDF\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""; Tasks: associate_pdf
+Root: HKCU; Subkey: "Software\Classes\AnvilPress.PDF"; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueName: "AnvilPress.PDF"; Flags: uninsdeletevalue dontcreatekey
+Root: HKCU; Subkey: "Software\AnvilPress"; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueName: "AnvilPress"; Flags: uninsdeletevalue dontcreatekey
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: ""; ValueData: "AnvilPress ile Dönüştür"; Flags: uninsdeletekey; Tasks: context_menu_convert
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "MUIVerb"; ValueData: "AnvilPress ile Dönüştür"; Tasks: context_menu_convert
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\anvilpress.ico,0"; Tasks: context_menu_convert
 Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --quick-convert ""%1"""; Tasks: context_menu_convert
-Root: HKCU; Subkey: "Software\Classes\CLSID\{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: ""; Tasks: win11_primary_menu
+Root: HKCU; Subkey: "Software\Classes\CLSID\{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: ""; Flags: uninsdeletekey; Tasks: win11_primary_menu
 
 [Run]
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-ClearIconCache"; Flags: runhidden nowait

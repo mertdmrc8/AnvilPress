@@ -2,7 +2,7 @@
 //! atomik kayıt, Anvil Forge tema eşitleme ve son dosyalar entegrasyonu ile tam uyumlu.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::theme::ThemeMode;
 
 static ATOMIC_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_SETTINGS_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -158,27 +159,145 @@ impl PressSettings {
         self.recent_files.truncate(20);
     }
 
+    /// Alan-bazlı hataya dayanıklı JSON çözücü: tek bir bilinmeyen/bozuk alan (ör. `"theme":"Sepia"`
+    /// veya taşan sayı) yalnızca o alanı varsayılana düşürür; `recent_files` ve diğer geçerli ayarlar korunur.
     pub fn from_json_str(raw: &str) -> Self {
-        let mut parsed = serde_json::from_str::<Self>(raw).unwrap_or_default();
-        parsed.sanitize();
-        parsed
+        let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+        let mut out = Self::default();
+        let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(stripped)
+        else {
+            out.sanitize();
+            return out;
+        };
+        if let Some(v) = map.get("theme") {
+            if let Ok(t) = serde_json::from_value::<ThemeMode>(v.clone()) {
+                out.theme = t;
+            }
+        }
+        if let Some(v) = map.get("auto_check_updates").and_then(|v| v.as_bool()) {
+            out.auto_check_updates = v;
+        }
+        if let Some(v) = map.get("show_pages_panel").and_then(|v| v.as_bool()) {
+            out.show_pages_panel = v;
+        }
+        if let Some(v) = map.get("show_tools_panel").and_then(|v| v.as_bool()) {
+            out.show_tools_panel = v;
+        }
+        if let Some(v) = map.get("favorite_tools") {
+            if let Ok(arr) = serde_json::from_value::<Vec<String>>(v.clone()) {
+                out.favorite_tools = arr;
+            }
+        }
+        if let Some(v) = map.get("recent_files") {
+            if let Ok(arr) = serde_json::from_value::<Vec<String>>(v.clone()) {
+                out.recent_files = arr;
+            }
+        }
+        if let Some(v) = map.get("quick_wheel_pinned_target") {
+            if let Ok(opt) = serde_json::from_value::<Option<String>>(v.clone()) {
+                out.quick_wheel_pinned_target = opt;
+            }
+        }
+        if let Some(v) = map.get("quick_wheel_last_target") {
+            if let Ok(opt) = serde_json::from_value::<Option<String>>(v.clone()) {
+                out.quick_wheel_last_target = opt;
+            }
+        }
+        if let Some(v) = map.get("quick_wheel_jpeg_quality").and_then(|v| v.as_u64()) {
+            out.quick_wheel_jpeg_quality = v.min(u8::MAX as u64) as u8;
+        }
+        if let Some(v) = map.get("quick_wheel_compress_preset").and_then(|v| v.as_u64()) {
+            out.quick_wheel_compress_preset = v.min(u8::MAX as u64) as u8;
+        }
+        if let Some(v) = map.get("quick_wheel_use_subfolder").and_then(|v| v.as_bool()) {
+            out.quick_wheel_use_subfolder = v;
+        }
+        if let Some(v) = map.get("quick_wheel_subfolder_name").and_then(|v| v.as_str()) {
+            out.quick_wheel_subfolder_name = v.to_string();
+        }
+        out.sanitize();
+        out
+    }
+
+    fn read_json_file_capped(path: &Path) -> Option<String> {
+        let f = File::open(path).ok()?;
+        let mut buf = Vec::new();
+        f.take(MAX_SETTINGS_BYTES + 1).read_to_end(&mut buf).ok()?;
+        if buf.len() as u64 > MAX_SETTINGS_BYTES {
+            return None;
+        }
+        String::from_utf8(buf).ok()
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
+        let Some(raw) = Self::read_json_file_capped(path) else {
+            return Self::default();
+        };
+        let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(&raw);
+        if serde_json::from_str::<serde_json::Value>(stripped).is_err() {
+            // Tamamen bozuk JSON dosyasını kaybetmemek için `.bak` yedeği al
+            let bak = path.with_extension("json.bak");
+            let _ = fs::copy(path, bak);
+        }
+        Self::from_json_str(&raw)
     }
 
     pub fn load() -> Self {
-        let p = Self::config_path();
-        if let Ok(raw) = fs::read_to_string(&p) {
-            return Self::from_json_str(&raw);
+        Self::load_from_path(&Self::config_path())
+    }
+
+    /// Ana uygulama ayarlarını diske yazar; diskte eşzamanlı değişmiş olabilecek çark (`quick_wheel_*`)
+    /// alanlarını okuyup koruyarak süreçler arası kayıp güncellemeyi (lost update) önler.
+    pub fn save_main_to_path(&self, path: &Path) {
+        let mut merged = self.clone();
+        if path.is_file() {
+            let disk = Self::load_from_path(path);
+            merged.quick_wheel_pinned_target = disk.quick_wheel_pinned_target;
+            merged.quick_wheel_last_target = disk.quick_wheel_last_target;
+            merged.quick_wheel_jpeg_quality = disk.quick_wheel_jpeg_quality;
+            merged.quick_wheel_compress_preset = disk.quick_wheel_compress_preset;
+            merged.quick_wheel_use_subfolder = disk.quick_wheel_use_subfolder;
+            merged.quick_wheel_subfolder_name = disk.quick_wheel_subfolder_name;
         }
-        Self::default()
+        merged.sanitize();
+        if let Ok(json) = serde_json::to_string_pretty(&merged) {
+            let _ = write_file_atomic(path, &json);
+        }
+    }
+
+    /// Yalnızca Hızlı Dönüştürme Çarkı (`quick_wheel_*`) tercihlerini diskteki güncel ayarların
+    /// üzerine birleştirir; ana uygulamanın `recent_files` / `theme` / `favorite_tools` verilerini ASLA ezmez.
+    pub fn save_wheel_only_to_path(&self, path: &Path) {
+        let mut merged = if path.is_file() {
+            Self::load_from_path(path)
+        } else {
+            self.clone()
+        };
+        merged.quick_wheel_pinned_target = self.quick_wheel_pinned_target.clone();
+        merged.quick_wheel_last_target = self.quick_wheel_last_target.clone();
+        merged.quick_wheel_jpeg_quality = self.quick_wheel_jpeg_quality;
+        merged.quick_wheel_compress_preset = self.quick_wheel_compress_preset;
+        merged.quick_wheel_use_subfolder = self.quick_wheel_use_subfolder;
+        merged.quick_wheel_subfolder_name = self.quick_wheel_subfolder_name.clone();
+        merged.sanitize();
+        if let Ok(json) = serde_json::to_string_pretty(&merged) {
+            let _ = write_file_atomic(path, &json);
+        }
     }
 
     pub fn save(&self) {
         if cfg!(test) {
             return;
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = write_file_atomic(&Self::config_path(), &json);
+        self.save_main_to_path(&Self::config_path());
+    }
+
+    pub fn save_wheel_settings(&self) {
+        if cfg!(test) {
+            return;
         }
+        self.save_wheel_only_to_path(&Self::config_path());
     }
 
     pub fn push_recent(&mut self, path: &Path) {
@@ -272,14 +391,13 @@ pub fn default_app_registry_entries(exe_path: &Path) -> Vec<DefaultAppRegEntry> 
 pub fn register_as_default_pdf_app() -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
 
     const HKEY_CURRENT_USER: isize = -2147483647_i32 as isize;
     const KEY_WRITE: u32 = 0x20006;
     const REG_SZ: u32 = 1;
     const SHCNE_ASSOCCHANGED: i32 = 0x0800_0000;
     const SHCNF_IDLIST: u32 = 0x0000;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SW_SHOWNORMAL: i32 = 1;
 
     #[link(name = "advapi32")]
     extern "system" {
@@ -313,6 +431,14 @@ pub fn register_as_default_pdf_app() -> Result<(), String> {
             dw_item1: *const std::ffi::c_void,
             dw_item2: *const std::ffi::c_void,
         );
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
     }
 
     let to_wide = |s: &str| -> Vec<u16> {
@@ -322,8 +448,10 @@ pub fn register_as_default_pdf_app() -> Result<(), String> {
             .collect()
     };
 
-    let exe = std::env::current_exe()
+    let raw_exe = std::env::current_exe()
         .map_err(|e| format!("Uygulama yürütülebilir yolu alınamadı: {}", e))?;
+    let exe_str = raw_exe.to_string_lossy();
+    let exe = PathBuf::from(exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str));
     let entries = default_app_registry_entries(&exe);
 
     for entry in &entries {
@@ -388,10 +516,18 @@ pub fn register_as_default_pdf_app() -> Result<(), String> {
         );
     }
 
-    let _ = std::process::Command::new("cmd.exe")
-        .args(["/C", "start", "", "ms-settings:defaultapps"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    let w_open = to_wide("open");
+    let w_uri = to_wide("ms-settings:defaultapps");
+    unsafe {
+        let _ = ShellExecuteW(
+            0,
+            w_open.as_ptr(),
+            w_uri.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 
     Ok(())
 }

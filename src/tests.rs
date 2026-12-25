@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.11.2");
+    assert_eq!(sys.app_version, "1.11.3");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.11.2"));
+    assert!(md_with_sys.contains("AnvilPress v1.11.3"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -4292,7 +4292,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
     use crate::icons::{paint_icon, Icon};
     use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.2");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.3");
 
     // 1) Obsidian Bento (Dark) kesin renk belirteçleri
     let dark = PressPalette::for_mode(ThemeMode::Dark);
@@ -5969,6 +5969,905 @@ fn test_round10_deep_stability_and_polish_regression() {
         1,
         "Tekrarlanan geçerli PDF tekilleştirilmeli, 0-bayt PDF ve klasör elenmeli"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_round11_fix_wave_p0_and_p1_regression() {
+    use crate::converter::{
+        execute_quick_convert_with_options, export_pdf_bytes_to_images_zip_with_quality,
+        export_plain_text_to_pdf, extract_text_from_docx, read_xlsx_sheets, QuickConvertOptions,
+        QuickTargetKind,
+    };
+    use crate::pdf_engine::{
+        encrypt_pdf_bytes, extract_all_page_notes_from_slice, extract_single_page_text_from_slice,
+        inspect_pdf_encryption_from_slice, parse_pdf_metadata_with_password_and_info,
+        PdfEncryptionAlg, PdfSecurityConfig,
+    };
+    use crate::settings::PressSettings;
+    use crate::updater;
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!("anvilpress_r11_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. [P0-1] Şifreli PDF açılınca orijinal şifreleme bilgisi korunmalı ve Ctrl+S düz metin üzerine yazmamalı!
+    let base_pdf = create_sample_pdf(&["Gizli Sozlesme Sayfa 1", "Sayfa 2"]).unwrap();
+    let enc_cfg = PdfSecurityConfig {
+        user_password: "Gizli2026".to_string(),
+        owner_password: "Sahip2026".to_string(),
+        algorithm: PdfEncryptionAlg::Aes256,
+        allow_print: true,
+        allow_copy: false,
+        allow_modify: false,
+        allow_annotate: false,
+    };
+    let enc_bytes = encrypt_pdf_bytes(&base_pdf, &enc_cfg).expect("AES-256 şifreleme başarılı olmalı");
+    let enc_path = tmp_dir.join("gizli_sozlesme.pdf");
+    std::fs::write(&enc_path, &enc_bytes).unwrap();
+
+    let (dec_arc, dec_sizes, enc_info) =
+        parse_pdf_metadata_with_password_and_info(enc_bytes.clone(), Some("Gizli2026"))
+            .expect("Doğru şifre ile açılmalı");
+    let enc_meta = enc_info
+        .as_ref()
+        .expect("Şifreli PDF'den orijinal PdfEncryptionInfo korunmalı");
+    assert!(enc_meta.is_encrypted);
+    assert!(
+        enc_meta.algorithm_label.contains("AES-256"),
+        "Algoritma AES-256 olarak görünmeli: {}",
+        enc_meta.algorithm_label
+    );
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws
+        .set_loaded_document_with_encryption(dec_arc, dec_sizes, Some(enc_path.clone()), enc_info);
+    assert!(app.ws.is_source_encrypted());
+    app.open_security_modal();
+    let modal_enc = app
+        .security_modal
+        .info
+        .as_ref()
+        .expect("Güvenlik penceresinde şifreleme bilgisi dolu olmalı");
+    assert!(
+        modal_enc.is_encrypted && modal_enc.algorithm_label.contains("AES-256"),
+        "Güvenlik penceresi şifreli belgeyi 'Şifresiz' göstermemeli!"
+    );
+
+    // Sahip şifreli (kullanıcı şifresiz) kısıtlı PDF de şifreli olarak tanınmalı
+    let owner_only_cfg = PdfSecurityConfig {
+        user_password: String::new(),
+        owner_password: "SahipOnly2026".to_string(),
+        algorithm: PdfEncryptionAlg::Aes128,
+        allow_print: true,
+        allow_copy: false,
+        allow_modify: false,
+        allow_annotate: false,
+    };
+    let owner_only_bytes = encrypt_pdf_bytes(&base_pdf, &owner_only_cfg).unwrap();
+    let (_, _, owner_enc_info) =
+        parse_pdf_metadata_with_password_and_info(owner_only_bytes, None).unwrap();
+    assert!(
+        owner_enc_info.as_ref().is_some_and(|i| i.is_encrypted),
+        "Sadece sahip şifreli PDF'nin şifreleme bilgisi de korunmalı!"
+    );
+
+    // Belgeyi düzenle ve Ctrl+S (save_pdf_smart) çağır: şifreli dosya düz metinle ezilmemeli!
+    app.security_modal.open = false;
+    app.ws.rotate_pages(&[0], 90).unwrap();
+    app.save_pdf_smart();
+    assert!(
+        app.security_modal.open,
+        "Şifreli kaynakta Ctrl+S güvenlik penceresini açmalı!"
+    );
+    assert!(
+        app.security_modal.error.is_some(),
+        "Kullanıcıya şifreli kaydetme uyarısı gösterilmeli!"
+    );
+    let disk_after_save = std::fs::read(&enc_path).unwrap();
+    assert!(
+        inspect_pdf_encryption_from_slice(&disk_after_save).is_encrypted,
+        "P0-1 GÜVENLİK: Şifreli PDF disk üzerinde asla düz metinle ezilmemeli!"
+    );
+
+    // 2. [P0-2] UI thread `list_page_notes_cached` senkron parse yapmamalı; tek geçişli arka plan önbelleği çalışmalı
+    let mut note_ws = PdfWorkspace::default();
+    let three_pg = create_sample_pdf(&["S1", "S2", "S3"]).unwrap();
+    note_ws.open_bytes(three_pg, None).unwrap();
+    note_ws.add_sticky_note(0, [0.2, 0.3], "Not Sayfa 1").unwrap();
+    note_ws.add_sticky_note(2, [0.4, 0.5], "Not Sayfa 3").unwrap();
+    // Yeni eklenen not hemen önbellekte olmalı
+    assert_eq!(note_ws.list_page_notes_cached(0).len(), 1);
+    assert_eq!(note_ws.list_page_notes_cached(2).len(), 1);
+    // Soğuk yükleme sonrası UI önbelleği senkron lopdf parse YAPMAMALI
+    let note_pdf_bytes = note_ws.bytes.as_ref().unwrap().as_slice().to_vec();
+    let (arc_notes, sizes_notes, _) =
+        parse_pdf_metadata_with_password_and_info(note_pdf_bytes.clone(), None).unwrap();
+    let mut cold_ws = PdfWorkspace::default();
+    cold_ws.set_loaded_document(arc_notes, sizes_notes, None);
+    assert!(!cold_ws.has_notes_cache_for_current_rev());
+    assert!(
+        cold_ws.list_page_notes_cached(0).is_empty(),
+        "Soğuk önbellekte list_page_notes_cached UI thread'de senkron parse yapmamalı!"
+    );
+    let extracted_map = extract_all_page_notes_from_slice(&note_pdf_bytes);
+    cold_ws.set_all_page_notes_cache(cold_ws.revision, extracted_map);
+    assert!(cold_ws.has_notes_cache_for_current_rev());
+    assert_eq!(cold_ws.list_page_notes_cached(0).len(), 1);
+    assert_eq!(cold_ws.list_page_notes_cached(2).len(), 1);
+
+    // 3. [P1 #150] KVKK hedefli span karartma (aynı Tj içinde Hariç Tutulan korunmalı) + Undo denetim temizliği + bayat önizleme geçersizleştirme
+    let kvkk_pdf = tmp_dir.join("kvkk_tek_satir.pdf");
+    export_plain_text_to_pdf(
+        "Ad: Ali Yilmaz | TC: 10000000146 | IBAN: TR330006100519786457841326",
+        "KVKK Test",
+        &kvkk_pdf,
+    )
+    .unwrap();
+    let kvkk_bytes = std::fs::read(&kvkk_pdf).unwrap();
+    let mut kvkk_app = AnvilPressApp::new(&ctx, None);
+    kvkk_app.ws.open_bytes(kvkk_bytes.clone(), None).unwrap();
+    kvkk_app.redaction_state.redact_tc = true;
+    kvkk_app.redaction_state.redact_iban = true;
+    kvkk_app.redaction_state.redact_email = false;
+    kvkk_app.redaction_state.redact_phone = false;
+    kvkk_app.scan_redaction_preview_now().unwrap();
+    assert!(
+        kvkk_app.redaction_state.preview_matches.len() >= 2,
+        "TC ve IBAN eşleşmeleri bulunmalı: {:?}",
+        kvkk_app.redaction_state.preview_matches
+    );
+    // IBAN'ı Hariç Tut (approved = false), TC onaylı kalsın
+    for m in &mut kvkk_app.redaction_state.preview_matches {
+        if m.kind == crate::pdf_engine::SensitiveMatchKind::Iban {
+            m.approved = false;
+        }
+    }
+    assert!(kvkk_app.apply_true_redaction_in_memory().is_ok());
+    let after_targeted =
+        extract_single_page_text_from_slice(kvkk_app.ws.bytes.as_ref().unwrap().as_slice(), 0)
+            .unwrap();
+    assert!(
+        !after_targeted.contains("10000000146"),
+        "Onaylı TC kalıcı olarak silinmeli: {}",
+        after_targeted
+    );
+    assert!(
+        after_targeted.contains("Ali") && after_targeted.contains("TR330006100519786457841326"),
+        "Aynı satırdaki masum metin ve Hariç Tutulan IBAN korunmalı: {}",
+        after_targeted
+    );
+    assert!(kvkk_app.redaction_state.last_audit_report.is_some());
+    // Geri Al sonrası eski KVKK denetim raporu temizlenmeli
+    kvkk_app.perform_undo().unwrap();
+    assert!(
+        kvkk_app.redaction_state.last_audit_report.is_none(),
+        "Geri Al sonrası eski KVKK denetim raporu silinmeli!"
+    );
+
+    // Bayat önizleme testi: sadece TC ile tara, sonra IBAN'ı açıp tekrar taramadan uygula -> İKİSİ DE karartılmalı!
+    kvkk_app.redaction_state.redact_tc = true;
+    kvkk_app.redaction_state.redact_iban = false;
+    kvkk_app.scan_redaction_preview_now().unwrap();
+    kvkk_app.redaction_state.redact_iban = true;
+    assert!(kvkk_app.apply_true_redaction_in_memory().is_ok());
+    let after_rescan =
+        extract_single_page_text_from_slice(kvkk_app.ws.bytes.as_ref().unwrap().as_slice(), 0)
+            .unwrap();
+    assert!(
+        !after_rescan.contains("10000000146") && !after_rescan.contains("TR330006100519786457841326"),
+        "Filtre değişince bayat önizleme otomatik yeniden taranmalı ve her iki PII silinmeli: {}",
+        after_rescan
+    );
+
+    // 4. [P1 #157] CSV->XLSX Türkçe binlik ayraç, XLSX styles.xml (tarih/yüzde/float), JSON yinelenen başlık, DOCX tab, HTML entity, ₺ & NFD, bozuk ZIP temizliği
+    let tr_csv = tmp_dir.join("turkce_fatura.csv");
+    std::fs::write(&tr_csv, "Ad;Tutar;Ondalik;Kod;Surum\nAli;1.250;1.250,50;12E4;3.10\n").unwrap();
+    let tr_xlsx = execute_quick_convert_with_options(
+        &tr_csv,
+        QuickTargetKind::CsvToXlsx,
+        &QuickConvertOptions::default(),
+    )
+    .unwrap();
+    let tr_sheets = read_xlsx_sheets(&tr_xlsx).unwrap();
+    assert_eq!(tr_sheets[0].1[1][1], "1250", "TR ; CSV'de 1.250 -> 1250 olmalı");
+    assert_eq!(tr_sheets[0].1[1][2], "1250.5", "TR ; CSV'de 1.250,50 -> 1250.5 olmalı");
+    assert_eq!(tr_sheets[0].1[1][3], "12E4", "Bilimsel kod 12E4 metin olarak korunmalı");
+    assert_eq!(tr_sheets[0].1[1][4], "3.10", "Sürüm numarası 3.10 metin olarak korunmalı");
+
+    // XLSX xl/styles.xml tarih + yüzde + float temizliği + yinelenen JSON başlıkları
+    let styled_xlsx = tmp_dir.join("styled_report.xlsx");
+    {
+        let f = std::fs::File::create(&styled_xlsx).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Rapor" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/styles.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cellXfs count="4">
+    <xf numFmtId="0"/>
+    <xf numFmtId="14"/>
+    <xf numFmtId="9"/>
+    <xf numFmtId="0"/>
+  </cellXfs>
+</styleSheet>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" t="inlineStr"><is><t>Tarih</t></is></c>
+      <c r="B1" t="inlineStr"><is><t>Tutar</t></is></c>
+      <c r="C1" t="inlineStr"><is><t>Tutar</t></is></c>
+    </row>
+    <row r="2">
+      <c r="A2" s="1"><v>45292</v></c>
+      <c r="B2" s="2"><v>0.15</v></c>
+      <c r="C2" s="3"><v>0.30000000000000004</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let styled_sheets = read_xlsx_sheets(&styled_xlsx).unwrap();
+    assert_eq!(styled_sheets[0].1[1][0], "01.01.2024", "Excel seri tarihi 45292 -> 01.01.2024");
+    assert_eq!(styled_sheets[0].1[1][1], "%15", "Excel yüzde biçimi 0.15 -> %15");
+    assert_eq!(styled_sheets[0].1[1][2], "0.3", "Float küsürat artefaktı temizlenmeli");
+
+    let json_out = execute_quick_convert_with_options(
+        &styled_xlsx,
+        QuickTargetKind::XlsxToJson,
+        &QuickConvertOptions::default(),
+    )
+    .unwrap();
+    let json_txt = std::fs::read_to_string(&json_out).unwrap();
+    assert!(
+        json_txt.contains("\"Tutar\"") && json_txt.contains("\"Tutar_2\""),
+        "Yinelenen sütun başlıkları JSON'da üzerine yazılmadan Tutar & Tutar_2 olarak ayrılmalı: {}",
+        json_txt
+    );
+
+    // DOCX <w:pPr><w:tabs><w:tab/></w:tabs></w:pPr> sahte tab üretmemeli
+    let docx_tabs = tmp_dir.join("tab_stops.docx");
+    {
+        let f = std::fs::File::create(&docx_tabs).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p>
+      <w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>
+      <w:r><w:t>Baslik Metni</w:t></w:r>
+    </w:p>
+  </w:body>
+</w:document>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let docx_extracted = extract_text_from_docx(&docx_tabs).unwrap();
+    assert!(
+        !docx_extracted.contains('\t') && docx_extracted.trim() == "Baslik Metni",
+        "DOCX <w:pPr><w:tabs><w:tab/> sekme tanımı sahte \\t üretmemeli: {:?}",
+        docx_extracted
+    );
+
+    // HTML adlandırılmış entity + TXT->PDF (NFD Ş + ₺ + uzun ALL-CAPS satır sarma)
+    let html_file = tmp_dir.join("entities.html");
+    std::fs::write(&html_file, "<p>&ccedil;ok g&uuml;zel &ndash; 100 &euro; &rsquo;26</p>").unwrap();
+    let html_txt = execute_quick_convert_with_options(
+        &html_file,
+        QuickTargetKind::TextToTxt,
+        &QuickConvertOptions::default(),
+    )
+    .unwrap();
+    let html_out_str = std::fs::read_to_string(&html_txt).unwrap();
+    assert!(
+        html_out_str.contains("çok güzel") && html_out_str.contains("€"),
+        "HTML5 Türkçe & tipografik entity'ler çözümlenmeli: {}",
+        html_out_str
+    );
+
+    let nfd_pdf = tmp_dir.join("nfd_tl.pdf");
+    let wide_caps = "W".repeat(88);
+    export_plain_text_to_pdf(
+        &format!("S\u{0327}irket Tutar: 500 \u{20BA}\n{}", wide_caps),
+        "NFD Test",
+        &nfd_pdf,
+    )
+    .unwrap();
+    let nfd_pdf_bytes = std::fs::read(&nfd_pdf).unwrap();
+    let nfd_text = extract_single_page_text_from_slice(&nfd_pdf_bytes, 0).unwrap();
+    assert!(
+        nfd_text.contains("Şirket") && nfd_text.contains("TL"),
+        "macOS NFD S+cedilla -> Ş ve ₺ -> TL olarak PDF'ye yazılmalı: {}",
+        nfd_text
+    );
+
+    // Bozuk PDF'de ZIP export diskte yarım/bozuk .zip bırakmamalı
+    let bad_zip_target = tmp_dir.join("broken_export.zip");
+    assert!(export_pdf_bytes_to_images_zip_with_quality(
+        Arc::new(b"NOT_A_PDF".to_vec()),
+        2,
+        &bad_zip_target,
+        false,
+        90
+    )
+    .is_err());
+    assert!(
+        !bad_zip_target.exists(),
+        "Başarısız ZIP çıktısı diskte bozuk .zip bırakmamalı!"
+    );
+
+    // 5. [P1 #157] Dayanıklı settings.json (BOM + tek geçersiz alan) & çark/ana uygulama birleştirme
+    let cfg_path = tmp_dir.join("settings.json");
+    let bom_partial_json = "\u{FEFF}{\"theme\":\"SepiaBilinmeyen\",\"quick_wheel_jpeg_quality\":300,\"quick_wheel_compress_preset\":\"gecersiz\",\"recent_files\":[\"C:\\\\Docs\\\\rapor.pdf\"]}";
+    let parsed_cfg = PressSettings::from_json_str(bom_partial_json);
+    assert_eq!(parsed_cfg.recent_files.len(), 1, "Geçerli recent_files korunmalı");
+    assert_eq!(parsed_cfg.theme, ThemeMode::Dark, "Geçersiz tema varsayılana düşmeli");
+    assert_eq!(
+        parsed_cfg.quick_wheel_jpeg_quality, 100,
+        "Sınır dışı JPEG kalitesi 50..=100 aralığına sıkıştırılmalı"
+    );
+    assert_eq!(
+        parsed_cfg.quick_wheel_compress_preset, 1,
+        "Hatalı tipteki alan varsayılana düşmeli"
+    );
+
+    // Ana uygulama + çark çapraz yazma koruması
+    let mut main_s = PressSettings::default();
+    main_s.theme = ThemeMode::Midnight;
+    main_s.recent_files = vec!["C:\\Docs\\a.pdf".to_string()];
+    main_s.save_main_to_path(&cfg_path);
+
+    let mut wheel_s = PressSettings::default(); // recent_files boş!
+    wheel_s.quick_wheel_jpeg_quality = 75;
+    wheel_s.quick_wheel_pinned_target = Some("pdf_to_png".to_string());
+    wheel_s.save_wheel_only_to_path(&cfg_path);
+
+    let merged = PressSettings::load_from_path(&cfg_path);
+    assert_eq!(merged.theme, ThemeMode::Midnight, "Çark kaydı ana uygulama temasını ezmemeli");
+    assert_eq!(
+        merged.recent_files,
+        vec!["C:\\Docs\\a.pdf".to_string()],
+        "Çark kaydı recent_files listesini silmemeli!"
+    );
+    assert_eq!(merged.quick_wheel_jpeg_quality, 75);
+    assert_eq!(merged.quick_wheel_pinned_target.as_deref(), Some("pdf_to_png"));
+
+    // Tamamen bozuk JSON yedeklenmeli (.json.bak)
+    let corrupt_cfg = tmp_dir.join("corrupt_settings.json");
+    std::fs::write(&corrupt_cfg, "{bozuk json!!!").unwrap();
+    let _ = PressSettings::load_from_path(&corrupt_cfg);
+    assert!(
+        corrupt_cfg.with_extension("json.bak").is_file(),
+        "Bozuk settings.json üzerine yazılmadan .json.bak olarak yedeklenmeli!"
+    );
+
+    // 6. [P1 #162] Karartma modalı kompakt pencere (900x600 & 820x540) + küresel PointingHand imleci
+    let ui_ctx = egui::Context::default();
+    let mut ui_app = AnvilPressApp::new(&ui_ctx, None);
+    ui_app.ws.open_bytes(base_pdf, None).unwrap();
+    ui_app.redaction_state.open = true;
+    run_frame(&mut ui_app, &ui_ctx, Vec2::new(900.0, 600.0), vec![]);
+    run_frame(&mut ui_app, &ui_ctx, Vec2::new(820.0, 540.0), vec![]);
+    assert_eq!(
+        ui_ctx.style().visuals.interact_cursor,
+        Some(egui::CursorIcon::PointingHand),
+        "Tüm etkileşimli kontrollerde varsayılan PointingHand imleci aktif olmalı!"
+    );
+
+    // 7. [P1 #149] Güncelleyici CDN beyaz listesi ve indirme boyutu doğrulaması
+    assert!(updater::is_allowed_redirect_url(
+        "https://github-releases.githubusercontent.com/12345/AnvilPress-Setup.exe"
+    ));
+    assert!(updater::is_allowed_redirect_url(
+        "https://objects.githubusercontent.com/github-production-release-asset/test.exe"
+    ));
+    assert!(!updater::is_allowed_redirect_url(
+        "https://evil.example.com/AnvilPress-Setup.exe"
+    ));
+    assert!(updater::verify_downloaded_size(512 * 1024, Some(512 * 1024)).is_ok());
+    assert!(updater::verify_downloaded_size(4096, Some(4096)).is_err());
+    assert!(updater::verify_downloaded_size(256 * 1024, Some(512 * 1024)).is_err());
+    assert!(updater::verify_downloaded_size(257 * 1024 * 1024, None).is_err());
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn test_round11_wave2_security_atomic_xlsx_and_ui_regression() {
+    use crate::converter::{
+        export_pdf_bytes_to_images_zip_with_quality, read_xlsx_sheets,
+    };
+    use crate::pdf_engine::{
+        apply_true_redaction_selected_matches, encrypt_pdf_bytes, extract_form_fields_from_slice,
+        extract_outlines_from_slice, extract_single_page_text_from_slice,
+        inspect_pdf_encryption_from_slice, parse_pdf_metadata_with_password_and_info,
+        pdf_page_count_from_slice, scan_redaction_preview_matches, PdfEncryptionAlg,
+        PdfSecurityConfig,
+    };
+    use crate::settings::PressSettings;
+    use lopdf::{dictionary, Document, Object, Stream};
+    use std::io::Write;
+    use std::sync::Arc;
+
+    let tmp_dir = std::env::temp_dir().join(format!("anvilpress_r11_w2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // 1. [Wave-2 P0 #1 — #194] KVKK AcroForm /V + StickyNote /Contents + /StructTreeRoot + /Outlines temizliği
+    {
+        let base = create_sample_pdf(&["Genel Bilgilendirme Metni"]).unwrap();
+        let mut doc = Document::load_mem(&base).unwrap();
+        let pid = *doc.get_pages().values().next().unwrap();
+
+        // AcroForm Text widget içinde hassas TC Kimlik + /AP görünüm akışı
+        let ap_stream_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 200.into(), 24.into()],
+            },
+            b"BT /F1 11 Tf 2 6 Td (10000000146) Tj ET".to_vec(),
+        ));
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("TCKimlikAlani"),
+            "V" => Object::string_literal("10000000146"),
+            "Rect" => vec![72.into(), 650.into(), 272.into(), 674.into()],
+            "AP" => dictionary! { "N" => ap_stream_id },
+            "P" => pid,
+        });
+        // Yapışkan not içinde hassas TR IBAN
+        let note_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![72.into(), 580.into(), 96.into(), 604.into()],
+            "Contents" => Object::string_literal("IBAN: TR330006100519786457841326"),
+        });
+        if let Ok(pdict) = doc.get_object_mut(pid).and_then(Object::as_dict_mut) {
+            pdict.set("Annots", vec![widget_id.into(), note_id.into()]);
+        }
+        // /StructTreeRoot + hassas başlıklı /Outlines yer imi
+        let struct_id = doc.add_object(dictionary! {
+            "Type" => "StructTreeRoot",
+            "K" => dictionary! { "ActualText" => Object::string_literal("10000000146") },
+        });
+        let outline_item_id = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Musteri TC 10000000146 Ozeti"),
+            "Dest" => vec![pid.into(), Object::Name(b"Fit".to_vec())],
+        });
+        let outlines_root_id = doc.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => outline_item_id,
+            "Last" => outline_item_id,
+            "Count" => 1,
+        });
+        if let Ok(root_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+            if let Ok(cat) = doc.get_object_mut(root_id).and_then(Object::as_dict_mut) {
+                cat.set("AcroForm", dictionary! { "Fields" => vec![widget_id.into()] });
+                cat.set("StructTreeRoot", struct_id);
+                cat.set("Outlines", outlines_root_id);
+            }
+        }
+        let mut raw = Vec::new();
+        doc.save_to(&mut raw).unwrap();
+
+        let matches =
+            scan_redaction_preview_matches(&raw, true, true, false, false, &[]).unwrap();
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == crate::pdf_engine::SensitiveMatchKind::TcKimlik),
+            "AcroForm /V içindeki TC Kimlik önizlemede yakalanmalı: {:?}",
+            matches
+        );
+        assert!(
+            matches
+                .iter()
+                .any(|m| m.kind == crate::pdf_engine::SensitiveMatchKind::Iban),
+            "Yapışkan not içindeki IBAN önizlemede yakalanmalı: {:?}",
+            matches
+        );
+
+        let (redacted_bytes, _, _) =
+            apply_true_redaction_selected_matches(&raw, &[], &matches, true, "kvkk.pdf").unwrap();
+
+        // Form alanları, notlar, /StructTreeRoot ve /Outlines içinde ham PII kalmamalı!
+        let fields_after = extract_form_fields_from_slice(&redacted_bytes).unwrap();
+        assert!(
+            fields_after.iter().all(|f| !f.value.contains("10000000146")),
+            "Karartma sonrası AcroForm alanında TC sızıntısı olmamalı: {:?}",
+            fields_after
+        );
+        let mut ws_after = PdfWorkspace::default();
+        ws_after.open_bytes(redacted_bytes.clone(), None).unwrap();
+        assert!(
+            ws_after.list_page_notes(0).is_empty(),
+            "Karartma sonrası hassas yapışkan not kaldırılmalı!"
+        );
+        let doc_after = Document::load_mem(&redacted_bytes).unwrap();
+        let root_id_after = doc_after.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let cat_after = doc_after.get_object(root_id_after).unwrap().as_dict().unwrap();
+        assert!(
+            cat_after.get(b"StructTreeRoot").is_err(),
+            "/StructTreeRoot karartma sonrası kaldırılmalı!"
+        );
+        let outlines_after = extract_outlines_from_slice(&redacted_bytes);
+        assert!(
+            outlines_after.iter().all(|o| !o.title.contains("10000000146")),
+            "/Outlines yer imi başlığındaki TC karartılmalı: {:?}",
+            outlines_after
+        );
+
+        // scrub_metadata = false + özel anahtar kelime ile de UI yolu /Outlines başlığını temizlemeli!
+        let ui_ctx = egui::Context::default();
+        let mut ui_app = AnvilPressApp::new(&ui_ctx, None);
+        ui_app.ws.open_bytes(raw.clone(), None).unwrap();
+        ui_app.redaction_state.redact_tc = false;
+        ui_app.redaction_state.redact_iban = false;
+        ui_app.redaction_state.redact_email = false;
+        ui_app.redaction_state.redact_phone = false;
+        ui_app.redaction_state.scrub_metadata = false;
+        ui_app.redaction_state.custom_words_text = "Musteri\nGenel".to_string();
+        ui_app.scan_redaction_preview_now().unwrap();
+        assert!(ui_app.apply_true_redaction_in_memory().is_ok());
+        let outlines_ui = extract_outlines_from_slice(ui_app.ws.bytes.as_ref().unwrap().as_slice());
+        assert!(
+            outlines_ui.iter().all(|o| !o.title.contains("Musteri")),
+            "scrub_metadata=false iken bile özel kelime eşleşen /Outlines başlığı temizlenmeli: {:?}",
+            outlines_ui
+        );
+    }
+
+    // 2. [Wave-2 P0 #1 — #189] Başarısız ZIP dönüştürme mevcut hedef dosyayı SİLMEMELİ!
+    {
+        let existing_zip = tmp_dir.join("mevcut_arsiv.zip");
+        std::fs::write(&existing_zip, b"EXISTING_GOOD_ARCHIVE").unwrap();
+        assert!(export_pdf_bytes_to_images_zip_with_quality(
+            Arc::new(b"CORRUPT_PDF_BYTES".to_vec()),
+            2,
+            &existing_zip,
+            false,
+            90
+        )
+        .is_err());
+        assert_eq!(
+            std::fs::read(&existing_zip).unwrap(),
+            b"EXISTING_GOOD_ARCHIVE",
+            "Başarısız ZIP export mevcut hedef dosyayı asla silmemeli!"
+        );
+        let valid_2p = create_sample_pdf(&["Sayfa 1", "Sayfa 2"]).unwrap();
+        export_pdf_bytes_to_images_zip_with_quality(
+            Arc::new(valid_2p),
+            2,
+            &existing_zip,
+            true,
+            85,
+        )
+        .unwrap();
+        let f = std::fs::File::open(&existing_zip).unwrap();
+        let archive = zip::ZipArchive::new(f).unwrap();
+        assert_eq!(archive.len(), 2, "Atomik ZIP çıktısı 2 sayfa içermeli");
+    }
+
+    // 3. [Wave-2 P1 #3 — #194] İki yana yaslı (Tw/Tc) PDF'de KVKK önizleme kutusu hizalı olmalı
+    {
+        let make_spaced_pdf = |tw: f32, tc: f32| -> Vec<u8> {
+            let mut doc = Document::with_version("1.5");
+            let pages_id = doc.new_object_id();
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+                "Encoding" => "WinAnsiEncoding",
+            });
+            let res_id = doc.add_object(dictionary! {
+                "Font" => dictionary! { "F1" => font_id },
+            });
+            let stream_src = format!(
+                "BT /F1 12 Tf {} Tw {} Tc 72 700 Td (A B C 10000000146) Tj ET",
+                tw, tc
+            );
+            let content_id = doc.add_object(Stream::new(dictionary! {}, stream_src.into_bytes()));
+            let page_id = doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+                "Resources" => res_id,
+                "Contents" => content_id,
+            });
+            doc.objects.insert(
+                pages_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => "Pages",
+                    "Kids" => vec![page_id.into()],
+                    "Count" => 1,
+                }),
+            );
+            let cat_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+            doc.trailer.set("Root", cat_id);
+            let mut out = Vec::new();
+            doc.save_to(&mut out).unwrap();
+            out
+        };
+        let pdf_normal = make_spaced_pdf(0.0, 0.0);
+        let pdf_justified = make_spaced_pdf(24.0, 2.5);
+        let m_norm =
+            scan_redaction_preview_matches(&pdf_normal, true, false, false, false, &[]).unwrap();
+        let m_just =
+            scan_redaction_preview_matches(&pdf_justified, true, false, false, false, &[]).unwrap();
+        assert_eq!(m_norm.len(), 1);
+        assert_eq!(m_just.len(), 1);
+        assert!(
+            m_just[0].norm_rect[0] > m_norm[0].norm_rect[0] + 0.08,
+            "Tw/Tc aralıklı PDF'de kutu sağa doğru doğru hizalanmalı: norm={:?}, just={:?}",
+            m_norm[0].norm_rect,
+            m_just[0].norm_rect
+        );
+        let (redacted_just, _, _) =
+            apply_true_redaction_selected_matches(&pdf_justified, &[], &m_just, false, "j.pdf")
+                .unwrap();
+        let txt_after = extract_single_page_text_from_slice(&redacted_just, 0).unwrap();
+        assert!(
+            !txt_after.contains("10000000146") && txt_after.contains("A B C"),
+            "Tw/Tc satırda TC silinmeli, masum 'A B C' korunmalı: {:?}",
+            txt_after
+        );
+    }
+
+    // 4. [Wave-2 P1 #4 — #194] XLSX TimeOnly, gece yarısı taşması, #,##0 USD/adet ve 1e-13
+    {
+        let xlsx_w2 = tmp_dir.join("wave2_styles.xlsx");
+        let f = std::fs::File::create(&xlsx_w2).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets><sheet name="Test" sheetId="1" r:id="rId1"/></sheets>
+</workbook>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/styles.xml", opts).unwrap();
+        zip.write_all(
+            br##"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <numFmts count="3">
+    <numFmt numFmtId="164" formatCode="#,##0.00\ USD"/>
+    <numFmt numFmtId="165" formatCode="#,##0\ adet"/>
+    <numFmt numFmtId="166" formatCode="[h]:mm"/>
+  </numFmts>
+  <cellXfs count="7">
+    <xf numFmtId="0"/>
+    <xf numFmtId="20"/>
+    <xf numFmtId="22"/>
+    <xf numFmtId="164"/>
+    <xf numFmtId="165"/>
+    <xf numFmtId="0"/>
+    <xf numFmtId="166"/>
+  </cellXfs>
+</styleSheet>"##,
+        )
+        .unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <sheetData>
+    <row r="1">
+      <c r="A1" s="1"><v>0.5</v></c>
+      <c r="B1" s="1"><v>0</v></c>
+      <c r="C1" s="2"><v>45292.999995</v></c>
+      <c r="D1" s="3"><v>45000</v></c>
+      <c r="E1" s="4"><v>45000</v></c>
+      <c r="F1" s="5"><v>1e-13</v></c>
+      <c r="G1" s="6"><v>0.25</v></c>
+    </row>
+  </sheetData>
+</worksheet>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+
+        let sheets = read_xlsx_sheets(&xlsx_w2).unwrap();
+        let row = &sheets[0].1[0];
+        assert_eq!(row[0], "12:00", "Saf saat 0.5 -> 12:00 (31.12.1899 olmamalı)");
+        assert_eq!(row[1], "00:00", "Saf saat 0 -> 00:00");
+        assert_eq!(
+            row[2], "02.01.2024 00:00",
+            "Gece yarısına yuvarlanan tarih bir sonraki güne taşınmalı!"
+        );
+        assert_eq!(row[3], "45000", "#,##0.00 USD tarihe dönüşmemeli!");
+        assert_eq!(row[4], "45000", "#,##0 adet tarihe dönüşmemeli!");
+        assert!(
+            row[5].contains("1e-13"),
+            "Küçük bilimsel sayı 1e-13 sıfıra yuvarlanmamalı: {}",
+            row[5]
+        );
+        assert_eq!(row[6], "06:00", "[h]:mm geçen süre saat biçimi olarak tanınmalı!");
+    }
+
+    // 5. [Wave-2 P1 #6 — #194] Save As & Redact & Form şifreli kaynağı ezememeli
+    {
+        let base_pdf = create_sample_pdf(&["Sifreli Kaynak"]).unwrap();
+        let enc_cfg = PdfSecurityConfig {
+            user_password: "U2026".to_string(),
+            owner_password: "O2026".to_string(),
+            algorithm: PdfEncryptionAlg::Aes256,
+            allow_print: true,
+            allow_copy: false,
+            allow_modify: false,
+            allow_annotate: false,
+        };
+        let enc_bytes = encrypt_pdf_bytes(&base_pdf, &enc_cfg).unwrap();
+        let enc_path = tmp_dir.join("gizli.pdf");
+        std::fs::write(&enc_path, &enc_bytes).unwrap();
+
+        let (dec_arc, dec_sizes, enc_info) =
+            parse_pdf_metadata_with_password_and_info(enc_bytes, Some("U2026")).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.ws.set_loaded_document_with_encryption(
+            dec_arc,
+            dec_sizes,
+            Some(enc_path.clone()),
+            enc_info,
+        );
+        assert_eq!(app.default_save_as_filename(), "gizli_acik.pdf");
+        assert!(
+            app.save_pdf_to_path_checked(enc_path.clone()).is_err(),
+            "Farklı Kaydet şifreli kaynak dosyanın üzerine düz metin yazamamalı!"
+        );
+        assert!(
+            app.apply_true_redaction_and_save(enc_path.clone()).is_err(),
+            "Karart ve Kaydet şifreli kaynak dosyanın üzerine düz metin yazamamalı!"
+        );
+        assert!(
+            inspect_pdf_encryption_from_slice(&std::fs::read(&enc_path).unwrap()).is_encrypted,
+            "Diskteki şifreli kaynak sağlam kalmalı!"
+        );
+        let alt_path = tmp_dir.join("gizli_acik.pdf");
+        assert!(app.save_pdf_to_path_checked(alt_path.clone()).is_ok());
+        assert!(alt_path.is_file());
+    }
+
+    // 6. [Wave-2 P2 #9 — #194] Sınır dışı /Dest reddedilmeli ve 0-sayfalık PDF hata vermeli
+    {
+        let base = create_sample_pdf(&["Tek Sayfa"]).unwrap();
+        let mut doc = Document::load_mem(&base).unwrap();
+        let bad_item = doc.add_object(dictionary! {
+            "Title" => Object::string_literal("Bozuk Hedef"),
+            "Dest" => vec![9_999_999_i64.into(), Object::Name(b"Fit".to_vec())],
+        });
+        let outlines_id = doc.add_object(dictionary! {
+            "Type" => "Outlines",
+            "First" => bad_item,
+            "Last" => bad_item,
+            "Count" => 1,
+        });
+        let root_id = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        doc.get_object_mut(root_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Outlines", outlines_id);
+        let mut bad_dest_bytes = Vec::new();
+        doc.save_to(&mut bad_dest_bytes).unwrap();
+        let outlines = extract_outlines_from_slice(&bad_dest_bytes);
+        assert!(
+            outlines.iter().all(|o| o.page_index < 1),
+            "Sınır dışı /Dest [9999999 /Fit] sahte sayfa indeksi üretmemeli: {:?}",
+            outlines
+        );
+
+        let mut zero_doc = Document::with_version("1.5");
+        let zp_id = zero_doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => Vec::<Object>::new(),
+            "Count" => 0,
+        });
+        let zc_id = zero_doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => zp_id });
+        zero_doc.trailer.set("Root", zc_id);
+        let mut zero_bytes = Vec::new();
+        zero_doc.save_to(&mut zero_bytes).unwrap();
+        assert!(
+            pdf_page_count_from_slice(&zero_bytes).is_err(),
+            "0-sayfalık PDF 1 sayfa gibi maskelenmemeli!"
+        );
+    }
+
+    // 7. [Wave-2 P1 #2 & P2 #8 — #190] Çoklu modalda tek Esc yalnızca en üstteki modalı kapatmalı + Light -> White (Açık)
+    {
+        let ctx = egui::Context::default();
+        let mut app = AnvilPressApp::new(&ctx, None);
+        app.settings_modal_open = true;
+        app.security_modal.open = true;
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1200.0, 800.0),
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.security_modal.open && app.settings_modal_open,
+            "Tek Esc yalnızca en üstteki modalı kapatmalı (alttaki Ayarlar açık kalmalı)!"
+        );
+        run_frame(
+            &mut app,
+            &ctx,
+            Vec2::new(1200.0, 800.0),
+            vec![Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(
+            !app.settings_modal_open,
+            "İkinci Esc alttaki modalı kapatmalı!"
+        );
+
+        let light_cfg = PressSettings::from_json_str(r#"{"theme":"Light"}"#);
+        assert_eq!(
+            light_cfg.theme,
+            ThemeMode::White,
+            "Forge 'Light' senkronizasyonu mor Renkli yerine nötr Açık (White) temaya eşlenmeli!"
+        );
+        assert_eq!(ThemeMode::White.label_tr(), "Açık");
+        assert_eq!(ThemeMode::Colorful.label_tr(), "Renkli");
+        assert_eq!(ThemeMode::Dark.label_tr(), "Koyu");
+        assert_eq!(ThemeMode::DarkGray.label_tr(), "Koyu Gri");
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

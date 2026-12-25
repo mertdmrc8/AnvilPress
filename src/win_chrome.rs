@@ -522,6 +522,21 @@ mod imp {
         }
     }
 
+    fn enable_per_monitor_dpi_v2() {
+        unsafe {
+            let u32_w = to_wide("user32.dll");
+            let u32_mod = GetModuleHandleW(u32_w.as_ptr());
+            if u32_mod != 0 {
+                let p = GetProcAddress(u32_mod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+                if !p.is_null() {
+                    let f: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(p);
+                    // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ((DPI_AWARENESS_CONTEXT)-4)
+                    let _ = f((-4isize) as *mut c_void);
+                }
+            }
+        }
+    }
+
     fn system_dpi_scale() -> f32 {
         unsafe {
             let u32_w = to_wide("user32.dll");
@@ -540,19 +555,53 @@ mod imp {
         1.0
     }
 
-    /// Çark penceresini Win32 imleç konumunun tam merkezine yerleştirir ve ekran sınırları içine kırpar.
+    fn monitor_dpi_scale(hmon: isize) -> f32 {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LoadLibraryW(lp_lib_file_name: *const u16) -> isize;
+        }
+        if hmon != 0 {
+            unsafe {
+                let shcore_w = to_wide("shcore.dll");
+                let shcore_mod = LoadLibraryW(shcore_w.as_ptr());
+                if shcore_mod != 0 {
+                    let p = GetProcAddress(shcore_mod, b"GetDpiForMonitor\0".as_ptr());
+                    if !p.is_null() {
+                        let f: unsafe extern "system" fn(isize, u32, *mut u32, *mut u32) -> i32 =
+                            std::mem::transmute(p);
+                        let mut dpi_x: u32 = 96;
+                        let mut dpi_y: u32 = 96;
+                        // MDT_EFFECTIVE_DPI = 0
+                        if f(hmon, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x >= 96 {
+                            return dpi_x as f32 / 96.0;
+                        }
+                    }
+                }
+            }
+        }
+        system_dpi_scale()
+    }
+
+    /// Çark penceresini Win32 Per-Monitor V2 DPI farkındalığıyla imleç konumunun tam merkezine
+    /// yerleştirir ve hedef monitörün çalışma alanı içine kırpar (karma DPI çoklu monitör güvenli).
     pub fn cursor_centered_window_pos(win_w: f32, win_h: f32) -> Option<[f32; 2]> {
+        enable_per_monitor_dpi_v2();
         let mut pt = Point::default();
         if unsafe { GetCursorPos(&mut pt) } == 0 {
             return None;
         }
-        let scale = system_dpi_scale().max(1.0);
+        let primary_scale = system_dpi_scale().max(1.0);
+        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let mon_scale = monitor_dpi_scale(hmon).max(1.0);
+        let phys_w = win_w * mon_scale;
+        let phys_h = win_h * mon_scale;
+        let pad = 8.0 * mon_scale;
+
         let mut min_x = 0.0_f32;
         let mut min_y = 0.0_f32;
-        let mut max_x = 1920.0_f32;
-        let mut max_y = 1080.0_f32;
+        let mut max_x = 1920.0_f32 * primary_scale;
+        let mut max_y = 1080.0_f32 * primary_scale;
 
-        let hmon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
         if hmon != 0 {
             let mut mi = MonitorInfo {
                 cb_size: std::mem::size_of::<MonitorInfo>() as u32,
@@ -561,18 +610,18 @@ mod imp {
                 dw_flags: 0,
             };
             if unsafe { GetMonitorInfoW(hmon, &mut mi) } != 0 {
-                min_x = mi.rc_work.left as f32 / scale;
-                min_y = mi.rc_work.top as f32 / scale;
-                max_x = mi.rc_work.right as f32 / scale;
-                max_y = mi.rc_work.bottom as f32 / scale;
+                min_x = mi.rc_work.left as f32;
+                min_y = mi.rc_work.top as f32;
+                max_x = mi.rc_work.right as f32;
+                max_y = mi.rc_work.bottom as f32;
             }
         }
 
-        let cx = pt.x as f32 / scale;
-        let cy = pt.y as f32 / scale;
-        let x = (cx - win_w * 0.5).clamp(min_x + 8.0, (max_x - win_w - 8.0).max(min_x + 8.0));
-        let y = (cy - win_h * 0.45).clamp(min_y + 8.0, (max_y - win_h - 8.0).max(min_y + 8.0));
-        Some([x, y])
+        let phys_x = (pt.x as f32 - phys_w * 0.5)
+            .clamp(min_x + pad, (max_x - phys_w - pad).max(min_x + pad));
+        let phys_y = (pt.y as f32 - phys_h * 0.45)
+            .clamp(min_y + pad, (max_y - phys_h - pad).max(min_y + pad));
+        Some([phys_x / primary_scale, phys_y / primary_scale])
     }
 
     const SHELL_KEY_PATH: &str = r"Software\Classes\*\shell\AnvilPressConvert";

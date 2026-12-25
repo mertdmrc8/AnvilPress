@@ -162,7 +162,7 @@ impl QuickConvertWheelApp {
 
     fn save_wheel_settings(&self) {
         if self.persist_settings {
-            self.settings.save();
+            self.settings.save_wheel_settings();
         }
     }
 
