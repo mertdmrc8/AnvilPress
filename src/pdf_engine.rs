@@ -3346,6 +3346,9 @@ fn encode_winansi_turkish_safe(s: &str) -> Vec<u8> {
 }
 
 pub(crate) fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
+    if raw.is_empty() {
+        return Err("PDF dosyası boş (0 bayt).".to_string());
+    }
     let mut doc = catch_unwind(AssertUnwindSafe(|| Document::load_mem(raw)))
         .map_err(|_| "PDF nesneleri ayrıştırılırken beklenmeyen bir hata yakalandı.".to_string())?
         .map_err(|e| format!("PDF ayrıştırılamadı: {}", e))?;
@@ -3354,6 +3357,16 @@ pub(crate) fn load_lopdf_from_slice(raw: &[u8]) -> Result<Document, String> {
             return Err("Bu PDF şifre korumalı olduğu için düzenlenemez.".to_string());
         }
     }
+    // PDF 1.5+ sıkıştırılmış nesne akışları (/ObjStm) ve çapraz başvuru akışları (/XRef)
+    // `Document::load_mem` tarafından zaten `doc.objects` içine açılmıştır; artıkları temizle.
+    doc.objects.retain(|_, obj| {
+        !obj.as_stream()
+            .ok()
+            .and_then(|s| s.dict.get(b"Type").ok())
+            .and_then(|t| t.as_name().ok())
+            .map(|n| n == b"ObjStm" || n == b"XRef")
+            .unwrap_or(false)
+    });
     Ok(doc)
 }
 
@@ -4004,14 +4017,21 @@ fn merge_document_pages(
         if Some(id) == other_root {
             continue;
         }
-        let is_pages_node = obj
+        let is_skip_node = obj
             .as_dict()
             .ok()
             .and_then(|d| d.get(b"Type").ok())
             .and_then(|t| t.as_name().ok())
             .map(|n| n == b"Pages")
-            .unwrap_or(false);
-        if is_pages_node {
+            .unwrap_or(false)
+            || obj
+                .as_stream()
+                .ok()
+                .and_then(|s| s.dict.get(b"Type").ok())
+                .and_then(|t| t.as_name().ok())
+                .map(|n| n == b"ObjStm" || n == b"XRef")
+                .unwrap_or(false);
+        if is_skip_node {
             continue;
         }
         base.objects.insert(id, obj);
@@ -9573,16 +9593,18 @@ pub fn load_stamp_png_bytes(dir: &Path, entry: &StampLibraryEntry) -> Result<Vec
     std::fs::read(&p).map_err(|e| format!("İmza görseli okunamadı ({}): {}", p.display(), e))
 }
 
-/// Seçilen konum, ölçek ve en-boy oranından normalleştirilmiş sayfa dikdörtgeni hesaplar.
-pub fn compute_stamp_norm_rect(
+/// Seçilen konum, ölçek, görsel en-boy oranı ve gerçek görünür sayfa oranından (0°/90°/180°/270°/yatay)
+/// normalleştirilmiş sayfa dikdörtgeni hesaplar (v1.11.2).
+pub fn compute_stamp_norm_rect_for_page(
     placement: StampPlacement,
     scale: f32,
     aspect_ratio: f32,
+    page_vis_aspect: f32,
 ) -> [f32; 4] {
     let w = scale.clamp(0.08, 0.70);
     let ar = aspect_ratio.clamp(0.4, 5.0);
-    // Standart A4 oranı (~0.707) hesaba katılarak görsel oran korunur
-    let h = (w / ar * 0.72).clamp(0.04, 0.40);
+    let page_ar = page_vis_aspect.clamp(0.35, 3.0);
+    let h = (w / ar * page_ar).clamp(0.04, 0.45);
     let margin_x = 0.055_f32;
     let margin_y = 0.065_f32;
     let (x0, y0) = match placement {
@@ -9603,6 +9625,16 @@ pub fn compute_stamp_norm_rect(
     ]
 }
 
+/// Seçilen konum, ölçek ve en-boy oranından (standart A4 dikey oranı) normalleştirilmiş sayfa dikdörtgeni hesaplar.
+#[allow(dead_code)]
+pub fn compute_stamp_norm_rect(
+    placement: StampPlacement,
+    scale: f32,
+    aspect_ratio: f32,
+) -> [f32; 4] {
+    compute_stamp_norm_rect_for_page(placement, scale, aspect_ratio, 0.72)
+}
+
 /// İmza/kaşe PNG görselini (şeffaf alfa maskeli) ve isteğe bağlı tarih/saat damgasını doğrudan PDF sayfasına gömer.
 pub fn embed_signature_or_stamp_in_slice(
     raw: &[u8],
@@ -9617,15 +9649,27 @@ pub fn embed_signature_or_stamp_in_slice(
     let (iw, ih) = rgba.dimensions();
     let (px_count, rgb_len) = checked_rgb_len(iw, ih)?;
     let aspect = iw as f32 / ih as f32;
-    let norm_rect = compute_stamp_norm_rect(placement, scale, aspect);
 
     let mut doc = load_lopdf_from_slice(raw)?;
     let page_ids = ordered_page_ids(&doc)?;
     let pid = *page_ids
         .get(page_idx)
         .ok_or_else(|| format!("Geçersiz sayfa indeksi: {}", page_idx + 1))?;
-    let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
     let rot = ((get_page_rotation(&doc, pid) % 360) + 360) % 360;
+    let page_box = get_page_box(&doc, pid);
+    let (vis_w, vis_h) = if rot == 90 || rot == 270 {
+        (
+            (page_box[3] - page_box[1]).max(1.0),
+            (page_box[2] - page_box[0]).max(1.0),
+        )
+    } else {
+        (
+            (page_box[2] - page_box[0]).max(1.0),
+            (page_box[3] - page_box[1]).max(1.0),
+        )
+    };
+    let norm_rect = compute_stamp_norm_rect_for_page(placement, scale, aspect, vis_w / vis_h);
+    let pdf_box = norm_rect_to_pdf_box(&doc, pid, norm_rect)?;
     let w = (pdf_box[2] - pdf_box[0]).max(12.0);
     let h = (pdf_box[3] - pdf_box[1]).max(8.0);
 

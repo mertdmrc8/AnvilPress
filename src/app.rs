@@ -54,6 +54,7 @@ use crate::win_chrome;
 const MAX_PAGE_TEXTURES: usize = 16;
 const MAX_THUMB_TEXTURES: usize = 96;
 const MAX_TEXT_SPAN_PAGES: usize = 32;
+const MAX_IMAGE_META_PAGES: usize = 48;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolMode {
@@ -2128,6 +2129,41 @@ impl AnvilPressApp {
         }
     }
 
+    /// Doldurulan AcroForm alanlarını doğrudan açık belgenin belleğine uygular,
+    /// belgeyi kirli (dirty) işaretler ve tam Geri Al / Yinele (Undo/Redo) geçmişi oluşturur (v1.11.2).
+    pub fn apply_filled_form_in_memory(&mut self, flatten: bool) -> Result<(), String> {
+        let raw = self
+            .ws
+            .bytes
+            .as_ref()
+            .ok_or_else(|| "Açık bir PDF belgesi yok.".to_string())?;
+        if self.form_fill_state.fields.is_empty() {
+            return Err("Uygulanacak form alanı bulunamadı.".to_string());
+        }
+        let out = fill_form_in_slice(raw.as_slice(), &self.form_fill_state.fields, flatten)?;
+        let keep = self.current_page;
+        self.ws.selected_page = keep;
+        self.ws.commit_edited_bytes(out)?;
+        self.invalidate_textures();
+        self.lock_page_view(keep);
+        if flatten {
+            self.form_fill_state.fields.clear();
+        }
+        self.form_fill_state.error = None;
+        self.form_fill_state.open = false;
+        self.status_msg = Some((
+            if flatten {
+                "Form alanları belgeye düzleştirilerek (salt-okunur) uygulandı. Ctrl+Z ile geri alınabilir."
+                    .to_string()
+            } else {
+                "Form alanları belgeye uygulandı. Kaydetmek için Ctrl+S, geri almak için Ctrl+Z kullanın."
+                    .to_string()
+            },
+            false,
+        ));
+        Ok(())
+    }
+
     pub fn request_save_filled_form_async(&mut self, flatten: bool, target: PathBuf) {
         let Some(ref bytes) = self.ws.bytes else { return };
         self.form_fill_state.saving = true;
@@ -3396,6 +3432,19 @@ impl AnvilPressApp {
                             self.status_msg = Some((e, true));
                         }
                     }
+                    while self.page_images_cache.len() > MAX_IMAGE_META_PAGES {
+                        let cur = self.current_page;
+                        if let Some(&farthest_key) = self
+                            .page_images_cache
+                            .keys()
+                            .filter(|&&(_, p)| p != page_idx)
+                            .max_by_key(|&&(_, p)| p.abs_diff(cur))
+                        {
+                            self.page_images_cache.remove(&farthest_key);
+                        } else {
+                            break;
+                        }
+                    }
                 }
                 WorkerResp::ImagePreviewExtracted {
                     rev,
@@ -3708,19 +3757,29 @@ impl AnvilPressApp {
         }
     }
 
-    fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) {
+    pub fn handle_dropped_paths(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
         }
+        let mut seen: HashSet<String> = HashSet::with_capacity(paths.len());
         let mut pdfs = Vec::new();
         let mut rejected_names = Vec::new();
         for p in paths {
-            let is_pdf = p.is_file()
+            let norm_key = if cfg!(windows) {
+                p.to_string_lossy().replace('/', "\\").to_ascii_lowercase()
+            } else {
+                p.to_string_lossy().into_owned()
+            };
+            if !seen.insert(norm_key) {
+                continue;
+            }
+            let is_valid_pdf = p.is_file()
                 && p.extension()
                     .and_then(|e| e.to_str())
                     .map(|e| e.eq_ignore_ascii_case("pdf"))
-                    .unwrap_or(false);
-            if is_pdf {
+                    .unwrap_or(false)
+                && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false);
+            if is_valid_pdf {
                 pdfs.push(p);
             } else {
                 let n = p
@@ -3731,15 +3790,34 @@ impl AnvilPressApp {
                 rejected_names.push(n);
             }
         }
+        let rejected_summary = if rejected_names.len() > 4 {
+            format!(
+                "{} (+{} diğer)",
+                rejected_names[..4].join(", "),
+                rejected_names.len() - 4
+            )
+        } else {
+            rejected_names.join(", ")
+        };
         if pdfs.is_empty() {
             self.status_msg = Some((
                 format!(
-                    "Yalnızca .pdf dosyaları bırakılabilir (desteklenmeyen: {}).",
-                    rejected_names.join(", ")
+                    "Yalnızca boş olmayan .pdf dosyaları bırakılabilir (desteklenmeyen/boş: {}).",
+                    rejected_summary
                 ),
                 true,
             ));
             return;
+        }
+        if !rejected_names.is_empty() {
+            self.status_msg = Some((
+                format!(
+                    "{} geçersiz/boş öğe atlandı ({}).",
+                    rejected_names.len(),
+                    rejected_summary
+                ),
+                true,
+            ));
         }
         if self.ws.is_open() {
             // Açık belgenin üzerine sessizce birleştirme YAPMA — kullanıcıya sor!

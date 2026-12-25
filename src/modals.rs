@@ -3687,6 +3687,7 @@ fn draw_compare_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressP
 fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &PressPalette) {
     let mut open = true;
     let mut close_now = false;
+    let mut apply_in_memory = false;
     let mut save_action: Option<bool> = None; // false = editable, true = flatten
 
     egui::Window::new("Form Doldur — AcroForm")
@@ -3853,7 +3854,14 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
             let can_save = !app.form_fill_state.fields.is_empty() && !app.form_fill_state.saving;
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(can_save, |ui| {
-                    if fluent_primary_btn(ui, pal.accent, "Doldurulmuş Kaydet", 142.0).clicked() {
+                    if fluent_primary_btn(ui, pal.solid_accent_bg(), "Belgeye Uygula", 122.0)
+                        .on_hover_text("Form değerlerini açık belgeye uygula (Ctrl+Z ile geri alınabilir)")
+                        .clicked()
+                    {
+                        apply_in_memory = true;
+                    }
+                    ui.add_space(4.0);
+                    if fluent_secondary_btn(ui, pal, "Doldurulmuş Kaydet", 142.0).clicked() {
                         save_action = Some(false);
                     }
                     ui.add_space(4.0);
@@ -3874,6 +3882,12 @@ fn draw_form_fill_modal(app: &mut AnvilPressApp, ctx: &egui::Context, pal: &Pres
                 }
             });
         });
+
+    if apply_in_memory {
+        if let Err(e) = app.apply_filled_form_in_memory(false) {
+            app.form_fill_state.error = Some(e);
+        }
+    }
 
     if let Some(flatten) = save_action {
         let base_stem = app

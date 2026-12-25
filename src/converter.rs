@@ -1476,6 +1476,9 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
     let mut in_t = false;
     let mut del_depth: usize = 0;
     let mut instr_depth: usize = 0;
+    let mut tc_depth: usize = 0;
+    let mut tc_in_row_count: usize = 0;
+    let mut para_in_cell_count: usize = 0;
 
     for ch in xml.chars() {
         if ch == '<' {
@@ -1504,14 +1507,42 @@ pub(crate) fn extract_text_from_docx(path: &Path) -> Result<String, String> {
                 (true, _, "w:del" | "w:delText") => del_depth = del_depth.saturating_sub(1),
                 (false, false, "w:instrText") => instr_depth += 1,
                 (true, _, "w:instrText") => instr_depth = instr_depth.saturating_sub(1),
-                (true, _, "w:p" | "w:tr") | (false, _, "w:br")
-                    if del_depth == 0 && instr_depth == 0 =>
-                {
+                (false, false, "w:tr") if del_depth == 0 && instr_depth == 0 => {
+                    tc_in_row_count = 0;
+                }
+                (false, false, "w:tc") if del_depth == 0 && instr_depth == 0 => {
+                    if tc_in_row_count > 0 && tc_depth == 0 {
+                        out.push_str(" | ");
+                    }
+                    tc_depth += 1;
+                    tc_in_row_count += 1;
+                    para_in_cell_count = 0;
+                }
+                (true, _, "w:tc") if del_depth == 0 && instr_depth == 0 => {
+                    tc_depth = tc_depth.saturating_sub(1);
+                }
+                (false, false, "w:p") if del_depth == 0 && instr_depth == 0 && tc_depth > 0 => {
+                    if para_in_cell_count > 0 && !out.ends_with(' ') && !out.ends_with("| ") {
+                        out.push(' ');
+                    }
+                    para_in_cell_count += 1;
+                }
+                (true, _, "w:p") if del_depth == 0 && instr_depth == 0 => {
+                    if tc_depth == 0 {
+                        out.push('\n');
+                    }
+                }
+                (true, _, "w:tr") if del_depth == 0 && instr_depth == 0 => {
                     out.push('\n');
                 }
-                (false, _, "w:tab") | (true, _, "w:tc")
-                    if del_depth == 0 && instr_depth == 0 =>
-                {
+                (false, _, "w:br") if del_depth == 0 && instr_depth == 0 => {
+                    if tc_depth == 0 {
+                        out.push('\n');
+                    } else {
+                        out.push(' ');
+                    }
+                }
+                (false, _, "w:tab") if del_depth == 0 && instr_depth == 0 => {
                     out.push('\t');
                 }
                 _ => {}
@@ -3441,6 +3472,9 @@ fn export_sheets_to_pdf(
     title: &str,
     target: &Path,
 ) -> Result<(), String> {
+    if sheets.is_empty() {
+        return Err("Dışa aktarılacak çalışma sayfası bulunamadı.".to_string());
+    }
     let mut doc = Document::with_version("1.4");
     let pages_id = doc.new_object_id();
 
@@ -3503,7 +3537,10 @@ fn export_sheets_to_pdf(
         let top_y = ph - margin - 24.0;
         let usable_h = top_y - (margin + 22.0);
         let rows_per_page = (usable_h / row_h).floor().max(1.0) as usize;
-        let header_row = rows.first().cloned().unwrap_or_default();
+        let header_row = rows
+            .first()
+            .cloned()
+            .unwrap_or_else(|| vec!["(Boş çalışma sayfası)".to_string()]);
         let data_rows: &[Vec<String>] = if rows.len() > 1 { &rows[1..] } else { &[] };
         let data_per_page = rows_per_page.saturating_sub(1).max(1);
 
@@ -3535,7 +3572,15 @@ fn export_sheets_to_pdf(
                 all_page_rows.push((dr, false));
             }
 
-            let font_sz = if ncols > 10 { 7.2_f32 } else if ncols > 7 { 8.0_f32 } else { 8.8_f32 };
+            let font_sz = if ncols > 14 {
+                6.4_f32
+            } else if ncols > 10 {
+                7.2_f32
+            } else if ncols > 7 {
+                8.0_f32
+            } else {
+                8.8_f32
+            };
             let mut y = top_y;
             for (r_i, (cells, is_hdr)) in all_page_rows.iter().enumerate() {
                 let y_bot = y - row_h;
@@ -3558,11 +3603,15 @@ fn export_sheets_to_pdf(
                     ops.push(Operation::new("S", vec![]));
                     if let Some(txt) = cells.get(c) {
                         if !txt.is_empty() {
-                            let max_chars = ((cw - 6.0) / (font_sz * 0.54)).floor().max(2.0) as usize;
+                            let max_chars = ((cw - 5.0).max(2.0) / (font_sz * 0.54)).floor().max(1.0) as usize;
                             let clipped = if txt.chars().count() > max_chars {
-                                let mut s: String = txt.chars().take(max_chars.saturating_sub(1)).collect();
-                                s.push('…');
-                                s
+                                if max_chars <= 1 {
+                                    txt.chars().take(1).collect()
+                                } else {
+                                    let mut s: String = txt.chars().take(max_chars - 1).collect();
+                                    s.push('…');
+                                    s
+                                }
                             } else {
                                 txt.clone()
                             };

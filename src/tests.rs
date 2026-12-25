@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.11.1");
+    assert_eq!(sys.app_version, "1.11.2");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.11.1"));
+    assert!(md_with_sys.contains("AnvilPress v1.11.2"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -4292,7 +4292,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
     use crate::icons::{paint_icon, Icon};
     use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.1");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.11.2");
 
     // 1) Obsidian Bento (Dark) kesin renk belirteçleri
     let dark = PressPalette::for_mode(ThemeMode::Dark);
@@ -5556,4 +5556,419 @@ fn test_round9_adversarial_stability_audit_regression() {
     let json_rep = build_kvkk_audit_report_json(&audit1).unwrap();
     assert!(!txt_rep.contains("10000000146") && !txt_rep.contains("TR330006100519786457841326"));
     assert!(!json_rep.contains("10000000146") && !json_rep.contains("TR330006100519786457841326"));
+}
+
+/// Round-10 (v1.11.2) — Deep Stability & Polish Audit Regresyon Testi:
+/// 1) PDF 1.5+ sıkıştırılmış nesne akışı (`ObjStm` / `save_modern`) yükleme, merge, 2-PDF split (ZIP yok),
+///    extract, rotate, crop ve compress kararlılığı
+/// 2) AcroForm Türkçe `ĞğİıŞş` doldurma + bellek içi uygulama (`apply_filled_form_in_memory`) + Undo/Redo + flatten
+/// 3) 90°/270° döndürülmüş sayfalarda imza/kaşe görsel en-boy oranı korunumu (`compute_stamp_norm_rect_for_page`)
+/// 4) Türkçe büyük/küçük harf araması (`İ/i`, `I/ı`) + Temiz açılış/kaydırma/yakınlaştırma kirli bayrak üretmemesi
+///    ve gerçek düzenlemelerin `dirty = true` + geri alınca temizlenme doğruluğu
+/// 5) Çoklu sayfa + boş sayfa + 16 sütunlu geniş XLSX→PDF, DOCX tablo satır bütünlüğü, 0-bayt/bozuk dosya çökme koruması,
+///    sürükle-bırak tekilleştirme & 0-bayt PDF reddi
+#[test]
+fn test_round10_deep_stability_and_polish_regression() {
+    use crate::converter::{
+        execute_quick_convert_with_options, export_pdf_bytes_to_docx, extract_text_from_docx,
+        read_xlsx_sheets, QuickConvertOptions, QuickTargetKind,
+    };
+    use crate::pdf_engine::{
+        compute_stamp_norm_rect_for_page, embed_signature_or_stamp_in_slice,
+        extract_all_pages_text_from_slice, extract_form_fields_from_slice,
+        extract_pages_from_slice_with_options, fill_form_in_slice,
+        inspect_page_images_from_slice, search_text_in_bytes_with_options,
+        split_pdf_at_page_to_files, CompressionPreset, SearchOptions, StampPlacement,
+    };
+    use lopdf::{dictionary, Document, Object, Stream};
+    use std::io::Write;
+
+    let tmp_dir = std::env::temp_dir().join(format!("anvilpress_r10_audit_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // ─── 1) PDF 1.5+ Compressed Object Stream (ObjStm / save_modern) tam boru hattı ───
+    let base_v14 = create_sample_pdf(&[
+        "ObjStm Sayfa Bir: İstanbul ve IŞIK",
+        "ObjStm Sayfa Iki: Şişli Çağrı",
+        "ObjStm Sayfa Uc: Örnek Belge",
+    ])
+    .unwrap();
+    let mut modern_doc = Document::load_mem(&base_v14).unwrap();
+    let mut modern_bytes = Vec::new();
+    modern_doc.save_modern(&mut modern_bytes).unwrap();
+    assert!(
+        modern_bytes.windows(7).any(|w| w == b"/ObjStm")
+            || modern_bytes.windows(5).any(|w| w == b"/XRef"),
+        "save_modern PDF 1.5+ ObjStm/XRef akışı üretmeli"
+    );
+
+    // ObjStm içeren PDF yüklenip bölünebilmeli (2 ayrı PDF, ZIP yok), çıkarılabilmeli, birleştirilebilmeli
+    let p1 = tmp_dir.join("split_part1.pdf");
+    let p2 = tmp_dir.join("split_part2.pdf");
+    let (c1, c2) = split_pdf_at_page_to_files(&modern_bytes, 2, &p1, &p2).unwrap();
+    assert_eq!((c1, c2), (1, 2));
+    assert!(p1.is_file() && p2.is_file());
+    let p1_bytes = std::fs::read(&p1).unwrap();
+    let p2_bytes = std::fs::read(&p2).unwrap();
+    assert!(p1_bytes.starts_with(b"%PDF-") && p2_bytes.starts_with(b"%PDF-"));
+
+    let mut merge_ws = PdfWorkspace::default();
+    merge_ws.open_bytes(p1_bytes, None).unwrap();
+    let added = merge_ws.merge_pdf_byte_list(&[p2_bytes], None).unwrap();
+    assert_eq!(added, 2);
+    assert_eq!(merge_ws.page_count(), 3);
+    assert!(merge_ws.dirty, "Birleştirme belgeyi kirli işaretlemeli");
+    merge_ws.rotate_pages(&[0], 90).unwrap();
+    merge_ws.crop_page(1, [0.05, 0.05, 0.95, 0.95]).unwrap();
+    let extracted = extract_pages_from_slice_with_options(
+        merge_ws.bytes.as_ref().unwrap(),
+        &[0, 2],
+        false,
+    )
+    .unwrap();
+    let ext_texts = extract_all_pages_text_from_slice(&extracted, 2).unwrap();
+    assert!(ext_texts[0].contains("ObjStm Sayfa Bir"));
+    assert!(ext_texts[1].contains("ObjStm Sayfa Uc"));
+
+    // ─── 2) AcroForm Türkçe ĞğİıŞş bellek içi uygulama + dirty + Undo/Redo + flatten ───
+    let mut form_doc = Document::with_version("1.4");
+    let pages_id = form_doc.new_object_id();
+    let page_id = form_doc.new_object_id();
+    let content_id = form_doc.add_object(Stream::new(dictionary! {}, Vec::new()));
+    let field_id = form_doc.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Widget",
+        "FT" => "Tx",
+        "T" => Object::string_literal("AdSoyad"),
+        "Rect" => vec![50.into(), 700.into(), 300.into(), 730.into()],
+        "P" => Object::Reference(page_id),
+        "V" => Object::string_literal(""),
+    });
+    form_doc.objects.insert(
+        page_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => content_id,
+            "Resources" => dictionary! {},
+            "Annots" => vec![Object::Reference(field_id)],
+        }),
+    );
+    form_doc.objects.insert(
+        pages_id,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+        }),
+    );
+    let acro_id = form_doc.add_object(dictionary! {
+        "Fields" => vec![Object::Reference(field_id)],
+    });
+    let cat_id = form_doc.add_object(dictionary! {
+        "Type" => "Catalog",
+        "Pages" => pages_id,
+        "AcroForm" => acro_id,
+    });
+    form_doc.trailer.set("Root", cat_id);
+    let mut form_pdf_bytes = Vec::new();
+    form_doc.save_to(&mut form_pdf_bytes).unwrap();
+
+    let ctx = egui::Context::default();
+    let mut app = AnvilPressApp::new(&ctx, None);
+    app.ws.open_bytes(form_pdf_bytes.clone(), None).unwrap();
+    assert!(!app.ws.dirty, "Temiz açılış dirty=false olmalı");
+
+    // Temiz belgede kaydırma + yakınlaştırma + kapatma isteği kirli uyarı penceresini AÇMAMALI!
+    run_frame(&mut app, &ctx, Vec2::new(1280.0, 800.0), vec![]);
+    let wheel_input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1280.0, 800.0))),
+        modifiers: egui::Modifiers::CTRL,
+        events: vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: Vec2::new(0.0, 1.0),
+            modifiers: egui::Modifiers::CTRL,
+        }],
+        ..Default::default()
+    };
+    let _ = ctx.run(wheel_input, |c| app.render_frame(c));
+    assert!(!app.ws.dirty, "Yakınlaştırma belgeyi kirli işaretlememeli");
+    assert!(!app.confirm_close_open);
+
+    // AcroForm Türkçe değerlerle bellek içi uygulama -> dirty=true -> Undo -> dirty=false!
+    let mut fields = extract_form_fields_from_slice(&form_pdf_bytes).unwrap();
+    assert_eq!(fields.len(), 1);
+    fields[0].value = "Çağrı Şahin Ğüİı".to_string();
+    app.form_fill_state.fields = fields.clone();
+    app.apply_filled_form_in_memory(false).unwrap();
+    assert!(app.ws.dirty, "Bellek içi form uygulaması belgeyi kirli işaretlemeli");
+    let reloaded_fields = extract_form_fields_from_slice(app.ws.bytes.as_ref().unwrap()).unwrap();
+    assert_eq!(reloaded_fields[0].value, "Çağrı Şahin Ğüİı");
+    app.perform_undo().unwrap();
+    assert!(!app.ws.dirty, "Başlangıca geri alınınca dirty=false olmalı");
+    app.perform_redo().unwrap();
+    assert!(app.ws.dirty);
+
+    // Düzleştirilmiş (flatten) formda Türkçe metin doğrudan sayfa akışına yazılmalı ve widget silinmeli
+    let flat_bytes = fill_form_in_slice(&form_pdf_bytes, &fields, true).unwrap();
+    assert!(extract_form_fields_from_slice(&flat_bytes).unwrap().is_empty());
+    let flat_txt = extract_all_pages_text_from_slice(&flat_bytes, 1).unwrap();
+    assert!(
+        flat_txt[0].contains("Şahin") || flat_txt[0].contains("Sahin"),
+        "Düzleştirilen Türkçe form değeri sayfada yer almalı: {}",
+        flat_txt[0]
+    );
+
+    // ─── 3) 90°/270° Döndürülmüş Sayfada İmza/Kaşe En-Boy Oranı Korunumu ───
+    let portrait_r = compute_stamp_norm_rect_for_page(
+        StampPlacement::BottomRight,
+        0.24,
+        2.0,
+        595.0 / 842.0,
+    );
+    let landscape_r = compute_stamp_norm_rect_for_page(
+        StampPlacement::BottomRight,
+        0.24,
+        2.0,
+        842.0 / 595.0,
+    );
+    // Yatay (90°/270°) sayfada normalize yükseklik, dikey sayfaya göre ~2x daha büyük olmalı ki görsel ezilmesin!
+    assert!(
+        (landscape_r[3] - landscape_r[1]) > (portrait_r[3] - portrait_r[1]) * 1.6,
+        "90°/270° döndürülmüş sayfada imza dikey oranı korunmalı"
+    );
+    let mut stamp_img = image::RgbaImage::new(120, 60);
+    for px in stamp_img.pixels_mut() {
+        *px = image::Rgba([30, 64, 175, 255]);
+    }
+    let mut png_buf = Vec::new();
+    {
+        use image::ImageEncoder;
+        let enc = image::codecs::png::PngEncoder::new(&mut png_buf);
+        enc.write_image(&stamp_img, 120, 60, image::ColorType::Rgba8.into())
+            .unwrap();
+    }
+    let mut rot_ws = PdfWorkspace::default();
+    rot_ws.open_bytes(create_sample_pdf(&["Dondurulmus Imza"]).unwrap(), None).unwrap();
+    rot_ws.rotate_pages(&[0], 90).unwrap();
+    let stamped_rot = embed_signature_or_stamp_in_slice(
+        rot_ws.bytes.as_ref().unwrap(),
+        0,
+        &png_buf,
+        StampPlacement::BottomRight,
+        0.22,
+        Some("İmzalandı: Çağrı"),
+    )
+    .unwrap();
+    let imgs_rot = inspect_page_images_from_slice(&stamped_rot, 0).unwrap();
+    assert!(!imgs_rot.is_empty(), "90° döndürülmüş sayfaya gömülen imza algılanmalı");
+
+    // ─── 4) Türkçe Büyük/Küçük Harf Araması (İ/i ve I/ı — gerçek Türkçe CP1254 PDF üzerinden) ───
+    let tr_pdf_path = tmp_dir.join("turkce_arama.pdf");
+    crate::converter::export_plain_text_to_pdf(
+        "İSTANBUL ve IŞIK ile istanbul ışık",
+        "Türkçe Arama",
+        &tr_pdf_path,
+    )
+    .unwrap();
+    let tr_pdf = std::fs::read(&tr_pdf_path).unwrap();
+    let exact_i = search_text_in_bytes_with_options(
+        &tr_pdf,
+        1,
+        "istanbul",
+        SearchOptions {
+            turkish_exact: true,
+            whole_word: true,
+        },
+    );
+    assert_eq!(exact_i.total_occurrences, 2, "İSTANBUL ve istanbul eşleşmeli");
+    let exact_dotless = search_text_in_bytes_with_options(
+        &tr_pdf,
+        1,
+        "ışık",
+        SearchOptions {
+            turkish_exact: true,
+            whole_word: true,
+        },
+    );
+    assert_eq!(exact_dotless.total_occurrences, 2, "IŞIK ve ışık eşleşmeli");
+    let exact_mismatch = search_text_in_bytes_with_options(
+        &tr_pdf,
+        1,
+        "isik",
+        SearchOptions {
+            turkish_exact: true,
+            whole_word: true,
+        },
+    );
+    assert_eq!(exact_mismatch.total_occurrences, 0, "Tam Türkçe modda 'isik' != 'IŞIK'");
+    let folded_match = search_text_in_bytes_with_options(
+        &tr_pdf,
+        1,
+        "isik",
+        SearchOptions {
+            turkish_exact: false,
+            whole_word: true,
+        },
+    );
+    assert_eq!(folded_match.total_occurrences, 2, "Katlamalı modda 'isik' 2 eşleşme bulmalı");
+
+    // ─── 5) DOCX Tablo Satır Bütünlüğü, Çoklu+Geniş+Boş XLSX→PDF, 0-Bayt/Bozuk Dosya & Sürükle-Bırak ───
+    let docx_path = tmp_dir.join("tablo_turkce.docx");
+    {
+        let f = std::fs::File::create(&docx_path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("word/document.xml", opts).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+  <w:body>
+    <w:p><w:r><w:t>Başlık: Şişli Raporu</w:t></w:r></w:p>
+    <w:tbl>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Ad</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>Şehir</w:t></w:r></w:p></w:tc>
+        <w:tc><w:r><w:t>Tutar</w:t></w:r></w:tc>
+      </w:tr>
+      <w:tr>
+        <w:tc><w:p><w:r><w:t>Çağrı</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>İstanbul</w:t></w:r></w:p></w:tc>
+        <w:tc><w:p><w:r><w:t>1.250 TL</w:t></w:r></w:p></w:tc>
+      </w:tr>
+    </w:tbl>
+  </w:body>
+</w:document>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let docx_txt = extract_text_from_docx(&docx_path).unwrap();
+    assert!(
+        docx_txt.contains("Çağrı | İstanbul | 1.250 TL"),
+        "DOCX tablo hücreleri tek satırda ' | ' ile birleştirilmeli, gelen: {:?}",
+        docx_txt
+    );
+    let docx_pdf = execute_quick_convert_with_options(
+        &docx_path,
+        QuickTargetKind::DocxToPdf,
+        &QuickConvertOptions::default(),
+    )
+    .unwrap();
+    assert!(docx_pdf.is_file());
+
+    // Çoklu sayfa + boş sayfa + 16 sütunlu geniş XLSX -> PDF
+    let xlsx_path = tmp_dir.join("coklu_genis.xlsx");
+    {
+        let f = std::fs::File::create(&xlsx_path).unwrap();
+        let mut zip = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default();
+        zip.start_file("xl/workbook.xml", opts).unwrap();
+        zip.write_all(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+  <sheets>
+    <sheet name="GenişTablo" sheetId="1" r:id="rId1"/>
+    <sheet name="BoşSayfa" sheetId="2" r:id="rId2"/>
+  </sheets>
+</workbook>"#
+                .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("xl/_rels/workbook.xml.rels", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+</Relationships>"#,
+        )
+        .unwrap();
+        zip.start_file("xl/worksheets/sheet1.xml", opts).unwrap();
+        let mut row1 = String::from("<row r=\"1\">");
+        for i in 0..16 {
+            let col = (b'A' + i as u8) as char;
+            row1.push_str(&format!("<c r=\"{}1\" t=\"inlineStr\"><is><t>Sütun{}</t></is></c>", col, i + 1));
+        }
+        row1.push_str("</row>");
+        zip.write_all(
+            format!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?><worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><sheetData>{}</sheetData></worksheet>",
+                row1
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        zip.start_file("xl/worksheets/sheet2.xml", opts).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData/></worksheet>"#,
+        )
+        .unwrap();
+        zip.finish().unwrap();
+    }
+    let sheets = read_xlsx_sheets(&xlsx_path).unwrap();
+    assert_eq!(sheets.len(), 2);
+    let xlsx_pdf = execute_quick_convert_with_options(
+        &xlsx_path,
+        QuickTargetKind::XlsxToPdf,
+        &QuickConvertOptions::default(),
+    )
+    .unwrap();
+    let xlsx_pdf_bytes = std::fs::read(&xlsx_pdf).unwrap();
+    let mut xlsx_ws = PdfWorkspace::default();
+    xlsx_ws.open_bytes(xlsx_pdf_bytes, None).unwrap();
+    assert_eq!(xlsx_ws.page_count(), 2, "2 XLSX sayfası 2 geçerli PDF sayfası üretmeli");
+
+    // 0-bayt ve bozuk giriş dosyalarında paniksiz hata güvenliği
+    let zero_pdf = tmp_dir.join("empty.pdf");
+    let zero_docx = tmp_dir.join("empty.docx");
+    let zero_xlsx = tmp_dir.join("empty.xlsx");
+    let corrupt_png = tmp_dir.join("bad.png");
+    std::fs::write(&zero_pdf, b"").unwrap();
+    std::fs::write(&zero_docx, b"").unwrap();
+    std::fs::write(&zero_xlsx, b"").unwrap();
+    std::fs::write(&corrupt_png, b"NOT_A_PNG").unwrap();
+    assert!(export_pdf_bytes_to_docx(&[], 1, &tmp_dir.join("out.docx")).is_err());
+    assert!(extract_text_from_docx(&zero_docx).is_err());
+    assert!(read_xlsx_sheets(&zero_xlsx).is_err());
+    assert!(execute_quick_convert_with_options(
+        &corrupt_png,
+        QuickTargetKind::ImageToPdf,
+        &QuickConvertOptions::default()
+    )
+    .is_err());
+    assert!(execute_quick_convert_with_options(
+        &zero_pdf,
+        QuickTargetKind::PdfToTxt,
+        &QuickConvertOptions {
+            compress_preset: CompressionPreset::Medium,
+            ..Default::default()
+        }
+    )
+    .is_err());
+
+    // Sürükle-bırak: yinelemeli yolları tekilleştirmeli, 0-bayt PDF ve klasörleri reddetmeli
+    let valid_drop_pdf = tmp_dir.join("valid_drop.pdf");
+    std::fs::write(&valid_drop_pdf, &base_v14).unwrap();
+    app.pending_drop_prompt = None;
+    app.handle_dropped_paths(vec![
+        valid_drop_pdf.clone(),
+        valid_drop_pdf.clone(),
+        zero_pdf.clone(),
+        tmp_dir.clone(),
+    ]);
+    let prompt_list = app
+        .pending_drop_prompt
+        .as_ref()
+        .expect("Açık belge varken geçerli PDF drop prompt açmalı");
+    assert_eq!(
+        prompt_list.len(),
+        1,
+        "Tekrarlanan geçerli PDF tekilleştirilmeli, 0-bayt PDF ve klasör elenmeli"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
