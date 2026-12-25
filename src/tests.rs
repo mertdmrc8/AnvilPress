@@ -1420,7 +1420,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         ram_mb: 64.5,
         multisampling: 0,
     };
-    assert_eq!(sys.app_version, "1.10.0");
+    assert_eq!(sys.app_version, "1.10.1");
 
     let md_with_sys = build_feedback_markdown(
         FeedbackCategory::Bug,
@@ -1429,7 +1429,7 @@ fn test_v160_true_redaction_stamps_bookmarks_and_feedback() {
         true,
         &sys,
     );
-    assert!(md_with_sys.contains("AnvilPress v1.10.0"));
+    assert!(md_with_sys.contains("AnvilPress v1.10.1"));
     assert!(md_with_sys.contains("Windows"));
     assert!(md_with_sys.contains("multisampling=0"));
     assert!(md_with_sys.contains("64.5 MB"));
@@ -4292,7 +4292,7 @@ fn test_v1100_obsidian_bento_studio_palette_icons_and_quick_wheel() {
     use crate::icons::{paint_icon, Icon};
     use crate::quick_wheel::{QuickConvertWheelApp, WHEEL_WIN_H, WHEEL_WIN_W};
 
-    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.0");
+    assert_eq!(crate::updater::CURRENT_VERSION, "1.10.1");
 
     // 1) Obsidian Bento (Dark) kesin renk belirteçleri
     let dark = PressPalette::for_mode(ThemeMode::Dark);

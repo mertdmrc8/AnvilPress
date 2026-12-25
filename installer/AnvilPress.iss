@@ -50,17 +50,21 @@ Name: "associate_pdf"; Description: ".pdf dosyalarını AnvilPress ile ilişkile
 Name: "context_menu_convert"; Description: "Masaüstü ve klasör sağ tık menüsüne 'AnvilPress ile Dönüştür' çarkını ekle"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
 Name: "win11_primary_menu"; Description: "Windows 11'de 'Daha fazla seçenek göster' olmadan doğrudan ana sağ tık menüsünde göster"; GroupDescription: "Sağ Tık Hızlı Dönüştürücü:"
 
+[InstallDelete]
+Type: files; Name: "{app}\icons\*.ico"
+
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "anvilpress.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "anvilpress.ico"; DestDir: "{app}\icons"; DestName: "anvilpress_v{#MyAppVersion}.ico"; Flags: ignoreversion
 
 [Icons]
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilpress.ico"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icons\anvilpress_v{#MyAppVersion}.ico"
 Name: "{group}\{#MyAppName} Kaldır"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\anvilpress.ico"; Tasks: desktopicon
-Name: "{usersendto}\AnvilPress ile Dönüştür"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--quick-convert"; IconFilename: "{app}\anvilpress.ico"; Tasks: context_menu_convert
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\icons\anvilpress_v{#MyAppVersion}.ico"; Tasks: desktopicon
+Name: "{usersendto}\AnvilPress ile Dönüştür"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--quick-convert"; IconFilename: "{app}\icons\anvilpress_v{#MyAppVersion}.ico"; Tasks: context_menu_convert
 
 [Registry]
 Root: HKA; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "AnvilPress.Document"; ValueData: ""; Flags: uninsdeletevalue; Tasks: associate_pdf
@@ -74,4 +78,6 @@ Root: HKA; Subkey: "Software\Classes\*\shell\AnvilPressConvert\command"; ValueTy
 Root: HKCU; Subkey: "Software\Classes\CLSID\{{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}\InprocServer32"; ValueType: string; ValueName: ""; ValueData: ""; Tasks: win11_primary_menu
 
 [Run]
-Filename: "{app}\{#MyAppExeName}"; Description: "{#MyAppName} uygulamasını başlat"; Flags: nowait postinstall skipifsilent
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-ClearIconCache"; Flags: runhidden nowait
+Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden nowait
+Filename: "{win}\explorer.exe"; Parameters: """{app}\{#MyAppExeName}"""; Description: "{#MyAppName} uygulamasını başlat"; Flags: nowait postinstall skipifsilent
